@@ -1,5 +1,1630 @@
 # Changelog
 
+## [10.15.0](https://github.com/doublewordai/control-layer/compare/v10.14.2...v10.15.0) (2026-08-26)
+
+
+### Features
+
+* **dashboard:** explain what the region indicator means ([#1514](https://github.com/doublewordai/control-layer/issues/1514)) ([29c0da3](https://github.com/doublewordai/control-layer/commit/29c0da3f9ef4b8ce96e168c5b753ad8fdcb09357))
+
+
+### Bug Fixes
+
+* **db-setup:** apply underway crate migrations in just db-setup ([#1509](https://github.com/doublewordai/control-layer/issues/1509)) ([98b469f](https://github.com/doublewordai/control-layer/commit/98b469f3a9784667db90e11cc0aa3013dc3c289e))
+
+## [10.14.2](https://github.com/doublewordai/control-layer/compare/v10.14.1...v10.14.2) (2026-08-25)
+
+
+### Performance Improvements
+
+* **fusillade:** index the batchless branch of the demand query ([#1516](https://github.com/doublewordai/control-layer/issues/1516)) ([6833cb0](https://github.com/doublewordai/control-layer/commit/6833cb08f464b0df14782d3b3eeb1fc4126c7c9c))
+
+## [10.14.1](https://github.com/doublewordai/control-layer/compare/v10.14.0...v10.14.1) (2026-08-25)
+
+
+### Bug Fixes
+
+* **fusillade:** give the memory gate an exit that can actually be reached ([#1513](https://github.com/doublewordai/control-layer/issues/1513)) ([9c8e57c](https://github.com/doublewordai/control-layer/commit/9c8e57caedd22957b5859accc01f66847aeabcc5))
+* **onwards:** retry slow empty SSE streams ([#1510](https://github.com/doublewordai/control-layer/issues/1510)) ([4df7a30](https://github.com/doublewordai/control-layer/commit/4df7a30f657dd3f87bfc6cf9c07c0a33180cd3a5))
+
+## [10.14.0](https://github.com/doublewordai/control-layer/compare/v10.13.1...v10.14.0) (2026-08-23)
+
+
+### Features
+
+* **fusillade:** discover per-model concurrency from 529 backpressure ([#1486](https://github.com/doublewordai/control-layer/issues/1486)) ([c26e0de](https://github.com/doublewordai/control-layer/commit/c26e0dea90476bad29cc9b49c2dc36caf7c2e246))
+
+## [10.13.1](https://github.com/doublewordai/control-layer/compare/v10.13.0...v10.13.1) (2026-08-21)
+
+
+### Bug Fixes
+
+* fold SSE streams incrementally and drop async-openai from dwctl ([#1503](https://github.com/doublewordai/control-layer/issues/1503)) ([2995d73](https://github.com/doublewordai/control-layer/commit/2995d734bd966070ca337e61e50cd2dc7cd5392e))
+* **payments:** ack webhooks for users this plane does not own (COR-594) ([#1506](https://github.com/doublewordai/control-layer/issues/1506)) ([068455c](https://github.com/doublewordai/control-layer/commit/068455c2f530bfe0fa645e502876653aa3471ae1))
+
+## [10.13.0](https://github.com/doublewordai/control-layer/compare/v10.12.0...v10.13.0) (2026-08-18)
+
+
+### Features
+
+* **analytics:** record when work was submitted, not just dispatched ([#1478](https://github.com/doublewordai/control-layer/issues/1478)) ([e54f08d](https://github.com/doublewordai/control-layer/commit/e54f08d8b1e0ff0f09aa450ef4fa448ece121ba2))
+* **dwctl:** default display name to email prefix instead of random words ([#1469](https://github.com/doublewordai/control-layer/issues/1469)) ([b9043bb](https://github.com/doublewordai/control-layer/commit/b9043bb81c914814a5c5b4594b4b70c13581cf39))
+* **payments:** scaffold invoice billing for enterprise accounts ([#1429](https://github.com/doublewordai/control-layer/issues/1429)) ([ca2da40](https://github.com/doublewordai/control-layer/commit/ca2da40f15b2c661f3a5f9923e14c1110593a464))
+* **recompute:** add the read-only dry-run endpoint ([#1492](https://github.com/doublewordai/control-layer/issues/1492)) ([840484d](https://github.com/doublewordai/control-layer/commit/840484d0eb55f69faaa538936f8180bd47782909))
+* **recompute:** reconstruct the cache split as of a past instant ([#1494](https://github.com/doublewordai/control-layer/issues/1494)) ([f42548c](https://github.com/doublewordai/control-layer/commit/f42548ca6e54ca9bebb39fe689d02826706f9656))
+* **recompute:** surface reasoning and total tokens ([#1491](https://github.com/doublewordai/control-layer/issues/1491)) ([2493605](https://github.com/doublewordai/control-layer/commit/2493605da41313e8ce383f987e8b92ed05f9acdb))
+
+## [10.12.0](https://github.com/doublewordai/control-layer/compare/v10.11.2...v10.12.0) (2026-08-14)
+
+
+### Features
+
+* **cache:** cacheBreakpoint query param for automatic caching ([#1493](https://github.com/doublewordai/control-layer/issues/1493)) ([20a6aa0](https://github.com/doublewordai/control-layer/commit/20a6aa0d5a6985085e4680b37e06e162a84d0318))
+* **recompute:** usage recompute engine (dry-run foundation) ([#1473](https://github.com/doublewordai/control-layer/issues/1473)) ([8a3b144](https://github.com/doublewordai/control-layer/commit/8a3b144f6d85bddf20347c9ae7cb8f8b6d79d1df))
+
+## [10.11.2](https://github.com/doublewordai/control-layer/compare/v10.11.1...v10.11.2) (2026-08-13)
+
+
+### Bug Fixes
+
+* stop a strict request parse from zero-billing streamed requests ([#1483](https://github.com/doublewordai/control-layer/issues/1483)) ([6570648](https://github.com/doublewordai/control-layer/commit/657064892388d29454faa1191336d283baad31fa))
+
+## [10.11.1](https://github.com/doublewordai/control-layer/compare/v10.11.0...v10.11.1) (2026-08-13)
+
+
+### Bug Fixes
+
+* **onwards:** accept JSON-escaped model values in model extraction ([#1484](https://github.com/doublewordai/control-layer/issues/1484)) ([4b20813](https://github.com/doublewordai/control-layer/commit/4b208135a5093c54f8ebc9fc06c0409fe9907cd9))
+
+## [10.11.0](https://github.com/doublewordai/control-layer/compare/v10.10.2...v10.11.0) (2026-08-13)
+
+
+### Features
+
+* **fusillade:** own batch finalization in a daemon loop, decouple no… ([#1462](https://github.com/doublewordai/control-layer/issues/1462)) ([83066bb](https://github.com/doublewordai/control-layer/commit/83066bb951405f67569d2776ad96ca61a5c372e6))
+
+## [10.10.2](https://github.com/doublewordai/control-layer/compare/v10.10.1...v10.10.2) (2026-08-12)
+
+
+### Bug Fixes
+
+* antrhopic billing ([#1470](https://github.com/doublewordai/control-layer/issues/1470)) ([c44b73a](https://github.com/doublewordai/control-layer/commit/c44b73ae4a1223ff0174d0fa117f151699bc6e45))
+
+## [10.10.1](https://github.com/doublewordai/control-layer/compare/v10.10.0...v10.10.1) (2026-08-12)
+
+
+### Bug Fixes
+
+* **dwctl:** accept system-role messages in the Anthropic /v1/messages ingress ([#1468](https://github.com/doublewordai/control-layer/issues/1468)) ([14656fa](https://github.com/doublewordai/control-layer/commit/14656fa2b6c13b7a6d7da948dc8217b8c5082d12))
+* **inference:** normalize null-like tool call arguments ([#1461](https://github.com/doublewordai/control-layer/issues/1461)) ([5915516](https://github.com/doublewordai/control-layer/commit/591551646f54203c94d5541813499c615eaa8d6d))
+* restore ZDR decrypt and JIT image signing on the daemon dispatch path ([#1467](https://github.com/doublewordai/control-layer/issues/1467)) ([e49ff29](https://github.com/doublewordai/control-layer/commit/e49ff291de9c5856717279f40461f14cec875ffa))
+
+## [10.10.0](https://github.com/doublewordai/control-layer/compare/v10.9.1...v10.10.0) (2026-08-11)
+
+
+### Features
+
+* move the OpenAI Responses API into the dwctl edge (COR-519 + COR-536 + COR-522) ([#1317](https://github.com/doublewordai/control-layer/issues/1317)) ([2061ce0](https://github.com/doublewordai/control-layer/commit/2061ce05c5a0490e74931348da14d5b2d9d0354c))
+
+## [10.9.1](https://github.com/doublewordai/control-layer/compare/v10.9.0...v10.9.1) (2026-08-08)
+
+
+### Bug Fixes
+
+* preserve sanitized upstream error statuses ([#1458](https://github.com/doublewordai/control-layer/issues/1458)) ([5b92a8d](https://github.com/doublewordai/control-layer/commit/5b92a8d9c89a2482441e67e75fc4129e9c1e8535))
+
+## [10.9.0](https://github.com/doublewordai/control-layer/compare/v10.8.0...v10.9.0) (2026-08-07)
+
+
+### Features
+
+* **organizations:** let a user see their own pending join requests ([#1449](https://github.com/doublewordai/control-layer/issues/1449)) ([fda6491](https://github.com/doublewordai/control-layer/commit/fda64919e50e846cf4e291b44ae1bcbba9a573d6))
+* **organizations:** route onboarding on invitation, domain and auto-join ([#1455](https://github.com/doublewordai/control-layer/issues/1455)) ([d1db87a](https://github.com/doublewordai/control-layer/commit/d1db87a3b542a1d1a528a4b2bb3163dc6ab2088b))
+
+
+### Bug Fixes
+
+* **ci:** track the fusillade-arsenal 4.0.0 release baseline ([#1452](https://github.com/doublewordai/control-layer/issues/1452)) ([a090ad6](https://github.com/doublewordai/control-layer/commit/a090ad68ea86ab693a0c8486b5eb8fba69f557ee))
+
+## [10.8.0](https://github.com/doublewordai/control-layer/compare/v10.7.2...v10.8.0) (2026-08-06)
+
+
+### Features
+
+* cache template render counting ([#1441](https://github.com/doublewordai/control-layer/issues/1441)) ([61adf92](https://github.com/doublewordai/control-layer/commit/61adf92618efd8c24e432e375bfde58f9dc7fb07))
+
+## [10.7.2](https://github.com/doublewordai/control-layer/compare/v10.7.1...v10.7.2) (2026-08-05)
+
+
+### Bug Fixes
+
+* hover tooltips on API key action buttons ([#1443](https://github.com/doublewordai/control-layer/issues/1443)) ([a8ecab1](https://github.com/doublewordai/control-layer/commit/a8ecab1ccf914eba2769a001ba260770e0698bb0))
+
+## [10.7.1](https://github.com/doublewordai/control-layer/compare/v10.7.0...v10.7.1) (2026-08-05)
+
+
+### Bug Fixes
+
+* filtered-empty key list keeps scoping controls and correct empty… ([#1440](https://github.com/doublewordai/control-layer/issues/1440)) ([5b29ab9](https://github.com/doublewordai/control-layer/commit/5b29ab969063687b22f856167e6b0ae28c3ca0e8))
+
+## [10.7.0](https://github.com/doublewordai/control-layer/compare/v10.6.0...v10.7.0) (2026-08-05)
+
+
+### Features
+
+* org key filter and reveal ([#1436](https://github.com/doublewordai/control-layer/issues/1436)) ([78a7e37](https://github.com/doublewordai/control-layer/commit/78a7e373de56f389250932bd3f83abc838c3d7ca))
+
+## [10.6.0](https://github.com/doublewordai/control-layer/compare/v10.5.0...v10.6.0) (2026-08-05)
+
+
+### Features
+
+* **organizations:** claim the owner's domain, several workspaces allowed ([#1435](https://github.com/doublewordai/control-layer/issues/1435)) ([3d75ff0](https://github.com/doublewordai/control-layer/commit/3d75ff051ce137be93944bdfa20d15b632e2892e))
+
+
+### Bug Fixes
+
+* **ci:** track the fusillade-core 5.0.0 release baseline ([#1437](https://github.com/doublewordai/control-layer/issues/1437)) ([5a8cf30](https://github.com/doublewordai/control-layer/commit/5a8cf30658e3fdfb406147ba7f4d7c56504e854a))
+
+## [10.5.0](https://github.com/doublewordai/control-layer/compare/v10.4.0...v10.5.0) (2026-08-05)
+
+
+### Features
+
+* **organizations:** expose the verified flag on org membership summaries ([#1433](https://github.com/doublewordai/control-layer/issues/1433)) ([2deda3b](https://github.com/doublewordai/control-layer/commit/2deda3beb572559a298e50b6181e1b05bcc1dd29))
+
+## [10.4.0](https://github.com/doublewordai/control-layer/compare/v10.3.1...v10.4.0) (2026-08-04)
+
+
+### Features
+
+* **organizations:** replace silent domain auto-join with join requests ([#1431](https://github.com/doublewordai/control-layer/issues/1431)) ([c64b8da](https://github.com/doublewordai/control-layer/commit/c64b8da0de4f75df8f26c6b572540c19b979a801))
+
+## [10.3.1](https://github.com/doublewordai/control-layer/compare/v10.3.0...v10.3.1) (2026-08-04)
+
+
+### Bug Fixes
+
+* missed a comp ([#1427](https://github.com/doublewordai/control-layer/issues/1427)) ([84b0be7](https://github.com/doublewordai/control-layer/commit/84b0be7c3c6a24c988c897520feb7d7d78ea5380))
+* pin Scalar docs renderer to a versioned, integrity-checked URL ([#1426](https://github.com/doublewordai/control-layer/issues/1426)) ([bbf3c24](https://github.com/doublewordai/control-layer/commit/bbf3c24323da982b2a9830090efb0619097f3a46))
+
+## [10.3.0](https://github.com/doublewordai/control-layer/compare/v10.2.1...v10.3.0) (2026-08-04)
+
+
+### Features
+
+* **payments:** add setup-mode checkout for onboarding card verification ([#1421](https://github.com/doublewordai/control-layer/issues/1421)) ([aa18ac7](https://github.com/doublewordai/control-layer/commit/aa18ac72276edebe22f4da332bfb5ea7abc22107))
+* **users:** expose the verified flag on the user API ([#1423](https://github.com/doublewordai/control-layer/issues/1423)) ([15bcee2](https://github.com/doublewordai/control-layer/commit/15bcee2f30fa486bb2791096b758da9156822c8d))
+
+
+### Bug Fixes
+
+* **keystore:** enable TLS for Redis connections ([#1425](https://github.com/doublewordai/control-layer/issues/1425)) ([2d54147](https://github.com/doublewordai/control-layer/commit/2d54147ee2aedae80cf92a98c566014377e2b389))
+
+## [10.2.1](https://github.com/doublewordai/control-layer/compare/v10.2.0...v10.2.1) (2026-08-03)
+
+
+### Bug Fixes
+
+* PM org key view controls and batches error state ([#1419](https://github.com/doublewordai/control-layer/issues/1419)) ([744e035](https://github.com/doublewordai/control-layer/commit/744e035229546dbd86fdb66cd4487b2859c1ef0a))
+
+## [10.2.0](https://github.com/doublewordai/control-layer/compare/v10.1.0...v10.2.0) (2026-08-03)
+
+
+### Features
+
+* org key management (preview) ([#1381](https://github.com/doublewordai/control-layer/issues/1381)) ([124ad97](https://github.com/doublewordai/control-layer/commit/124ad97ce9e741a0afa0ce6819d8f237861296e4))
+
+
+### Bug Fixes
+
+* **fusillade:** add populate-duration histogram and unfrozen-termina… ([#1413](https://github.com/doublewordai/control-layer/issues/1413)) ([081f4d5](https://github.com/doublewordai/control-layer/commit/081f4d52644c8d2ad0c53b78b2e21927db306456))
+* scrub provider-written cache fields from inactive cache-layer re… ([#1411](https://github.com/doublewordai/control-layer/issues/1411)) ([85e5976](https://github.com/doublewordai/control-layer/commit/85e5976f81b71b702f189ae3c6b3040db6f7aa5e))
+
+## [10.1.0](https://github.com/doublewordai/control-layer/compare/v10.0.0...v10.1.0) (2026-07-31)
+
+
+### Features
+
+* attribute batch traffic to the client that submitted it ([#1410](https://github.com/doublewordai/control-layer/issues/1410)) ([2dde662](https://github.com/doublewordai/control-layer/commit/2dde6620ced2d283d1efffa376aa3a86dc7b66c0))
+* back off auto top-up card declines ([#1358](https://github.com/doublewordai/control-layer/issues/1358)) ([c1b26df](https://github.com/doublewordai/control-layer/commit/c1b26dfe1c3840e1f633709b195c673d5d2de335))
+
+## [10.0.0](https://github.com/doublewordai/control-layer/compare/v9.3.0...v10.0.0) (2026-07-31)
+
+
+### ⚠ BREAKING CHANGES
+
+* tier-grouped pending demand in one query; remove the priority-decay top-up ([#1408](https://github.com/doublewordai/control-layer/issues/1408))
+
+### Features
+
+* tier-grouped pending demand in one query; remove the priority-decay top-up ([#1408](https://github.com/doublewordai/control-layer/issues/1408)) ([52fa075](https://github.com/doublewordai/control-layer/commit/52fa075cf7e0faa502e8b72af3a5cae73034c771))
+
+## [9.3.0](https://github.com/doublewordai/control-layer/compare/v9.2.1...v9.3.0) (2026-07-30)
+
+
+### Features
+
+* expose cache pricing in admin model responses ([#1405](https://github.com/doublewordai/control-layer/issues/1405)) ([9032b84](https://github.com/doublewordai/control-layer/commit/9032b842af1c269db664dcf2d910833e69361c40))
+
+## [9.2.1](https://github.com/doublewordai/control-layer/compare/v9.2.0...v9.2.1) (2026-07-30)
+
+
+### Bug Fixes
+
+* bind trailing demand window bounds as scalar timestamps ([#1403](https://github.com/doublewordai/control-layer/issues/1403)) ([ff156a6](https://github.com/doublewordai/control-layer/commit/ff156a6a01d3398c55e8d0b932303d3f292c0b85))
+
+## [9.2.0](https://github.com/doublewordai/control-layer/compare/v9.1.0...v9.2.0) (2026-07-30)
+
+
+### Features
+
+* signed demand windows with trailing outcome counts on /monitoring/demand ([#1399](https://github.com/doublewordai/control-layer/issues/1399)) ([24105ac](https://github.com/doublewordai/control-layer/commit/24105ac236c855dd9e4d928ad703a6a7868abf43))
+
+## [9.1.0](https://github.com/doublewordai/control-layer/compare/v9.0.0...v9.1.0) (2026-07-30)
+
+
+### Features
+
+* capture finish_reason and user_agent on http_analytics ([#1389](https://github.com/doublewordai/control-layer/issues/1389)) ([baec631](https://github.com/doublewordai/control-layer/commit/baec6318dc49788ee4b4fe77f950610a93558dc6))
+
+
+### Bug Fixes
+
+* raise test postgres max_connections to 400 ([#1397](https://github.com/doublewordai/control-layer/issues/1397)) ([5196f47](https://github.com/doublewordai/control-layer/commit/5196f47c2584442da0aa5c4f53e26d4f3fbb05c4))
+
+## [9.0.0](https://github.com/doublewordai/control-layer/compare/v8.105.0...v9.0.0) (2026-07-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* remove /monitoring/pending-request-counts, superseded by /demand ([#1395](https://github.com/doublewordai/control-layer/issues/1395))
+
+### Features
+
+* remove /monitoring/pending-request-counts, superseded by /demand ([#1395](https://github.com/doublewordai/control-layer/issues/1395)) ([ec0d108](https://github.com/doublewordai/control-layer/commit/ec0d108e129f4d5e4c1da41b74dafb6460dfdfdd))
+
+## [8.105.0](https://github.com/doublewordai/control-layer/compare/v8.104.0...v8.105.0) (2026-07-30)
+
+
+### Features
+
+* monitoring demand endpoint decoupled from completion windows ([#987](https://github.com/doublewordai/control-layer/issues/987)) ([1b9fcd0](https://github.com/doublewordai/control-layer/commit/1b9fcd0712b09013fac6192488a5941fadb31d10))
+
+
+### Bug Fixes
+
+* cap the customer-visible cache split to prompt_tokens ([#1390](https://github.com/doublewordai/control-layer/issues/1390)) ([e8cb8c9](https://github.com/doublewordai/control-layer/commit/e8cb8c977c201e48108fefec8b4327c2c76f5f16))
+* stop auto top-up charging from non-leader replicas ([#1371](https://github.com/doublewordai/control-layer/issues/1371)) ([3459363](https://github.com/doublewordai/control-layer/commit/3459363d3918a7cd304ccfceb67d4e6371cf4505))
+
+## [8.104.0](https://github.com/doublewordai/control-layer/compare/v8.103.4...v8.104.0) (2026-07-29)
+
+
+### Features
+
+* restore fusillade storage crate releases ([#1375](https://github.com/doublewordai/control-layer/issues/1375)) ([dce6c1f](https://github.com/doublewordai/control-layer/commit/dce6c1f54f5e9e52984a46d79bee98b44d2d8789))
+
+
+### Bug Fixes
+
+* cap drifted cache splits to prompt_tokens instead of discarding … ([#1386](https://github.com/doublewordai/control-layer/issues/1386)) ([f324633](https://github.com/doublewordai/control-layer/commit/f32463385170193fcd217409b3c0fbc29f9d0c5d))
+* emit required checks for release-only changes ([#1384](https://github.com/doublewordai/control-layer/issues/1384)) ([56a144f](https://github.com/doublewordai/control-layer/commit/56a144f40a51d424b1222807ff035f1729e6ebb8))
+* gracefully handle provider icon fetch failures ([#1378](https://github.com/doublewordai/control-layer/issues/1378)) ([0cd52a2](https://github.com/doublewordai/control-layer/commit/0cd52a2ea0029cd0ba59e0fa004f8059360401b3))
+* publish onwards without fusillade ([#1385](https://github.com/doublewordai/control-layer/issues/1385)) ([97472b7](https://github.com/doublewordai/control-layer/commit/97472b79a4fa34023e3222936f75bb4acc5116d3))
+
+## [8.103.4](https://github.com/doublewordai/control-layer/compare/v8.103.3...v8.103.4) (2026-07-29)
+
+
+### Bug Fixes
+
+* show background batches in filtered lists ([#1376](https://github.com/doublewordai/control-layer/issues/1376)) ([18f1bf9](https://github.com/doublewordai/control-layer/commit/18f1bf96573e5da31f0e78f9b1b835db8440f228))
+
+## [8.103.3](https://github.com/doublewordai/control-layer/compare/v8.103.2...v8.103.3) (2026-07-29)
+
+
+### Bug Fixes
+
+* show all pending background work ([#1373](https://github.com/doublewordai/control-layer/issues/1373)) ([81a8c3c](https://github.com/doublewordai/control-layer/commit/81a8c3c9f5a4a161bfbbe047103b78b401b3ec88))
+
+## [8.103.2](https://github.com/doublewordai/control-layer/compare/v8.103.1...v8.103.2) (2026-07-29)
+
+
+### Bug Fixes
+
+* **onwards:** canonicalise reasoning field on strict chat completions ([#1368](https://github.com/doublewordai/control-layer/issues/1368)) ([9a8cd1e](https://github.com/doublewordai/control-layer/commit/9a8cd1e27f0808906394944630d24e7c08ceaa04))
+* show background work throughout dashboard ([#1372](https://github.com/doublewordai/control-layer/issues/1372)) ([c37434a](https://github.com/doublewordai/control-layer/commit/c37434a3d677407518a30faff1ee16ab37e62758))
+
+## [8.103.1](https://github.com/doublewordai/control-layer/compare/v8.103.0...v8.103.1) (2026-07-28)
+
+
+### Bug Fixes
+
+* allow background indexes to be prebuilt ([#1365](https://github.com/doublewordai/control-layer/issues/1365)) ([5da8b9e](https://github.com/doublewordai/control-layer/commit/5da8b9e8d142c7d7f235920028a5563055ff85ec))
+
+## [8.103.0](https://github.com/doublewordai/control-layer/compare/v8.102.0...v8.103.0) (2026-07-28)
+
+
+### Features
+
+* add spare-capacity background workload processing ([#1337](https://github.com/doublewordai/control-layer/issues/1337)) ([5fc036d](https://github.com/doublewordai/control-layer/commit/5fc036dbf531e5adf754a13d94af6dfdffa12f11))
+
+
+### Bug Fixes
+
+* test race condition guard ([#1361](https://github.com/doublewordai/control-layer/issues/1361)) ([6966dd1](https://github.com/doublewordai/control-layer/commit/6966dd1eb92baf053657d32d615e9f0020b7d849))
+
+## [8.102.0](https://github.com/doublewordai/control-layer/compare/v8.101.0...v8.102.0) (2026-07-23)
+
+
+### Features
+
+* UI for capped api keys ([#1355](https://github.com/doublewordai/control-layer/issues/1355)) ([56ac94e](https://github.com/doublewordai/control-layer/commit/56ac94e5de9351da4ced7d23f811dbf27f057de3))
+
+
+### Bug Fixes
+
+* simplify preview dispatch credentials ([#1342](https://github.com/doublewordai/control-layer/issues/1342)) ([d2b1929](https://github.com/doublewordai/control-layer/commit/d2b19293a2ea224af9ae1ecf7fa61f7d08e18126))
+
+## [8.101.0](https://github.com/doublewordai/control-layer/compare/v8.100.0...v8.101.0) (2026-07-23)
+
+
+### Features
+
+* capped api keys, api surface ([#1351](https://github.com/doublewordai/control-layer/issues/1351)) ([8129e1e](https://github.com/doublewordai/control-layer/commit/8129e1ed1a252d5aeee354ce1ac81a634d46690e))
+
+## [8.100.0](https://github.com/doublewordai/control-layer/compare/v8.99.0...v8.100.0) (2026-07-23)
+
+
+### Features
+
+* capped keys part 2 - enforcement and yanking ([#1346](https://github.com/doublewordai/control-layer/issues/1346)) ([c5d8670](https://github.com/doublewordai/control-layer/commit/c5d8670d899e51a38a52256b35229414879e5e0d))
+
+## [8.99.0](https://github.com/doublewordai/control-layer/compare/v8.98.0...v8.99.0) (2026-07-23)
+
+
+### Features
+
+* fusillade submission-epoch latency metrics and per-window completion labels ([#1347](https://github.com/doublewordai/control-layer/issues/1347)) ([9ce69d6](https://github.com/doublewordai/control-layer/commit/9ce69d6145d86819a90e34fe848d78cd1f612bda))
+
+## [8.98.0](https://github.com/doublewordai/control-layer/compare/v8.97.1...v8.98.0) (2026-07-22)
+
+
+### Features
+
+* api-key spend caps schema, cap-scope child keys, and execution-… ([#1344](https://github.com/doublewordai/control-layer/issues/1344)) ([c44557f](https://github.com/doublewordai/control-layer/commit/c44557f9ce9aa8c979bb0f471ca011f28d70972a))
+
+## [8.97.1](https://github.com/doublewordai/control-layer/compare/v8.97.0...v8.97.1) (2026-07-22)
+
+
+### Bug Fixes
+
+* retry cache-index ops once on connection errors (batch-pod burst… ([#1341](https://github.com/doublewordai/control-layer/issues/1341)) ([8d36a94](https://github.com/doublewordai/control-layer/commit/8d36a9412db193026a11ad6ef7920868f85d9a6b))
+
+## [8.97.0](https://github.com/doublewordai/control-layer/compare/v8.96.0...v8.97.0) (2026-07-22)
+
+
+### Features
+
+* add service_tier label to gen_ai metrics and extend TTFT/TPOT buckets ([#1332](https://github.com/doublewordai/control-layer/issues/1332)) ([6c6d459](https://github.com/doublewordai/control-layer/commit/6c6d4598eac3dd89071646ce579b46d2e43376d3))
+* **docs:** link Onwards from mdBook sidebar ([#1340](https://github.com/doublewordai/control-layer/issues/1340)) ([8628fdd](https://github.com/doublewordai/control-layer/commit/8628fddb70f5db2027ef217bbd61daa323e1e544))
+
+
+### Bug Fixes
+
+* **ci:** parallelize dwctl tests ([#1323](https://github.com/doublewordai/control-layer/issues/1323)) ([5191586](https://github.com/doublewordai/control-layer/commit/5191586c16cc54fb8142239618dc927989fbd387))
+
+## [8.96.0](https://github.com/doublewordai/control-layer/compare/v8.95.1...v8.96.0) (2026-07-22)
+
+
+### Features
+
+* publish immutable preview artifacts ([#1324](https://github.com/doublewordai/control-layer/issues/1324)) ([f231ffb](https://github.com/doublewordai/control-layer/commit/f231ffbf5c1892333b4a3a37a2e3cd6137b28417))
+
+
+### Bug Fixes
+
+* combined batch results stream (inout and output) was missing the… ([#1335](https://github.com/doublewordai/control-layer/issues/1335)) ([52fd53b](https://github.com/doublewordai/control-layer/commit/52fd53b965c8fc02abf6a58bceb4c0177f9ba6fb))
+* preserve release component identity ([#1333](https://github.com/doublewordai/control-layer/issues/1333)) ([ef5583d](https://github.com/doublewordai/control-layer/commit/ef5583da1afc73455141438d64dbb1e3da7c706f))
+
+## [8.95.1](https://github.com/doublewordai/control-layer/compare/v8.95.0...v8.95.1) (2026-07-22)
+
+
+### Bug Fixes
+
+* batch analytics endpoints must return the billed (discounted) c… ([#1329](https://github.com/doublewordai/control-layer/issues/1329)) ([435d945](https://github.com/doublewordai/control-layer/commit/435d945519e9b6449d8eb25fd3d34a3eadf4ae18))
+
+## [8.95.0](https://github.com/doublewordai/control-layer/compare/v8.94.2...v8.95.0) (2026-07-22)
+
+
+### Features
+
+* integrate Fusillade and Onwards into the Rust workspace ([#1325](https://github.com/doublewordai/control-layer/issues/1325)) ([6f712ba](https://github.com/doublewordai/control-layer/commit/6f712ba299eb1144d20e294b11ced08d3ef4224e))
+
+## [8.94.2](https://github.com/doublewordai/control-layer/compare/v8.94.1...v8.94.2) (2026-07-21)
+
+
+### Bug Fixes
+
+* fusillade 24.1.0 ([#1327](https://github.com/doublewordai/control-layer/issues/1327)) ([624b2a9](https://github.com/doublewordai/control-layer/commit/624b2a9495f5d05d27224a1d7dfdd61d64509e11))
+
+## [8.94.1](https://github.com/doublewordai/control-layer/compare/v8.94.0...v8.94.1) (2026-07-21)
+
+
+### Bug Fixes
+
+* bump fusillade 24.0.0 ([#1326](https://github.com/doublewordai/control-layer/issues/1326)) ([cd2b5a0](https://github.com/doublewordai/control-layer/commit/cd2b5a038226265986426bed0c24090074da8ae9))
+* reject zero upload watchdog settings ([#1320](https://github.com/doublewordai/control-layer/issues/1320)) ([ea03e16](https://github.com/doublewordai/control-layer/commit/ea03e16b2f259768de1cf86e7580c2839d55b212))
+
+## [8.94.0](https://github.com/doublewordai/control-layer/compare/v8.93.1...v8.94.0) (2026-07-20)
+
+
+### Features
+
+* expose upload watchdog configuration ([#1318](https://github.com/doublewordai/control-layer/issues/1318)) ([d797258](https://github.com/doublewordai/control-layer/commit/d797258c0759e3a54bf63d4c8aa3e57c7f0ce489))
+
+## [8.93.1](https://github.com/doublewordai/control-layer/compare/v8.93.0...v8.93.1) (2026-07-20)
+
+
+### Bug Fixes
+
+* bump fusillade to 22.1.2 (archive migration checksum restore) ([#1315](https://github.com/doublewordai/control-layer/issues/1315)) ([3aa7d7e](https://github.com/doublewordai/control-layer/commit/3aa7d7ec88acc68006f2d99b8c997cf62ddcbdf4))
+
+## [8.93.0](https://github.com/doublewordai/control-layer/compare/v8.92.0...v8.93.0) (2026-07-20)
+
+
+### Features
+
+* fusillade archive knobs ([#1312](https://github.com/doublewordai/control-layer/issues/1312)) ([520a52f](https://github.com/doublewordai/control-layer/commit/520a52f58777733cb66002b17195e3fecdfe5f8f))
+
+## [8.92.0](https://github.com/doublewordai/control-layer/compare/v8.91.0...v8.92.0) (2026-07-17)
+
+
+### Features
+
+* let organization owners manage ZDR ([#1310](https://github.com/doublewordai/control-layer/issues/1310)) ([28bc540](https://github.com/doublewordai/control-layer/commit/28bc540ca68e57e3316f0d8eedaccb2a784f893b))
+
+## [8.91.0](https://github.com/doublewordai/control-layer/compare/v8.90.0...v8.91.0) (2026-07-17)
+
+
+### Features
+
+* export dwctl_model_tariff gauge from active tariff rows ([#1308](https://github.com/doublewordai/control-layer/issues/1308)) ([2c30f90](https://github.com/doublewordai/control-layer/commit/2c30f90f7efa91018b08b188362436026e8c271b))
+
+## [8.90.0](https://github.com/doublewordai/control-layer/compare/v8.89.0...v8.90.0) (2026-07-17)
+
+
+### Features
+
+* **usage-e:** repoint responses-view cost to credits ledger (contract, after backfill) ([#1278](https://github.com/doublewordai/control-layer/issues/1278)) ([7d0c2d3](https://github.com/doublewordai/control-layer/commit/7d0c2d3113f755f5664946df7144737cdeb188dd))
+
+
+### Bug Fixes
+
+* don't block flex requests with realtime deny rules ([#1303](https://github.com/doublewordai/control-layer/issues/1303)) ([efa2824](https://github.com/doublewordai/control-layer/commit/efa2824ab71041967344751e28a8940b2df3c20f))
+* record real realtime response duration instead of zero ([#1287](https://github.com/doublewordai/control-layer/issues/1287)) ([c4a8a80](https://github.com/doublewordai/control-layer/commit/c4a8a80b7933afa1458327c32fcd584d4f3fdf27))
+
+## [8.89.0](https://github.com/doublewordai/control-layer/compare/v8.88.0...v8.89.0) (2026-07-17)
+
+
+### Features
+
+* allow users to update their own ZDR setting ([#1296](https://github.com/doublewordai/control-layer/issues/1296)) ([34f0cea](https://github.com/doublewordai/control-layer/commit/34f0ceaf9bbea6ded67cdb23e592f4ee836f6753))
+
+
+### Bug Fixes
+
+* emit credits metric in nanocredits, not rounded cents ([#1304](https://github.com/doublewordai/control-layer/issues/1304)) ([e849359](https://github.com/doublewordai/control-layer/commit/e849359ec14e9c5e711e3db2ba79760b56416efb))
+
+## [8.88.0](https://github.com/doublewordai/control-layer/compare/v8.87.2...v8.88.0) (2026-07-17)
+
+
+### Features
+
+* attribute served upstream on analytics, token and credits metrics ([#1300](https://github.com/doublewordai/control-layer/issues/1300)) ([baa6931](https://github.com/doublewordai/control-layer/commit/baa693130d5534f560fe65f651707e8200136eaa))
+
+## [8.87.2](https://github.com/doublewordai/control-layer/compare/v8.87.1...v8.87.2) (2026-07-16)
+
+
+### Bug Fixes
+
+* advertise reasoning capabilities for disabled virtual backends ([#1297](https://github.com/doublewordai/control-layer/issues/1297)) ([f98a576](https://github.com/doublewordai/control-layer/commit/f98a576f660d60ba37302b80e28b14707f2162fa))
+
+## [8.87.1](https://github.com/doublewordai/control-layer/compare/v8.87.0...v8.87.1) (2026-07-16)
+
+
+### Bug Fixes
+
+* bump fusillade to 21.2.0 / fusillade-arsenal 1.2.0 ([#1295](https://github.com/doublewordai/control-layer/issues/1295)) ([0a539cd](https://github.com/doublewordai/control-layer/commit/0a539cdb07285c430fb74c43008e36ac9bb8175c))
+
+## [8.87.0](https://github.com/doublewordai/control-layer/compare/v8.86.1...v8.87.0) (2026-07-16)
+
+
+### Features
+
+* **usage-e:** denormalize fusillade_request_id onto credits + backfill (expand) ([#1275](https://github.com/doublewordai/control-layer/issues/1275)) ([f56984b](https://github.com/doublewordai/control-layer/commit/f56984beff6d49b72045cac2c6510588e39dbc5c))
+
+## [8.86.1](https://github.com/doublewordai/control-layer/compare/v8.86.0...v8.86.1) (2026-07-16)
+
+
+### Bug Fixes
+
+* bump fusillade to 21.1.3 / fusillade-arsenal 1.1.1 ([#1292](https://github.com/doublewordai/control-layer/issues/1292)) ([a1077f8](https://github.com/doublewordai/control-layer/commit/a1077f8bbe59b03a5a554a71a178499287f1cbae))
+
+## [8.86.0](https://github.com/doublewordai/control-layer/compare/v8.85.0...v8.86.0) (2026-07-16)
+
+
+### Features
+
+* repoint batch analytics ([#1291](https://github.com/doublewordai/control-layer/issues/1291)) ([e8ae677](https://github.com/doublewordai/control-layer/commit/e8ae67790bbaa06427f76f66addce02b10152da7))
+* serve batch analytics from batch_aggregates + drop http_analytics index (COR-524 contract) ([#1263](https://github.com/doublewordai/control-layer/issues/1263)) ([83968fa](https://github.com/doublewordai/control-layer/commit/83968fa1ca1caa286419fd7f6a999b73f0bfb710))
+
+
+### Bug Fixes
+
+* enable HTTP 499 retries and virtual model failover ([#1283](https://github.com/doublewordai/control-layer/issues/1283)) ([2c4757c](https://github.com/doublewordai/control-layer/commit/2c4757ccd49732ad7ab9c9ddfeab607a1c041f57))
+* **revert:** "serve batch analytics from batch_aggregates + drop http_analytics index (COR-524 contract)" ([#1290](https://github.com/doublewordai/control-layer/issues/1290)) ([a1e266b](https://github.com/doublewordai/control-layer/commit/a1e266be07b3907dc16cdde037fe5b2c33550547))
+
+## [8.85.0](https://github.com/doublewordai/control-layer/compare/v8.84.0...v8.85.0) (2026-07-15)
+
+
+### Features
+
+* expose reasoning capabilities on admin models ([#1286](https://github.com/doublewordai/control-layer/issues/1286)) ([d239fe9](https://github.com/doublewordai/control-layer/commit/d239fe926f1d74a54c6ada5581dbaecabca2a831))
+
+
+### Reverts
+
+* set realtime priority value to 0 ([#1225](https://github.com/doublewordai/control-layer/issues/1225)) ([#1284](https://github.com/doublewordai/control-layer/issues/1284)) ([d9218a1](https://github.com/doublewordai/control-layer/commit/d9218a182b36b9e747b4cce5c6c36952fe90d09e))
+
+## [8.84.0](https://github.com/doublewordai/control-layer/compare/v8.83.0...v8.84.0) (2026-07-15)
+
+
+### Features
+
+* expose and validate reasoning capabilities ([#1279](https://github.com/doublewordai/control-layer/issues/1279)) ([40a3452](https://github.com/doublewordai/control-layer/commit/40a3452ade751cf198deea072b0bd8e6fdb08485))
+
+## [8.83.0](https://github.com/doublewordai/control-layer/compare/v8.82.1...v8.83.0) (2026-07-14)
+
+
+### Features
+
+* set realtime priority value to 0 ([#1225](https://github.com/doublewordai/control-layer/issues/1225)) ([9d20aa1](https://github.com/doublewordai/control-layer/commit/9d20aa1fd7d99d20798769525d7af4742e4de69e))
+
+## [8.82.1](https://github.com/doublewordai/control-layer/compare/v8.82.0...v8.82.1) (2026-07-14)
+
+
+### Bug Fixes
+
+* add some extra model labels for metrics to tokenizer svc ([#1276](https://github.com/doublewordai/control-layer/issues/1276)) ([3bd3496](https://github.com/doublewordai/control-layer/commit/3bd3496021a6886b019b616279d79a1dd2a76a28))
+
+## [8.82.0](https://github.com/doublewordai/control-layer/compare/v8.81.2...v8.82.0) (2026-07-14)
+
+
+### Features
+
+* configure provider reasoning translation ([#1267](https://github.com/doublewordai/control-layer/issues/1267)) ([61de3ab](https://github.com/doublewordai/control-layer/commit/61de3ab91ba20fc3278eb546d20a5ed25ca3bce4))
+
+## [8.81.2](https://github.com/doublewordai/control-layer/compare/v8.81.1...v8.81.2) (2026-07-14)
+
+
+### Bug Fixes
+
+* bump fusillade to 21.1.0 / fusillade-arsenal 1.1.0 ([#1269](https://github.com/doublewordai/control-layer/issues/1269)) ([7f32926](https://github.com/doublewordai/control-layer/commit/7f329260c02618806bbffe4f492aba06cf8a43f4))
+
+## [8.81.1](https://github.com/doublewordai/control-layer/compare/v8.81.0...v8.81.1) (2026-07-14)
+
+
+### Bug Fixes
+
+* tool use needs to be cacheable ([#1266](https://github.com/doublewordai/control-layer/issues/1266)) ([e6d3c4a](https://github.com/doublewordai/control-layer/commit/e6d3c4ab70b9a08f9327ff7d83bd9f1e643538e7))
+
+## [8.81.0](https://github.com/doublewordai/control-layer/compare/v8.80.0...v8.81.0) (2026-07-14)
+
+
+### Features
+
+* denormalize per-batch analytics onto batch_aggregates (COR-524 expand) ([#1262](https://github.com/doublewordai/control-layer/issues/1262)) ([861f5d9](https://github.com/doublewordai/control-layer/commit/861f5d9e3f094ec0ff9614384a43feee70e3a529))
+* read billing fields off denormalized columns + drop 23 GB usage index (COR-514/516) ([#1256](https://github.com/doublewordai/control-layer/issues/1256)) ([887b1cc](https://github.com/doublewordai/control-layer/commit/887b1cc119dcdbc14a10bb9db7495832731a834e))
+
+## [8.80.0](https://github.com/doublewordai/control-layer/compare/v8.79.1...v8.80.0) (2026-07-13)
+
+
+### Features
+
+* filter model discovery by group and realtime availability ([#1264](https://github.com/doublewordai/control-layer/issues/1264)) ([49ccb54](https://github.com/doublewordai/control-layer/commit/49ccb54405490b22fca85f950b01294c5e1c64d6))
+
+## [8.79.1](https://github.com/doublewordai/control-layer/compare/v8.79.0...v8.79.1) (2026-07-10)
+
+
+### Bug Fixes
+
+* index seq before credits backfill sweep + day-level model-usage ranges ([#1259](https://github.com/doublewordai/control-layer/issues/1259)) ([b7fc059](https://github.com/doublewordai/control-layer/commit/b7fc059fd4f81b4d5b429e1003ca7699c6135f31))
+
+## [8.79.0](https://github.com/doublewordai/control-layer/compare/v8.78.0...v8.79.0) (2026-07-10)
+
+
+### Features
+
+* denormalize billing cols onto credits_transactions + drop legacy usage tables ([#1254](https://github.com/doublewordai/control-layer/issues/1254)) ([0d38ef4](https://github.com/doublewordai/control-layer/commit/0d38ef422e8a1a425c2d6cff00cea34f78559745))
+
+## [8.78.0](https://github.com/doublewordai/control-layer/compare/v8.77.0...v8.78.0) (2026-07-10)
+
+
+### Features
+
+* upgrade fusillade split daemon runtime ([#1252](https://github.com/doublewordai/control-layer/issues/1252)) ([6c0607c](https://github.com/doublewordai/control-layer/commit/6c0607cdac1d7b0daafe65d209fbd6587405e6a6))
+
+## [8.77.0](https://github.com/doublewordai/control-layer/compare/v8.76.0...v8.77.0) (2026-07-10)
+
+
+### Features
+
+* serve /usage from user_model_usage_daily rollup (COR-506 cutover) ([#1248](https://github.com/doublewordai/control-layer/issues/1248)) ([48187a0](https://github.com/doublewordai/control-layer/commit/48187a054ce67db01ff8512590d53bc7df649df1))
+
+## [8.76.0](https://github.com/doublewordai/control-layer/compare/v8.75.1...v8.76.0) (2026-07-09)
+
+
+### Features
+
+* make user balances a synchronously-maintained read model ([#1238](https://github.com/doublewordai/control-layer/issues/1238)) ([64483c0](https://github.com/doublewordai/control-layer/commit/64483c01b998cdbdd20abdab4ae37a2eba8f327a))
+
+## [8.75.1](https://github.com/doublewordai/control-layer/compare/v8.75.0...v8.75.1) (2026-07-09)
+
+
+### Bug Fixes
+
+* dont flatten asst and tool result blocks in anthropic adapter ([#1247](https://github.com/doublewordai/control-layer/issues/1247)) ([9ec3d15](https://github.com/doublewordai/control-layer/commit/9ec3d1503c0f1489b2d6b236e74db562f2d2a92d))
+
+## [8.75.0](https://github.com/doublewordai/control-layer/compare/v8.74.1...v8.75.0) (2026-07-09)
+
+
+### Features
+
+* cap unverified users' upload volume instead of throttling throughput ([#1204](https://github.com/doublewordai/control-layer/issues/1204)) ([eaa7170](https://github.com/doublewordai/control-layer/commit/eaa717035dfecddd282b51ec8faaab7eeafa9875))
+
+## [8.74.1](https://github.com/doublewordai/control-layer/compare/v8.74.0...v8.74.1) (2026-07-09)
+
+
+### Bug Fixes
+
+* fusillade 20.0.2 ([#1241](https://github.com/doublewordai/control-layer/issues/1241)) ([d585d09](https://github.com/doublewordai/control-layer/commit/d585d09996d86101ec29ec0baf5d57180afa4190))
+
+## [8.74.0](https://github.com/doublewordai/control-layer/compare/v8.73.0...v8.74.0) (2026-07-08)
+
+
+### Features
+
+* default pending request counts to batch tier ([#1242](https://github.com/doublewordai/control-layer/issues/1242)) ([cdc6aae](https://github.com/doublewordai/control-layer/commit/cdc6aaee4e6d50bc62268bf50e3efdaca7c1aad8))
+
+## [8.73.0](https://github.com/doublewordai/control-layer/compare/v8.72.1...v8.73.0) (2026-07-08)
+
+
+### Features
+
+* analytics batcher notification for daily usage aggregations ([#1234](https://github.com/doublewordai/control-layer/issues/1234)) ([5eb8918](https://github.com/doublewordai/control-layer/commit/5eb891889198eb629c58d1dfe1a75341337aca37))
+* enable automatic prefix caching with top level cache control ma… ([#1239](https://github.com/doublewordai/control-layer/issues/1239)) ([7610bec](https://github.com/doublewordai/control-layer/commit/7610bec3d80f7de8f4cc4da8d5a93c62b6068a51))
+
+## [8.72.1](https://github.com/doublewordai/control-layer/compare/v8.72.0...v8.72.1) (2026-07-08)
+
+
+### Bug Fixes
+
+* bump onwards to 0.34.5 ([#1236](https://github.com/doublewordai/control-layer/issues/1236)) ([a7e11d4](https://github.com/doublewordai/control-layer/commit/a7e11d47e70472b0b208152f41eb7b1cf4129c81))
+* classify unsupported response payloads as non-retryable ([#1233](https://github.com/doublewordai/control-layer/issues/1233)) ([b454389](https://github.com/doublewordai/control-layer/commit/b454389ca6de0648a2273d386acdc92c2639eb40))
+* list accessible models without credit filtering ([#1237](https://github.com/doublewordai/control-layer/issues/1237)) ([0ea2834](https://github.com/doublewordai/control-layer/commit/0ea28343c5a1de840fcfd69e6b773975f7ad16e0))
+
+## [8.72.0](https://github.com/doublewordai/control-layer/compare/v8.71.0...v8.72.0) (2026-07-07)
+
+
+### Features
+
+* fusillade 20.0.0 ([#1231](https://github.com/doublewordai/control-layer/issues/1231)) ([1cac7ce](https://github.com/doublewordai/control-layer/commit/1cac7ce2c365d0d6e721d484914adba067f64fe0))
+
+## [8.71.0](https://github.com/doublewordai/control-layer/compare/v8.70.3...v8.71.0) (2026-07-06)
+
+
+### Features
+
+* zero-data-retention for flex (encryption) and realtime (non-persistence) ([#1218](https://github.com/doublewordai/control-layer/issues/1218)) ([7248f88](https://github.com/doublewordai/control-layer/commit/7248f880ab02228fef2ef58e17e89b294d873e11))
+
+## [8.70.3](https://github.com/doublewordai/control-layer/compare/v8.70.2...v8.70.3) (2026-07-06)
+
+
+### Bug Fixes
+
+* **deps:** bump onwards to 0.34.3 ([#1227](https://github.com/doublewordai/control-layer/issues/1227)) ([1c93378](https://github.com/doublewordai/control-layer/commit/1c93378fde99a139db62a1b2fa37523eab2119a3))
+
+## [8.70.2](https://github.com/doublewordai/control-layer/compare/v8.70.1...v8.70.2) (2026-07-06)
+
+
+### Bug Fixes
+
+* some sdks inject extra blocks that invalidate cache, remove em ([#1224](https://github.com/doublewordai/control-layer/issues/1224)) ([064dbf7](https://github.com/doublewordai/control-layer/commit/064dbf70c5876e968310bead4c792f63518beafd))
+
+## [8.70.1](https://github.com/doublewordai/control-layer/compare/v8.70.0...v8.70.1) (2026-07-03)
+
+
+### Bug Fixes
+
+* disable batch capacity pending counts by default ([#1222](https://github.com/doublewordai/control-layer/issues/1222)) ([051c737](https://github.com/doublewordai/control-layer/commit/051c73777bca6c47d9abfca2c2cef2be09b37c63))
+
+## [8.70.0](https://github.com/doublewordai/control-layer/compare/v8.69.0...v8.70.0) (2026-07-02)
+
+
+### Features
+
+* surface zero data retention to org members (summary + org/profile pages) ([#1217](https://github.com/doublewordai/control-layer/issues/1217)) ([db5f1e9](https://github.com/doublewordai/control-layer/commit/db5f1e92325c23d3da272d73e89c91436d7cafe7))
+* tool definitions included in inour caching ([#1220](https://github.com/doublewordai/control-layer/issues/1220)) ([c82fb39](https://github.com/doublewordai/control-layer/commit/c82fb39dba91709ff0b43aab10473167514bb5b6))
+
+## [8.69.0](https://github.com/doublewordai/control-layer/compare/v8.68.3...v8.69.0) (2026-07-02)
+
+
+### Features
+
+* account-wide zero data retention toggle for users and orgs ([#1214](https://github.com/doublewordai/control-layer/issues/1214)) ([67e9612](https://github.com/doublewordai/control-layer/commit/67e961224b3f36e8ada222e1c1450b834eadbeac))
+
+
+### Bug Fixes
+
+* route flex requests through hidden batch keys ([#1215](https://github.com/doublewordai/control-layer/issues/1215)) ([58580e1](https://github.com/doublewordai/control-layer/commit/58580e1b4e3ab97b180de7a950ffe4720c92c381))
+
+## [8.68.3](https://github.com/doublewordai/control-layer/compare/v8.68.2...v8.68.3) (2026-07-01)
+
+
+### Bug Fixes
+
+* **db:** bound credits_transactions autovacuum + raise user_id stats target ([#1212](https://github.com/doublewordai/control-layer/issues/1212)) ([5cb550b](https://github.com/doublewordai/control-layer/commit/5cb550b1132764b08cf4cedd829163f1127d9ae2))
+
+## [8.68.2](https://github.com/doublewordai/control-layer/compare/v8.68.1...v8.68.2) (2026-07-01)
+
+
+### Bug Fixes
+
+* optimize onwards config balance queries ([#1210](https://github.com/doublewordai/control-layer/issues/1210)) ([0ad44f2](https://github.com/doublewordai/control-layer/commit/0ad44f2b4f1740d70ef36c827fac150efbcc3aff))
+* **perf:** defer cache classify-await into the SSE stream so it never holds the first token ([#1208](https://github.com/doublewordai/control-layer/issues/1208)) ([7316834](https://github.com/doublewordai/control-layer/commit/73168347509e293de018da0efe0bd37b1279a1b1))
+
+## [8.68.1](https://github.com/doublewordai/control-layer/compare/v8.68.0...v8.68.1) (2026-07-01)
+
+
+### Bug Fixes
+
+* stop logging tool response bodies and serde body fragments ([#1202](https://github.com/doublewordai/control-layer/issues/1202)) ([f21c29b](https://github.com/doublewordai/control-layer/commit/f21c29b82b232855365b9c8f12507b5c1895da50))
+
+## [8.68.0](https://github.com/doublewordai/control-layer/compare/v8.67.1...v8.68.0) (2026-06-30)
+
+
+### Features
+
+* global config for activated cache ttl's, and param errors surfacing t… ([#1206](https://github.com/doublewordai/control-layer/issues/1206)) ([1712a07](https://github.com/doublewordai/control-layer/commit/1712a077d4f53e940a9a7aca0069cb30725c4298))
+
+## [8.67.1](https://github.com/doublewordai/control-layer/compare/v8.67.0...v8.67.1) (2026-06-30)
+
+
+### Bug Fixes
+
+* extra prometheus markers for dashboard ([#1201](https://github.com/doublewordai/control-layer/issues/1201)) ([85c2a34](https://github.com/doublewordai/control-layer/commit/85c2a347a669d8cab0fb912c8b5a688a5a0ec79a))
+
+## [8.67.0](https://github.com/doublewordai/control-layer/compare/v8.66.0...v8.67.0) (2026-06-30)
+
+
+### Features
+
+* api wiring for adding/editing/deleting input cache pricing tariffs ([#1198](https://github.com/doublewordai/control-layer/issues/1198)) ([6608b0c](https://github.com/doublewordai/control-layer/commit/6608b0ca297c7967c215b39201c62408b4f23823))
+
+## [8.66.0](https://github.com/doublewordai/control-layer/compare/v8.65.1...v8.66.0) (2026-06-29)
+
+
+### Features
+
+* /v1/messages parity - batch endpoint and flex tier ([#1191](https://github.com/doublewordai/control-layer/issues/1191)) ([519afa6](https://github.com/doublewordai/control-layer/commit/519afa612f468b4347eb44863c10265940462fc1))
+* **prompt-cache:** Prometheus instrumentation for cached-input pricing ([#1196](https://github.com/doublewordai/control-layer/issues/1196)) ([7bb9112](https://github.com/doublewordai/control-layer/commit/7bb9112c386d899fdb648accefe03fda9f24eea1))
+
+## [8.65.1](https://github.com/doublewordai/control-layer/compare/v8.65.0...v8.65.1) (2026-06-26)
+
+
+### Bug Fixes
+
+* enforce unique priority order for composite model components ([#1189](https://github.com/doublewordai/control-layer/issues/1189)) ([6ac734c](https://github.com/doublewordai/control-layer/commit/6ac734c4204c143ca409b3dcde4abdc254032bac))
+
+## [8.65.0](https://github.com/doublewordai/control-layer/compare/v8.64.0...v8.65.0) (2026-06-26)
+
+
+### Features
+
+* serve GET /v1/models in Anthropic format ([#1181](https://github.com/doublewordai/control-layer/issues/1181)) ([7ee3ac6](https://github.com/doublewordai/control-layer/commit/7ee3ac69c7b89466d5da7f666d8d3a563c4a554b))
+
+## [8.64.0](https://github.com/doublewordai/control-layer/compare/v8.63.0...v8.64.0) (2026-06-26)
+
+
+### Features
+
+* erase a deleted user's API keys and fusillade data ([#1174](https://github.com/doublewordai/control-layer/issues/1174)) ([c5182c8](https://github.com/doublewordai/control-layer/commit/c5182c8952036823bc0a734dc478382a7860c01c))
+
+## [8.63.0](https://github.com/doublewordai/control-layer/compare/v8.62.0...v8.63.0) (2026-06-25)
+
+
+### Features
+
+* input-caching ([#1172](https://github.com/doublewordai/control-layer/issues/1172)) ([9bf7a0b](https://github.com/doublewordai/control-layer/commit/9bf7a0b5631a3606a6d951ff8600b7a0577be40a))
+
+## [8.62.0](https://github.com/doublewordai/control-layer/compare/v8.61.3...v8.62.0) (2026-06-25)
+
+
+### Features
+
+* add Anthropic /v1/messages ingress ([#1177](https://github.com/doublewordai/control-layer/issues/1177)) ([d24bd11](https://github.com/doublewordai/control-layer/commit/d24bd11ca00a8ff797c310e89cc0cd5edd32e8c4))
+* support flex + streaming for chat completions and responses ([#1171](https://github.com/doublewordai/control-layer/issues/1171)) ([e48702a](https://github.com/doublewordai/control-layer/commit/e48702a1e812d322a3b4f74d2b7fc5f43a172aa9))
+
+## [8.61.3](https://github.com/doublewordai/control-layer/compare/v8.61.2...v8.61.3) (2026-06-24)
+
+
+### Bug Fixes
+
+* **deps:** bump onwards to 0.33.3 ([#1173](https://github.com/doublewordai/control-layer/issues/1173)) ([12d50c8](https://github.com/doublewordai/control-layer/commit/12d50c8d3424e647a371f529bc5a3e48b79300af))
+* stop sending generated display name to stripe on customer creation ([#1169](https://github.com/doublewordai/control-layer/issues/1169)) ([7870071](https://github.com/doublewordai/control-layer/commit/7870071ace5f91a593e1867f943c3421910d55fc))
+
+## [8.61.2](https://github.com/doublewordai/control-layer/compare/v8.61.1...v8.61.2) (2026-06-22)
+
+
+### Bug Fixes
+
+* **dashboard:** show a clean error message for failed responses ([#1153](https://github.com/doublewordai/control-layer/issues/1153)) ([d7011de](https://github.com/doublewordai/control-layer/commit/d7011de39f45c6139a284dbdfb74e45a1b632891))
+* **responses:** translate content parts in multi-step executor input ([#1161](https://github.com/doublewordai/control-layer/issues/1161)) ([ce50bd7](https://github.com/doublewordai/control-layer/commit/ce50bd7c13d525a299848772c11ed6965847f84c))
+
+## [8.61.1](https://github.com/doublewordai/control-layer/compare/v8.61.0...v8.61.1) (2026-06-19)
+
+
+### Bug Fixes
+
+* **deps:** bump fusillade to 19.0.0 ([#1162](https://github.com/doublewordai/control-layer/issues/1162)) ([e041b40](https://github.com/doublewordai/control-layer/commit/e041b40d7e86ff26d7d973bf7ee0f853230bb9d1))
+* **playground:** render reasoning from all backend fields ([#1158](https://github.com/doublewordai/control-layer/issues/1158)) ([e1ee0a6](https://github.com/doublewordai/control-layer/commit/e1ee0a6b22d89853f1e3d012ebde41ea21120ce0))
+
+## [8.61.0](https://github.com/doublewordai/control-layer/compare/v8.60.7...v8.61.0) (2026-06-18)
+
+
+### Features
+
+* **cors:** optional any-origin CORS without credentials ([#1155](https://github.com/doublewordai/control-layer/issues/1155)) ([c00b0a5](https://github.com/doublewordai/control-layer/commit/c00b0a51a2c0f83cf527aa8112e726a91ebc9c6a))
+
+
+### Bug Fixes
+
+* **cors:** correct scheme in default dev-frontend origin ([#1156](https://github.com/doublewordai/control-layer/issues/1156)) ([33b6b48](https://github.com/doublewordai/control-layer/commit/33b6b484f490d7d8c1e4034431e5326fe3831631))
+
+## [8.60.7](https://github.com/doublewordai/control-layer/compare/v8.60.6...v8.60.7) (2026-06-17)
+
+
+### Bug Fixes
+
+* block platform keys from doing inference ([#1148](https://github.com/doublewordai/control-layer/issues/1148)) ([5b25362](https://github.com/doublewordai/control-layer/commit/5b253627f8f92cb5cf498c3ab50b68a1045fab3a))
+* bump fusillade to 18.0.2 ([#1154](https://github.com/doublewordai/control-layer/issues/1154)) ([ca91646](https://github.com/doublewordai/control-layer/commit/ca916460e71a228fef258cdc0d66fdeb842d1096))
+
+## [8.60.6](https://github.com/doublewordai/control-layer/compare/v8.60.5...v8.60.6) (2026-06-16)
+
+
+### Bug Fixes
+
+* **image-normalizer:** don't re-sign URLs already in our own store ([#1150](https://github.com/doublewordai/control-layer/issues/1150)) ([2aaa8ab](https://github.com/doublewordai/control-layer/commit/2aaa8ab6f853594d6939aa2f723616d11d968be3))
+
+## [8.60.5](https://github.com/doublewordai/control-layer/compare/v8.60.4...v8.60.5) (2026-06-16)
+
+
+### Bug Fixes
+
+* bump fusillade ([#1144](https://github.com/doublewordai/control-layer/issues/1144)) ([eb14b5c](https://github.com/doublewordai/control-layer/commit/eb14b5c13bb7dd7bdaf9ff6dac594b11a08fe08f))
+
+## [8.60.4](https://github.com/doublewordai/control-layer/compare/v8.60.3...v8.60.4) (2026-06-15)
+
+
+### Bug Fixes
+
+* **deps:** bump onwards to 0.31.1 and fusillade to 18.0.0 ([#1140](https://github.com/doublewordai/control-layer/issues/1140)) ([ab97e7c](https://github.com/doublewordai/control-layer/commit/ab97e7c82ff0d8ef8bb39f61924365226c6f6af5))
+
+## [8.60.3](https://github.com/doublewordai/control-layer/compare/v8.60.2...v8.60.3) (2026-06-15)
+
+
+### Bug Fixes
+
+* count only successful requests in per-user model usage ([#1129](https://github.com/doublewordai/control-layer/issues/1129)) ([626ae97](https://github.com/doublewordai/control-layer/commit/626ae971c27476a06db21e950bc80ca782eccfcd))
+
+## [8.60.2](https://github.com/doublewordai/control-layer/compare/v8.60.1...v8.60.2) (2026-06-15)
+
+
+### Bug Fixes
+
+* any non success response when fetching images gets turned into a 502, implying an error on our server ([#1132](https://github.com/doublewordai/control-layer/issues/1132)) ([b500fbb](https://github.com/doublewordai/control-layer/commit/b500fbbd2e75a0c73967454c06bfc342dc834f6a))
+* onwards body limit ([#1135](https://github.com/doublewordai/control-layer/issues/1135)) ([1a66eac](https://github.com/doublewordai/control-layer/commit/1a66eac585ca659ddd9eb35d7207279de6270d74))
+* validate purpose on file upload ([#1137](https://github.com/doublewordai/control-layer/issues/1137)) ([eede166](https://github.com/doublewordai/control-layer/commit/eede166a5df3024c7268ce91fbbb86f99193e605))
+
+## [8.60.1](https://github.com/doublewordai/control-layer/compare/v8.60.0...v8.60.1) (2026-06-12)
+
+
+### Bug Fixes
+
+* **deps:** bump fusillade to 17.3.1 for batchless flex pending counts ([#1134](https://github.com/doublewordai/control-layer/issues/1134)) ([4ad4e88](https://github.com/doublewordai/control-layer/commit/4ad4e88c5bc49f9acc29d0bcc420d73269b33aec))
+
+## [8.60.0](https://github.com/doublewordai/control-layer/compare/v8.59.0...v8.60.0) (2026-06-11)
+
+
+### Features
+
+* standardise error logs into having metric emissions ([#1130](https://github.com/doublewordai/control-layer/issues/1130)) ([bfda345](https://github.com/doublewordai/control-layer/commit/bfda34584ed12fe179c087c1c3e89d26bbba398a))
+
+## [8.59.0](https://github.com/doublewordai/control-layer/compare/v8.58.1...v8.59.0) (2026-06-05)
+
+
+### Features
+
+* image input normalisation ([#1083](https://github.com/doublewordai/control-layer/issues/1083)) ([97d006c](https://github.com/doublewordai/control-layer/commit/97d006c4231dd00c490ce9fa94a3a6476dad38dc))
+
+
+### Bug Fixes
+
+* **openapi:** use Doubleword-served models in API doc examples ([#1125](https://github.com/doublewordai/control-layer/issues/1125)) ([27fc25f](https://github.com/doublewordai/control-layer/commit/27fc25fffd140c51874e8ec66dafc5e8db2b324f))
+
+## [8.58.1](https://github.com/doublewordai/control-layer/compare/v8.58.0...v8.58.1) (2026-06-03)
+
+
+### Performance Improvements
+
+* **sync:** raise onwards fallback resync default 10s-&gt;5min ([#1118](https://github.com/doublewordai/control-layer/issues/1118)) ([86b9049](https://github.com/doublewordai/control-layer/commit/86b9049a7dfb625b77174d02fbf3131fbe868519))
+* **sync:** stop api_keys no-op upserts from triggering onwards reloads ([#1119](https://github.com/doublewordai/control-layer/issues/1119)) ([d0ca45d](https://github.com/doublewordai/control-layer/commit/d0ca45d84bfb8c308817bc13b7e567f8655a673f))
+
+## [8.58.0](https://github.com/doublewordai/control-layer/compare/v8.57.0...v8.58.0) (2026-06-02)
+
+
+### Features
+
+* match initial purchase amount ([#1113](https://github.com/doublewordai/control-layer/issues/1113)) ([f09db56](https://github.com/doublewordai/control-layer/commit/f09db563e84f1daf324aaff488768197b085da3c))
+
+
+### Bug Fixes
+
+* **deps:** bump hickory-resolver to 0.26 + aws-sdk-s3 to 1.134 (closes 4 backend alerts) ([#1116](https://github.com/doublewordai/control-layer/issues/1116)) ([d90d7b0](https://github.com/doublewordai/control-layer/commit/d90d7b07a414f45d09cafaa1e15c7f8bc6528315))
+* Give the pre-tax total as credits, not the total. ([#1115](https://github.com/doublewordai/control-layer/issues/1115)) ([7abae48](https://github.com/doublewordai/control-layer/commit/7abae48b94f20f26477e9290987a8e7859fa0fea))
+
+## [8.57.0](https://github.com/doublewordai/control-layer/compare/v8.56.0...v8.57.0) (2026-06-01)
+
+
+### Features
+
+* add pending request decay window ([#1107](https://github.com/doublewordai/control-layer/issues/1107)) ([5eda366](https://github.com/doublewordai/control-layer/commit/5eda3665580509ab8466948bc14f66ac2499a066))
+
+
+### Bug Fixes
+
+* **deps:** bump tar from 0.4.45 to 0.4.46 in /dwctl ([#1109](https://github.com/doublewordai/control-layer/issues/1109)) ([5381f6d](https://github.com/doublewordai/control-layer/commit/5381f6d54f1c6832d5b3f053e963f84fe008a8b2))
+
+## [8.56.0](https://github.com/doublewordai/control-layer/compare/v8.55.0...v8.56.0) (2026-06-01)
+
+
+### Features
+
+* adds rate limits for unverified users ([#1105](https://github.com/doublewordai/control-layer/issues/1105)) ([3e07a01](https://github.com/doublewordai/control-layer/commit/3e07a01765170ac36a3ce436ca9e750da1c2a205))
+
+## [8.55.0](https://github.com/doublewordai/control-layer/compare/v8.54.2...v8.55.0) (2026-05-29)
+
+
+### Features
+
+* expose onwards 0.29 retry backoff per composite model ([#1097](https://github.com/doublewordai/control-layer/issues/1097)) ([fbe6717](https://github.com/doublewordai/control-layer/commit/fbe67170b33331eb01b9c43eba8e0b36d2faedef))
+* replace underway for response creation to use channel system ([#1101](https://github.com/doublewordai/control-layer/issues/1101)) ([9fdcb96](https://github.com/doublewordai/control-layer/commit/9fdcb963e8dbfcce295723242db4cce049ac5445))
+
+## [8.54.2](https://github.com/doublewordai/control-layer/compare/v8.54.1...v8.54.2) (2026-05-28)
+
+
+### Bug Fixes
+
+* **files:** return 400 not 500 for malformed multipart uploads ([#1102](https://github.com/doublewordai/control-layer/issues/1102)) ([8e11774](https://github.com/doublewordai/control-layer/commit/8e11774fb880b696e62836af6ea2532461c9a918))
+
+## [8.54.1](https://github.com/doublewordai/control-layer/compare/v8.54.0...v8.54.1) (2026-05-27)
+
+
+### Bug Fixes
+
+* **dashboard:** load provider icons via the icon proxy ([#1099](https://github.com/doublewordai/control-layer/issues/1099)) ([afaee05](https://github.com/doublewordai/control-layer/commit/afaee05c756a90860dc0e67a79ccc1260e95e344))
+
+## [8.54.0](https://github.com/doublewordai/control-layer/compare/v8.53.0...v8.54.0) (2026-05-27)
+
+
+### Features
+
+* proxy provider-display-config icons through the API ([#1096](https://github.com/doublewordai/control-layer/issues/1096)) ([f460543](https://github.com/doublewordai/control-layer/commit/f4605435070461edddcd933c1c70737ebc00ba09))
+
+## [8.53.0](https://github.com/doublewordai/control-layer/compare/v8.52.2...v8.53.0) (2026-05-26)
+
+
+### Features
+
+* add configurable browser security response headers ([#1091](https://github.com/doublewordai/control-layer/issues/1091)) ([0357624](https://github.com/doublewordai/control-layer/commit/03576247b13cb70b26f4338624b039c4153d8df8))
+
+## [8.52.2](https://github.com/doublewordai/control-layer/compare/v8.52.1...v8.52.2) (2026-05-21)
+
+
+### Bug Fixes
+
+* **openapi:** gate admin spec behind admin auth and disable by default ([#1089](https://github.com/doublewordai/control-layer/issues/1089)) ([56b145c](https://github.com/doublewordai/control-layer/commit/56b145ce6f8932bedaffc2f4d07a1009c2b7e3c4))
+
+## [8.52.1](https://github.com/doublewordai/control-layer/compare/v8.52.0...v8.52.1) (2026-05-20)
+
+
+### Bug Fixes
+
+* **organizations:** verify and validate contact-email changes ([#1080](https://github.com/doublewordai/control-layer/issues/1080)) ([4f91377](https://github.com/doublewordai/control-layer/commit/4f91377ed7e10f32e1c607073df01beda27d8591))
+
+## [8.52.0](https://github.com/doublewordai/control-layer/compare/v8.51.0...v8.52.0) (2026-05-20)
+
+
+### Features
+
+* **usage:** scope /usage to active organization and accept user_id filter ([#1086](https://github.com/doublewordai/control-layer/issues/1086)) ([1d4a05c](https://github.com/doublewordai/control-layer/commit/1d4a05c66f063176232d43630e408ffa065b3426))
+
+## [8.51.0](https://github.com/doublewordai/control-layer/compare/v8.50.0...v8.51.0) (2026-05-20)
+
+
+### Features
+
+* single request deletion ([#1082](https://github.com/doublewordai/control-layer/issues/1082)) ([379e705](https://github.com/doublewordai/control-layer/commit/379e70597935e095cc7131d7137678dfc1b6585c))
+* unified http client ([#1078](https://github.com/doublewordai/control-layer/issues/1078)) ([106b78e](https://github.com/doublewordai/control-layer/commit/106b78e4ab775e425d29fa3fe6ffdc1f7eb80004))
+
+
+### Bug Fixes
+
+* open responses compliant deletion ([#1084](https://github.com/doublewordai/control-layer/issues/1084)) ([2de7390](https://github.com/doublewordai/control-layer/commit/2de7390227ce2376741902e54104ee4d731a9c63))
+
+## [8.50.0](https://github.com/doublewordai/control-layer/compare/v8.49.1...v8.50.0) (2026-05-15)
+
+
+### Features
+
+* Remove virtual batches ([#1065](https://github.com/doublewordai/control-layer/issues/1065)) ([3a30d90](https://github.com/doublewordai/control-layer/commit/3a30d90daa0b9363770a45691a96e80fd8141afc))
+
+
+### Bug Fixes
+
+* Bump fusillade to speedup batch page query ([#1077](https://github.com/doublewordai/control-layer/issues/1077)) ([970f7c2](https://github.com/doublewordai/control-layer/commit/970f7c28fb13ed8de41594128af53a4859f6221d))
+
+## [8.49.1](https://github.com/doublewordai/control-layer/compare/v8.49.0...v8.49.1) (2026-05-14)
+
+
+### Bug Fixes
+
+* **endpoints:** paginate edit modal and stop dropping models on save ([#1071](https://github.com/doublewordai/control-layer/issues/1071)) ([73c2073](https://github.com/doublewordai/control-layer/commit/73c207353f4e57e0bccf2c5e072e1e2ac2fdf6aa))
+
+## [8.49.0](https://github.com/doublewordai/control-layer/compare/v8.48.0...v8.49.0) (2026-05-13)
+
+
+### Features
+
+* create response UI ([#1067](https://github.com/doublewordai/control-layer/issues/1067)) ([c6e69e3](https://github.com/doublewordai/control-layer/commit/c6e69e37c6688acf26139e07daee99f931642d41))
+
+
+### Bug Fixes
+
+* **responses:** mark parent row processing during multi-step loop ([#1069](https://github.com/doublewordai/control-layer/issues/1069)) ([1b86515](https://github.com/doublewordai/control-layer/commit/1b865152c24197cf3bcf4bd8c764935397a9f510))
+* **responses:** terminate fusillade row on client cancel ([#1070](https://github.com/doublewordai/control-layer/issues/1070)) ([602df7f](https://github.com/doublewordai/control-layer/commit/602df7fa568d7f6096efdee7f1672af3da9b167c))
+
+## [8.48.0](https://github.com/doublewordai/control-layer/compare/v8.47.0...v8.48.0) (2026-05-11)
+
+
+### Features
+
+* **chat-completions:** support service_tier:"flex" via fusillade ([#1056](https://github.com/doublewordai/control-layer/issues/1056)) ([20b77ef](https://github.com/doublewordai/control-layer/commit/20b77ef1b6fe9699d3af1ed2e0f4fd4b35906ed8))
+
+
+### Bug Fixes
+
+* **responses:** wire DwctlRequestProcessor end-to-end on the flex daemon path ([#1064](https://github.com/doublewordai/control-layer/issues/1064)) ([66e7564](https://github.com/doublewordai/control-layer/commit/66e756425271f0c12171cab249d1d127659fd1af))
+
+## [8.47.0](https://github.com/doublewordai/control-layer/compare/v8.46.4...v8.47.0) (2026-05-08)
+
+
+### Features
+
+* **api:** explain modality-blocked 403s in AI proxy errors ([#1062](https://github.com/doublewordai/control-layer/issues/1062)) ([4e32c41](https://github.com/doublewordai/control-layer/commit/4e32c41353f8748f1185a29e6e9fa8f4ff08132a))
+* redesign endpoint model editing UX ([#1060](https://github.com/doublewordai/control-layer/issues/1060)) ([c26ed46](https://github.com/doublewordai/control-layer/commit/c26ed46af8b8b686ce35f0c569bc4853c3a26825))
+
+## [8.46.4](https://github.com/doublewordai/control-layer/compare/v8.46.3...v8.46.4) (2026-05-08)
+
+
+### Bug Fixes
+
+* **responses:** make complete-response idempotent against terminal-state rows ([#1050](https://github.com/doublewordai/control-layer/issues/1050)) ([1bbec2d](https://github.com/doublewordai/control-layer/commit/1bbec2df3178152cce05db642ff01caae744555d))
+* **responses:** translate Open Responses input items to chat-completions shape ([#1058](https://github.com/doublewordai/control-layer/issues/1058)) ([7f700c4](https://github.com/doublewordai/control-layer/commit/7f700c43537259e7a589e4d62cfaae7dba795728))
+* **responses:** wire service_tier:flex to the daemon for /v1/responses ([#1059](https://github.com/doublewordai/control-layer/issues/1059)) ([35ff4f1](https://github.com/doublewordai/control-layer/commit/35ff4f1fc5e045081664df89bdcb6d0302657bf8))
+
+## [8.46.3](https://github.com/doublewordai/control-layer/compare/v8.46.2...v8.46.3) (2026-05-07)
+
+
+### Bug Fixes
+
+* bump fusillade + minor deps ([#1054](https://github.com/doublewordai/control-layer/issues/1054)) ([306ef31](https://github.com/doublewordai/control-layer/commit/306ef315b30786b4194240edea824de1b6560724))
+
+## [8.46.2](https://github.com/doublewordai/control-layer/compare/v8.46.1...v8.46.2) (2026-05-07)
+
+
+### Bug Fixes
+
+* Do not record requests as successful in outlet/http-analytics if they actually had errors mid-sse-stream ([#1048](https://github.com/doublewordai/control-layer/issues/1048)) ([2b6e252](https://github.com/doublewordai/control-layer/commit/2b6e252e353445c97d5c09c713f276b162a0ee61))
+
+## [8.46.1](https://github.com/doublewordai/control-layer/compare/v8.46.0...v8.46.1) (2026-05-07)
+
+
+### Bug Fixes
+
+* pass through client-side tool_calls instead of dispatching them ([#1049](https://github.com/doublewordai/control-layer/issues/1049)) ([88ac176](https://github.com/doublewordai/control-layer/commit/88ac176d60b0a0b518d7b7b4ae3f5ff3d48ef129))
+
+## [8.46.0](https://github.com/doublewordai/control-layer/compare/v8.45.0...v8.46.0) (2026-05-05)
+
+
+### Features
+
+* **webhooks:** allow org members read-only access to org webhooks ([#1043](https://github.com/doublewordai/control-layer/issues/1043)) ([4bf5b54](https://github.com/doublewordai/control-layer/commit/4bf5b54142b57d34bdf2456202f1db30d539461f))
+
+
+### Bug Fixes
+
+* **deps:** clear all 36 open Dependabot vulnerabilities ([#1045](https://github.com/doublewordai/control-layer/issues/1045)) ([fa79316](https://github.com/doublewordai/control-layer/commit/fa793161b73ae32432cd8a7d1e5f2ca0554469c2))
+
+## [8.45.0](https://github.com/doublewordai/control-layer/compare/v8.44.3...v8.45.0) (2026-04-30)
+
+
+### Features
+
+* dwctl migration for multi-step response analytics linkage ([#1036](https://github.com/doublewordai/control-layer/issues/1036)) ([d9eb4bd](https://github.com/doublewordai/control-layer/commit/d9eb4bd562b507183cf8cb2dc6f64fab78b7bff9))
+
+## [8.44.3](https://github.com/doublewordai/control-layer/compare/v8.44.2...v8.44.3) (2026-04-28)
+
+
+### Bug Fixes
+
+* preserve upstream error codes instead of wrapping as 500 ([#1031](https://github.com/doublewordai/control-layer/issues/1031)) ([ddd7079](https://github.com/doublewordai/control-layer/commit/ddd7079c1af3e12e6b4e4d7e7f10a5dd7824731f))
+
+## [8.44.2](https://github.com/doublewordai/control-layer/compare/v8.44.1...v8.44.2) (2026-04-27)
+
+
+### Bug Fixes
+
+* filter priority from queue metrics ([#1029](https://github.com/doublewordai/control-layer/issues/1029)) ([89c92d5](https://github.com/doublewordai/control-layer/commit/89c92d57c6151e5e26818abd5b93c91a6e68db7d))
+
+## [8.44.1](https://github.com/doublewordai/control-layer/compare/v8.44.0...v8.44.1) (2026-04-27)
+
+
+### Bug Fixes
+
+* batch id attribution and completion window filtering ([#1025](https://github.com/doublewordai/control-layer/issues/1025)) ([2928686](https://github.com/doublewordai/control-layer/commit/29286866bbe40991c09b3a601899ca841d23d41b))
+
+## [8.44.0](https://github.com/doublewordai/control-layer/compare/v8.43.0...v8.44.0) (2026-04-25)
+
+
+### Features
+
+* service_tier and background handlers ([#1007](https://github.com/doublewordai/control-layer/issues/1007)) ([43e4239](https://github.com/doublewordai/control-layer/commit/43e4239ccb7f033ccb94f6f47dbd97c96a4c9531))
+
+## [8.43.0](https://github.com/doublewordai/control-layer/compare/v8.42.3...v8.43.0) (2026-04-24)
+
+
+### Features
+
+* mobile swimlane view for models page ([#1022](https://github.com/doublewordai/control-layer/issues/1022)) ([4237a96](https://github.com/doublewordai/control-layer/commit/4237a96f5a045f012e753e49d66c786cc4147f35))
+
+## [8.42.3](https://github.com/doublewordai/control-layer/compare/v8.42.2...v8.42.3) (2026-04-22)
+
+
+### Bug Fixes
+
+* models sort ([#1016](https://github.com/doublewordai/control-layer/issues/1016)) ([2bd3635](https://github.com/doublewordai/control-layer/commit/2bd36356dff5cc393448366d43673598004fd129))
+
+## [8.42.2](https://github.com/doublewordai/control-layer/compare/v8.42.1...v8.42.2) (2026-04-22)
+
+
+### Bug Fixes
+
+* fmt changelog ([007cc7d](https://github.com/doublewordai/control-layer/commit/007cc7dd78003203818b10eeb2a346b0c2fb2898))
+
+## [8.42.1](https://github.com/doublewordai/control-layer/compare/v8.42.0...v8.42.1) (2026-04-22)
+
+
+### Bug Fixes
+
+* updated readme formatting ([41f0e63](https://github.com/doublewordai/control-layer/commit/41f0e634506ea48a0699c6956dcd2eab4ab2fa73))
+
+## [8.42.0](https://github.com/doublewordai/control-layer/compare/v8.41.0...v8.42.0) (2026-04-22)
+
+
+### Features
+
+* upgrade fusillade 16.3.0 and switch async view to service_tier=flex ([#1009](https://github.com/doublewordai/control-layer/issues/1009)) ([c98bc38](https://github.com/doublewordai/control-layer/commit/c98bc386e1de4b19e3732a6771f613cd90c90c13))
+
+## [8.41.0](https://github.com/doublewordai/control-layer/compare/v8.40.1...v8.41.0) (2026-04-17)
+
+
+### Features
+
+* cascade batch state to child requests via background job ([#1001](https://github.com/doublewordai/control-layer/issues/1001)) ([0071c85](https://github.com/doublewordai/control-layer/commit/0071c85cdb0a8139e568be31bf6e61c06ba3854f))
+
+## [8.40.1](https://github.com/doublewordai/control-layer/compare/v8.40.0...v8.40.1) (2026-04-16)
+
+
+### Bug Fixes
+
+* center tooltips and make model/user cells click-to-copy ([#998](https://github.com/doublewordai/control-layer/issues/998)) ([e2fb2f5](https://github.com/doublewordai/control-layer/commit/e2fb2f5fab090e4265e1236ff94f7dc553b466e6))
+
+## [8.40.0](https://github.com/doublewordai/control-layer/compare/v8.39.0...v8.40.0) (2026-04-16)
+
+
+### Features
+
+* async-ui followups - onwards 0.24.2, user in metadata, cleaner batch view ([#995](https://github.com/doublewordai/control-layer/issues/995)) ([7284c07](https://github.com/doublewordai/control-layer/commit/7284c0762194fd4b446d5141dc372d8af5832c48))
+
+
+### Bug Fixes
+
+* bump fusillade to 16.1.2 ([#997](https://github.com/doublewordai/control-layer/issues/997)) ([24117da](https://github.com/doublewordai/control-layer/commit/24117da746058abbd4cd6bb3f52d02e521926851))
+
+## [8.39.0](https://github.com/doublewordai/control-layer/compare/v8.38.2...v8.39.0) (2026-04-15)
+
+
+### Features
+
+* async requests UI and streamlined batch experience ([#989](https://github.com/doublewordai/control-layer/issues/989)) ([76cd01b](https://github.com/doublewordai/control-layer/commit/76cd01baff9fe6b36d22d5549f92a03524aeb3c8))
+
+## [8.38.2](https://github.com/doublewordai/control-layer/compare/v8.38.1...v8.38.2) (2026-04-15)
+
+
+### Bug Fixes
+
+* batch creation from sync respects queue capacity, jobs backoff and retry ([#990](https://github.com/doublewordai/control-layer/issues/990)) ([dafed4a](https://github.com/doublewordai/control-layer/commit/dafed4a072eae6e638fcf26ff25503af84603abc))
+
+## [8.38.1](https://github.com/doublewordai/control-layer/compare/v8.38.0...v8.38.1) (2026-04-15)
+
+
+### Bug Fixes
+
+* bump onwards to 0.24.1 ([#991](https://github.com/doublewordai/control-layer/issues/991)) ([9058b99](https://github.com/doublewordai/control-layer/commit/9058b99cdf8ea64b01032c55503337c76ca88658))
+
+## [8.38.0](https://github.com/doublewordai/control-layer/compare/v8.37.1...v8.38.0) (2026-04-14)
+
+
+### Features
+
+* connections role for gating feature ([#981](https://github.com/doublewordai/control-layer/issues/981)) ([5ce28e2](https://github.com/doublewordai/control-layer/commit/5ce28e212fa7a52299e4328451210079a4f30757))
+
+## [8.37.1](https://github.com/doublewordai/control-layer/compare/v8.37.0...v8.37.1) (2026-04-13)
+
+
+### Bug Fixes
+
+* document dynamo nvext.agent_hints.priority injection path ([#984](https://github.com/doublewordai/control-layer/issues/984)) ([cf613b0](https://github.com/doublewordai/control-layer/commit/cf613b0d90cf1a224bbaa817e22640bb0452c28c))
+
+## [8.37.0](https://github.com/doublewordai/control-layer/compare/v8.36.0...v8.37.0) (2026-04-13)
+
+
+### Features
+
+* allow platform managers to use any batch completion window ([#978](https://github.com/doublewordai/control-layer/issues/978)) ([5ac8ef5](https://github.com/doublewordai/control-layer/commit/5ac8ef5de021d67092b3952e3f45a5425083237e))
+* wire fusillade deadline-priority injection into batch_daemon config ([#980](https://github.com/doublewordai/control-layer/issues/980)) ([f653871](https://github.com/doublewordai/control-layer/commit/f65387119bc11c9632ecf5f3d49185335c877fea))
+
+## [8.36.0](https://github.com/doublewordai/control-layer/compare/v8.35.1...v8.36.0) (2026-04-10)
+
+
+### Features
+
+* more transparent and intuitive handling of errors in ingested jsonl ([#967](https://github.com/doublewordai/control-layer/issues/967)) ([a9a7365](https://github.com/doublewordai/control-layer/commit/a9a7365afd45a03c87ba7c8107dc555fd0a2f440))
+
+
+### Bug Fixes
+
+* missed an index migration ([#975](https://github.com/doublewordai/control-layer/issues/975)) ([9643080](https://github.com/doublewordai/control-layer/commit/9643080edb66bd6f5446c229ca65937a6dcb2a72))
+
+## [8.35.1](https://github.com/doublewordai/control-layer/compare/v8.35.0...v8.35.1) (2026-04-10)
+
+
+### Bug Fixes
+
+* hide reasoning tokens if zero ([#970](https://github.com/doublewordai/control-layer/issues/970)) ([f647cd9](https://github.com/doublewordai/control-layer/commit/f647cd9a70fc5f9ce74a8d184adf1291ceb9118d))
+
+## [8.35.0](https://github.com/doublewordai/control-layer/compare/v8.34.0...v8.35.0) (2026-04-09)
+
+
+### Features
+
+* expose reasoning token analytics ([#939](https://github.com/doublewordai/control-layer/issues/939)) ([070fbaa](https://github.com/doublewordai/control-layer/commit/070fbaaf3a5166e56390fb8ac780dd9ab4e8817e))
+
+## [8.34.0](https://github.com/doublewordai/control-layer/compare/v8.33.4...v8.34.0) (2026-04-09)
+
+
+### Features
+
+* external connections ([#956](https://github.com/doublewordai/control-layer/issues/956)) ([61df97b](https://github.com/doublewordai/control-layer/commit/61df97b20e7895d9f01224b9d37a222400abcb35))
+
+## [8.33.4](https://github.com/doublewordai/control-layer/compare/v8.33.3...v8.33.4) (2026-04-09)
+
+
+### Bug Fixes
+
+* update cost names ([#963](https://github.com/doublewordai/control-layer/issues/963)) ([a671cde](https://github.com/doublewordai/control-layer/commit/a671cde8a491cecc3832b9c27e2a5ad9c810a70d))
+
+## [8.33.3](https://github.com/doublewordai/control-layer/compare/v8.33.2...v8.33.3) (2026-04-08)
+
+
+### Bug Fixes
+
+* allow standard users to read all provider display configs ([#959](https://github.com/doublewordai/control-layer/issues/959)) ([8b9ae4e](https://github.com/doublewordai/control-layer/commit/8b9ae4e5e12e1f2acd8334eaccc8aaa04116ca1c))
+
+## [8.33.2](https://github.com/doublewordai/control-layer/compare/v8.33.1...v8.33.2) (2026-04-07)
+
+
+### Bug Fixes
+
+* autotopup fixes ([#940](https://github.com/doublewordai/control-layer/issues/940)) ([ab79595](https://github.com/doublewordai/control-layer/commit/ab795952ed0ab73bc402d84ee9b669df34905f27))
+* bump fusillade for new reassembler ([#958](https://github.com/doublewordai/control-layer/issues/958)) ([be5d4aa](https://github.com/doublewordai/control-layer/commit/be5d4aa7ba9f52dda5f2a883863942cca47eb704))
+
+## [8.33.1](https://github.com/doublewordai/control-layer/compare/v8.33.0...v8.33.1) (2026-04-07)
+
+
+### Bug Fixes
+
+* allow standard users to load provider display configs ([#950](https://github.com/doublewordai/control-layer/issues/950)) ([ae649e6](https://github.com/doublewordai/control-layer/commit/ae649e6bed6eab1633c0b1b5d414512f904c8e9a))
+
+## [8.33.0](https://github.com/doublewordai/control-layer/compare/v8.32.1...v8.33.0) (2026-04-02)
+
+
+### Features
+
+* add live reload for config.yaml ([#879](https://github.com/doublewordai/control-layer/issues/879)) ([7394715](https://github.com/doublewordai/control-layer/commit/73947151b95b8ca403eff6a33f8b851573516543))
+* add provider display configuration to model catalog ([#945](https://github.com/doublewordai/control-layer/issues/945)) ([ad14021](https://github.com/doublewordai/control-layer/commit/ad14021f92c7b6c13cad14b7f06b7dfdd6ad9ebd))
+
+## [8.32.1](https://github.com/doublewordai/control-layer/compare/v8.32.0...v8.32.1) (2026-03-31)
+
+
+### Bug Fixes
+
+* update personal domain list ([#943](https://github.com/doublewordai/control-layer/issues/943)) ([b29cd0a](https://github.com/doublewordai/control-layer/commit/b29cd0a7a1ada44ceec50467a8dbc9c08efd046e))
+
+## [8.32.0](https://github.com/doublewordai/control-layer/compare/v8.31.1...v8.32.0) (2026-03-31)
+
+
+### Features
+
+* org auto-enrollment ([#938](https://github.com/doublewordai/control-layer/issues/938)) ([2563db3](https://github.com/doublewordai/control-layer/commit/2563db35e29c20027b18fa27436ab5778a8e7ec9))
+* self serve orgs ([#936](https://github.com/doublewordai/control-layer/issues/936)) ([ab8b48f](https://github.com/doublewordai/control-layer/commit/ab8b48fcc9edc52ba9c17983ee7338aaba71675c))
+
+## [8.31.1](https://github.com/doublewordai/control-layer/compare/v8.31.0...v8.31.1) (2026-03-31)
+
+
+### Bug Fixes
+
+* Handle errors appearing in sse streams ([#934](https://github.com/doublewordai/control-layer/issues/934)) ([dce40fa](https://github.com/doublewordai/control-layer/commit/dce40faa9db51322de3f610ef1976e94cf26d9d5))
+
+## [8.31.0](https://github.com/doublewordai/control-layer/compare/v8.30.2...v8.31.0) (2026-03-31)
+
+
+### Features
+
+* migration to allow multiple orgs with same email ([#933](https://github.com/doublewordai/control-layer/issues/933)) ([f2f3a16](https://github.com/doublewordai/control-layer/commit/f2f3a169603849de03f60b4412ad7bd2cc925dc6))
+
+## [8.30.2](https://github.com/doublewordai/control-layer/compare/v8.30.1...v8.30.2) (2026-03-31)
+
+
+### Bug Fixes
+
+* bump fusillade 14.2.0 ([#931](https://github.com/doublewordai/control-layer/issues/931)) ([81d7b6b](https://github.com/doublewordai/control-layer/commit/81d7b6b7edde045f7530ce0800fb4b41cab70d56))
+
+## [8.30.1](https://github.com/doublewordai/control-layer/compare/v8.30.0...v8.30.1) (2026-03-30)
+
+
+### Bug Fixes
+
+* bump fusillade 14.1.0 ([#929](https://github.com/doublewordai/control-layer/issues/929)) ([9273a82](https://github.com/doublewordai/control-layer/commit/9273a82965c7ffd67ad235a7735c0d7b51102ca2))
+* support fusillade 14.0.1 file stream handling ([#927](https://github.com/doublewordai/control-layer/issues/927)) ([17c05cd](https://github.com/doublewordai/control-layer/commit/17c05cd756372c9b9b8b22d8da6121f7f9cf5d7e))
+
+## [8.30.0](https://github.com/doublewordai/control-layer/compare/v8.29.0...v8.30.0) (2026-03-27)
+
+
+### Features
+
+* Add underway as job handler, and move batch creation to it ([#914](https://github.com/doublewordai/control-layer/issues/914)) ([bb90e58](https://github.com/doublewordai/control-layer/commit/bb90e58cebd961c236073148ca3d615364e9b11e))
+* fusillade fair usage ([#923](https://github.com/doublewordai/control-layer/issues/923)) ([26c3da7](https://github.com/doublewordai/control-layer/commit/26c3da70b5037f84cf592c4e9b9c0cb08cd46dc9))
+
+## [8.29.0](https://github.com/doublewordai/control-layer/compare/v8.28.1...v8.29.0) (2026-03-26)
+
+
+### Features
+
+* org notification settings in api handlers ([#921](https://github.com/doublewordai/control-layer/issues/921)) ([05d2051](https://github.com/doublewordai/control-layer/commit/05d2051004386a569cbc7676a05f7869aff65d6e))
+
+## [8.28.1](https://github.com/doublewordai/control-layer/compare/v8.28.0...v8.28.1) (2026-03-25)
+
+
+### Bug Fixes
+
+* batch streaming ([#909](https://github.com/doublewordai/control-layer/issues/909)) ([3c6ce8d](https://github.com/doublewordai/control-layer/commit/3c6ce8db9a5bad3c95f2bf2874aeb4f02881396b))
+
+## [8.28.0](https://github.com/doublewordai/control-layer/compare/v8.27.1...v8.28.0) (2026-03-24)
+
+
+### Features
+
+* platform webhooks extension ([#902](https://github.com/doublewordai/control-layer/issues/902)) ([1a8a0cf](https://github.com/doublewordai/control-layer/commit/1a8a0cf42725dc06a97b9220fe89757c0e4c4efc))
+
+
+### Bug Fixes
+
+* enrich 402 when balance &lt;= 0 ([#859](https://github.com/doublewordai/control-layer/issues/859)) ([3ed3703](https://github.com/doublewordai/control-layer/commit/3ed37030d8c65607e045da4d5f8efeefe4db19de))
+* error realtime usage ([#913](https://github.com/doublewordai/control-layer/issues/913)) ([6ffa10d](https://github.com/doublewordai/control-layer/commit/6ffa10ddd16038d1216dfbd5a4e8e1d2690b6de0))
+
+## [8.27.1](https://github.com/doublewordai/control-layer/compare/v8.27.0...v8.27.1) (2026-03-20)
+
+
+### Bug Fixes
+
+* show realtime data in usage reports ([#904](https://github.com/doublewordai/control-layer/issues/904)) ([56f3ae9](https://github.com/doublewordai/control-layer/commit/56f3ae9f48099fd6f1545d401c548dc818f2fc8e))
+
+## [8.27.0](https://github.com/doublewordai/control-layer/compare/v8.26.0...v8.27.0) (2026-03-19)
+
+
+### Features
+
+* simplify cli callback ([#906](https://github.com/doublewordai/control-layer/issues/906)) ([dd8ad43](https://github.com/doublewordai/control-layer/commit/dd8ad43f0f015cf914e7aedd4098254d2ad2378f))
+
+## [8.26.0](https://github.com/doublewordai/control-layer/compare/v8.25.0...v8.26.0) (2026-03-19)
+
+
+### Features
+
+* move cli callback endpoint ([#903](https://github.com/doublewordai/control-layer/issues/903)) ([e89ff16](https://github.com/doublewordai/control-layer/commit/e89ff16dc1789579e583083890262526de9d33c0))
+
+## [8.25.0](https://github.com/doublewordai/control-layer/compare/v8.24.0...v8.25.0) (2026-03-19)
+
+
+### Features
+
+* Add CLI login callback endpoint for browser-based authentication ([#897](https://github.com/doublewordai/control-layer/issues/897)) ([cc07cc1](https://github.com/doublewordai/control-layer/commit/cc07cc135906ad93f23e78f06ffb2f964200907d))
+
+
+### Bug Fixes
+
+* bump onwards ([#901](https://github.com/doublewordai/control-layer/issues/901)) ([b561664](https://github.com/doublewordai/control-layer/commit/b561664757973302d569d698fa11a758cb87a56d))
+
+## [8.24.0](https://github.com/doublewordai/control-layer/compare/v8.23.0...v8.24.0) (2026-03-19)
+
+
+### Features
+
+* Enable requests to be streamed for specific endpoints ([#877](https://github.com/doublewordai/control-layer/issues/877)) ([93dbb75](https://github.com/doublewordai/control-layer/commit/93dbb759c6b792842d8748e01ad47e03e5f81032))
+
+## [8.23.0](https://github.com/doublewordai/control-layer/compare/v8.22.3...v8.23.0) (2026-03-18)
+
+
+### Features
+
+* member_id in create key for PMs + attribute PM keys to PM when not specified ([#890](https://github.com/doublewordai/control-layer/issues/890)) ([6b543c2](https://github.com/doublewordai/control-layer/commit/6b543c2a123bb7ece7d4c9aff399ed7625dd3463))
+* removed mailto and added create organization request to support ([#891](https://github.com/doublewordai/control-layer/issues/891)) ([9d82115](https://github.com/doublewordai/control-layer/commit/9d8211508b9041cd2cc8adf18327663ff9963f5b))
+
+
+### Bug Fixes
+
+* pass the api key to create batch, for which it should use for all of its requests ([#885](https://github.com/doublewordai/control-layer/issues/885)) ([35e04b7](https://github.com/doublewordai/control-layer/commit/35e04b77b6a2b5ba6c1950ab7b70d90701278d7d))
+
+## [8.22.3](https://github.com/doublewordai/control-layer/compare/v8.22.2...v8.22.3) (2026-03-16)
+
+
+### Bug Fixes
+
+* bump onwards ([#892](https://github.com/doublewordai/control-layer/issues/892)) ([861ca70](https://github.com/doublewordai/control-layer/commit/861ca70a1dda9076cf8d1025073717f6685c9c92))
+
+## [8.22.2](https://github.com/doublewordai/control-layer/compare/v8.22.1...v8.22.2) (2026-03-16)
+
+
+### Bug Fixes
+
+* **dwctl:** pick up onwards 0.21.0 opt-in server-side tool calling ([#888](https://github.com/doublewordai/control-layer/issues/888)) ([49494d3](https://github.com/doublewordai/control-layer/commit/49494d338166f562f528f6b59465dab71d46db69))
+
+## [8.22.1](https://github.com/doublewordai/control-layer/compare/v8.22.0...v8.22.1) (2026-03-16)
+
+
+### Bug Fixes
+
+* orgs need batch permissions so we can make batches as an org via the api ([#872](https://github.com/doublewordai/control-layer/issues/872)) ([efc8ae0](https://github.com/doublewordai/control-layer/commit/efc8ae0d429e20a67dd9d2f8aa6a1f2f94bd6e47))
+
+## [8.22.0](https://github.com/doublewordai/control-layer/compare/v8.21.0...v8.22.0) (2026-03-16)
+
+
+### Features
+
+* **dwctl:** server-side tool calling backend ([#878](https://github.com/doublewordai/control-layer/issues/878)) ([1ff4c56](https://github.com/doublewordai/control-layer/commit/1ff4c5665ff6000f73b54d76581038829de44458))
+
+## [8.21.0](https://github.com/doublewordai/control-layer/compare/v8.20.0...v8.21.0) (2026-03-16)
+
+
+### Features
+
+* server side active first sorting ([#864](https://github.com/doublewordai/control-layer/issues/864)) ([5b6dfd7](https://github.com/doublewordai/control-layer/commit/5b6dfd75562cd3ee066ec23d84dbc625c8753f31))
+
+## [8.20.0](https://github.com/doublewordai/control-layer/compare/v8.19.2...v8.20.0) (2026-03-15)
+
+
+### Features
+
+* bill based on completion time ([#876](https://github.com/doublewordai/control-layer/issues/876)) ([88e923d](https://github.com/doublewordai/control-layer/commit/88e923dc7af2238f61b3f58dcb42c4ec147bacb4))
+
+## [8.19.2](https://github.com/doublewordai/control-layer/compare/v8.19.1...v8.19.2) (2026-03-12)
+
+
+### Bug Fixes
+
+* allow emoty string cookie domain, which is transformed to none ([#873](https://github.com/doublewordai/control-layer/issues/873)) ([599606d](https://github.com/doublewordai/control-layer/commit/599606d876026817c5ee82ab9d5729288aaaaa68))
+
+## [8.19.1](https://github.com/doublewordai/control-layer/compare/v8.19.0...v8.19.1) (2026-03-12)
+
+
+### Bug Fixes
+
+* optional domain for active org cookie ([#868](https://github.com/doublewordai/control-layer/issues/868)) ([36dd297](https://github.com/doublewordai/control-layer/commit/36dd297f346a351a339081d0ae68305775ed476e))
+
+## [8.19.0](https://github.com/doublewordai/control-layer/compare/v8.18.1...v8.19.0) (2026-03-12)
+
+
+### Features
+
+* add trace_id to http_analytics ([#865](https://github.com/doublewordai/control-layer/issues/865)) ([fb56e2f](https://github.com/doublewordai/control-layer/commit/fb56e2fe8454045578874d7feff6532c204e678b))
+* org-scoped batch/file filtering with metadata enrichment ([#839](https://github.com/doublewordai/control-layer/issues/839)) ([000fcef](https://github.com/doublewordai/control-layer/commit/000fcef23d353c29122722d0a99a1d51d46f17bf))
+
+
+### Bug Fixes
+
+* Split timeouts ([#833](https://github.com/doublewordai/control-layer/issues/833)) ([7b5d78f](https://github.com/doublewordai/control-layer/commit/7b5d78f5e5c752c2fd92d89cfe9c719a3570b41e))
+
+## [8.18.1](https://github.com/doublewordai/control-layer/compare/v8.18.0...v8.18.1) (2026-03-11)
+
+
+### Bug Fixes
+
+* check recent last_login + store onboarded in browser ([#860](https://github.com/doublewordai/control-layer/issues/860)) ([af6d8d6](https://github.com/doublewordai/control-layer/commit/af6d8d6bea9cd96d2297929123807d650b6251b6))
+
+## [8.18.0](https://github.com/doublewordai/control-layer/compare/v8.17.1...v8.18.0) (2026-03-11)
+
+
+### Features
+
+* allow email reuse in orgs with updated unique indx on user emails ([#853](https://github.com/doublewordai/control-layer/issues/853)) ([f4ca358](https://github.com/doublewordai/control-layer/commit/f4ca358e7a2770fe27e7f1be960f82925b9e1949))
+* migration to allow org members to have the same api key name ([#857](https://github.com/doublewordai/control-layer/issues/857)) ([09b6001](https://github.com/doublewordai/control-layer/commit/09b600185dd2034189872f637b935154a304be8e))
+* use last_login column to detect first login and redirect onboarding ([#835](https://github.com/doublewordai/control-layer/issues/835)) ([45f5138](https://github.com/doublewordai/control-layer/commit/45f5138b4056abe4e357404cd19242dc498c0900))
+
+
+### Bug Fixes
+
+* make get_pending_request_counts count processing and claimed too ([#836](https://github.com/doublewordai/control-layer/issues/836)) ([ae6fbda](https://github.com/doublewordai/control-layer/commit/ae6fbdaccba01ac893abfc5baf8f4d8076be0ddc))
+
+## [8.17.1](https://github.com/doublewordai/control-layer/compare/v8.17.0...v8.17.1) (2026-03-11)
+
+
+### Bug Fixes
+
+* validate org balance at batch creation when in org context ([#848](https://github.com/doublewordai/control-layer/issues/848)) ([97884f9](https://github.com/doublewordai/control-layer/commit/97884f945349da75b09bcb26d66a746b3f9b4ebc))
+
+## [8.17.0](https://github.com/doublewordai/control-layer/compare/v8.16.4...v8.17.0) (2026-03-11)
+
+
+### Features
+
+* tracing enrichment — span prefixes, dep bumps, stack size fix ([#842](https://github.com/doublewordai/control-layer/issues/842)) ([1b19a32](https://github.com/doublewordai/control-layer/commit/1b19a32a586c9a34e22b20253941eb2d7beff9f3))
+
+## [8.16.4](https://github.com/doublewordai/control-layer/compare/v8.16.3...v8.16.4) (2026-03-11)
+
+
+### Bug Fixes
+
+* bump fusillade to 8.1.1 for claim query orphaned batch fix ([#846](https://github.com/doublewordai/control-layer/issues/846)) ([92976ef](https://github.com/doublewordai/control-layer/commit/92976ef00a05845ae76bd906c96b385271649be8))
+
+## [8.16.3](https://github.com/doublewordai/control-layer/compare/v8.16.2...v8.16.3) (2026-03-11)
+
+
+### Bug Fixes
+
+* trigger release for fusillade 8.1.0 claim performance fix ([#844](https://github.com/doublewordai/control-layer/issues/844)) ([b04a194](https://github.com/doublewordai/control-layer/commit/b04a19406c0af84f8080367da7829623b279b785))
+
 ## [8.16.2](https://github.com/doublewordai/control-layer/compare/v8.16.1...v8.16.2) (2026-03-11)
 
 

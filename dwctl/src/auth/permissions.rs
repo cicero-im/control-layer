@@ -61,6 +61,9 @@ pub mod resource {
     #[derive(Default)]
     pub struct Webhooks;
 
+    #[derive(Default)]
+    pub struct Connections;
+
     // Convert type-level markers to enum values using Into
     impl From<Users> for Resource {
         fn from(_: Users) -> Resource {
@@ -149,6 +152,20 @@ pub mod resource {
     impl From<Organizations> for Resource {
         fn from(_: Organizations) -> Resource {
             Resource::Organizations
+        }
+    }
+
+    #[derive(Default)]
+    pub struct ToolSources;
+
+    impl From<ToolSources> for Resource {
+        fn from(_: ToolSources) -> Resource {
+            Resource::ToolSources
+        }
+    }
+    impl From<Connections> for Resource {
+        fn from(_: Connections) -> Resource {
+            Resource::Connections
         }
     }
 }
@@ -294,6 +311,15 @@ pub fn has_permission(user: &CurrentUser, resource: Resource, operation: Operati
     user.roles.iter().any(|role| role_has_permission(role, resource, operation))
 }
 
+/// Whether a user may submit spare-capacity background inference.
+///
+/// This is an explicit capability check rather than a broad resource
+/// permission: platform managers, batch users, and legacy admins must also be
+/// assigned `BackgroundInferenceUser`.
+pub fn can_run_background_inference(user: &CurrentUser) -> bool {
+    user.roles.contains(&Role::BackgroundInferenceUser)
+}
+
 /// Check if a role grants permission for a resource/operation
 pub fn role_has_permission(role: &Role, resource: Resource, operation: Operation) -> bool {
     // No role gets system access (admins bypass this check entirely)
@@ -325,8 +351,9 @@ pub fn role_has_permission(role: &Role, resource: Resource, operation: Operation
                     | (Resource::Webhooks, Operation::ReadOwn)    // Can read own webhooks
                     | (Resource::Webhooks, Operation::UpdateOwn)  // Can update own webhooks
                     | (Resource::Webhooks, Operation::DeleteOwn) // Can delete own webhooks
-                    | (Resource::Organizations, Operation::ReadOwn)   // Can read own organizations
-                    | (Resource::Organizations, Operation::UpdateOwn) // Can manage orgs they belong to
+                    | (Resource::Organizations, Operation::ReadOwn)    // Can read own organizations
+                    | (Resource::Organizations, Operation::UpdateOwn)  // Can manage orgs they belong to
+                    | (Resource::Organizations, Operation::CreateOwn) // Can create own organizations
             )
         }
         Role::RequestViewer => {
@@ -362,6 +389,21 @@ pub fn role_has_permission(role: &Role, resource: Resource, operation: Operation
                     | (Resource::Batches, Operation::ReadOwn)   // Can read own batches
                     | (Resource::Batches, Operation::UpdateOwn) // Can cancel own batches
                     | (Resource::Batches, Operation::DeleteOwn) // Can delete own batches
+            )
+        }
+        Role::BackgroundInferenceUser => false,
+        Role::ConnectionsUser => {
+            // Connections User can manage their own external data source connections
+            // and trigger syncs. This role is typically given IN ADDITION to StandardUser.
+            // Synced files create batches, so this role also grants batch/file read access.
+            matches!(
+                (resource, operation),
+                (Resource::Connections, Operation::CreateOwn)  // Can create own connections
+                    | (Resource::Connections, Operation::ReadOwn)   // Can read own connections
+                    | (Resource::Connections, Operation::UpdateOwn) // Can update own connections
+                    | (Resource::Connections, Operation::DeleteOwn) // Can delete own connections
+                    | (Resource::Files, Operation::ReadOwn)         // Can read own files (created by sync)
+                    | (Resource::Batches, Operation::ReadOwn) // Can read own batches (created by sync)
             )
         }
     }
@@ -428,6 +470,95 @@ pub async fn is_org_member(
     Ok(repo.get_user_org_role(current_user.id, target_user_id).await?.is_some())
 }
 
+/// Resolved key-management capabilities of `current_user` acting on keys
+/// owned by `target_user_id` (a personal account or an organization).
+///
+/// This is the single place the ownership rule lives (see
+/// working-docs/api-keys/org-key-management-plan.md): edit rights follow
+/// creation rights, and creation rights in an org are the per-membership
+/// additive `manage_keys` role (organization_member_roles). Owners/admins
+/// and personal accounts hold that role implicitly. PlatformManager checks
+/// remain the caller's concern (PMs bypass everything via the existing
+/// can_*_all helpers).
+#[derive(Debug, Clone, Copy)]
+pub struct KeyCapabilities {
+    /// Target is an organization (vs a personal account).
+    pub target_is_org: bool,
+    /// current_user is an owner/admin of the target org.
+    pub is_org_manager: bool,
+    /// current_user's membership carries the `manage_keys` org role. Always
+    /// false for personal targets and non-members (both are covered by the
+    /// implicit grants in [`Self::can_self_manage_keys`]).
+    pub has_manage_keys_role: bool,
+}
+
+impl KeyCapabilities {
+    /// May the user create keys of their own under this target?
+    /// (Also gates editing/capping/deleting keys they created — ownership
+    /// follows creation. Members WITHOUT the grant hold issued keys: they can
+    /// view and ROTATE them — rotation doubles as secret recovery — but not
+    /// create, re-cap, or delete.)
+    pub fn can_self_manage_keys(&self) -> bool {
+        !self.target_is_org || self.is_org_manager || self.has_manage_keys_role
+    }
+
+    /// Must a dashboard-created batch for this target select an API key?
+    /// (Members without key-creation rights have no implicit key to bill, so
+    /// their UI batches must name an issued key; org managers are exempt —
+    /// unkeyed admin batches are their prerogative.)
+    pub fn requires_batch_key_selection(&self) -> bool {
+        self.target_is_org && !self.is_org_manager && !self.has_manage_keys_role
+    }
+}
+
+/// Resolve `KeyCapabilities` in one round trip: target's type joined with the
+/// caller's membership role and org-scoped role grants.
+pub async fn resolve_key_capabilities(
+    current_user: &CurrentUser,
+    target_user_id: UserId,
+    db: &mut sqlx::PgConnection,
+) -> std::result::Result<KeyCapabilities, crate::db::errors::DbError> {
+    let row = sqlx::query!(
+        r#"
+        SELECT u.user_type AS "user_type!",
+               uo.role AS "role?",
+               EXISTS(
+                   SELECT 1 FROM organization_member_roles omr
+                   WHERE omr.user_organization_id = uo.id AND omr.role = 'manage_keys'
+               ) AS "has_manage_keys!"
+        FROM users u
+        LEFT JOIN user_organizations uo
+               ON uo.organization_id = u.id
+              AND uo.user_id = $2
+              AND uo.status = 'active'
+        WHERE u.id = $1
+        "#,
+        target_user_id,
+        current_user.id
+    )
+    .fetch_optional(&mut *db)
+    .await?;
+
+    let Some(row) = row else {
+        // Unknown target: no capabilities; callers' existing permission
+        // checks will reject before this matters.
+        return Ok(KeyCapabilities {
+            target_is_org: false,
+            is_org_manager: false,
+            has_manage_keys_role: false,
+        });
+    };
+
+    let target_is_org = row.user_type == "organization";
+    let is_org_manager = target_is_org && matches!(row.role.as_deref(), Some("owner") | Some("admin"));
+
+    Ok(KeyCapabilities {
+        target_is_org,
+        is_org_manager,
+        has_manage_keys_role: target_is_org && row.has_manage_keys,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +576,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         }
     }
 
@@ -609,6 +741,27 @@ mod tests {
     }
 
     #[test]
+    fn background_inference_requires_exact_role() {
+        let allowed = create_user_with_roles(vec![Role::BackgroundInferenceUser], false);
+        let platform_manager = create_user_with_roles(vec![Role::PlatformManager], false);
+        let batch_user = create_user_with_roles(vec![Role::BatchAPIUser], false);
+        let legacy_admin = create_user_with_roles(vec![], true);
+
+        assert!(can_run_background_inference(&allowed));
+        assert!(!can_run_background_inference(&platform_manager));
+        assert!(!can_run_background_inference(&batch_user));
+        assert!(!can_run_background_inference(&legacy_admin));
+    }
+
+    #[test]
+    fn background_inference_role_uses_public_api_name() {
+        assert_eq!(
+            serde_json::to_value(Role::BackgroundInferenceUser).expect("serialize role"),
+            serde_json::json!("BackgroundInferenceUser")
+        );
+    }
+
+    #[test]
     fn test_platform_manager_has_file_access() {
         let pm = create_user_with_roles(vec![Role::PlatformManager], false);
 
@@ -629,6 +782,52 @@ mod tests {
 
         // Regular user should not have SystemAccess
         assert!(!has_permission(&regular_user, Resource::Files, Operation::SystemAccess));
+    }
+
+    #[test]
+    fn test_connections_user_role() {
+        let conn_user = create_user_with_roles(vec![Role::ConnectionsUser], false);
+
+        // Should have connection management permissions
+        assert!(has_permission(&conn_user, Resource::Connections, Operation::CreateOwn));
+        assert!(has_permission(&conn_user, Resource::Connections, Operation::ReadOwn));
+        assert!(has_permission(&conn_user, Resource::Connections, Operation::UpdateOwn));
+        assert!(has_permission(&conn_user, Resource::Connections, Operation::DeleteOwn));
+
+        // Should have read access to files and batches (created by sync)
+        assert!(has_permission(&conn_user, Resource::Files, Operation::ReadOwn));
+        assert!(has_permission(&conn_user, Resource::Batches, Operation::ReadOwn));
+
+        // Should NOT have broad access
+        assert!(!has_permission(&conn_user, Resource::Connections, Operation::ReadAll));
+        assert!(!has_permission(&conn_user, Resource::Files, Operation::CreateOwn));
+        assert!(!has_permission(&conn_user, Resource::Batches, Operation::CreateOwn));
+        assert!(!has_permission(&conn_user, Resource::ApiKeys, Operation::CreateOwn));
+        assert!(!has_permission(&conn_user, Resource::Models, Operation::ReadOwn));
+        assert!(!has_permission(&conn_user, Resource::Requests, Operation::ReadAll));
+        assert!(!has_permission(&conn_user, Resource::Users, Operation::ReadAll));
+    }
+
+    #[test]
+    fn test_connections_user_with_standard_user() {
+        // Typical combination: StandardUser + ConnectionsUser
+        let user = create_user_with_roles(vec![Role::StandardUser, Role::ConnectionsUser], false);
+
+        // Should have StandardUser permissions
+        assert!(has_permission(&user, Resource::ApiKeys, Operation::CreateOwn));
+        assert!(has_permission(&user, Resource::Models, Operation::ReadOwn));
+        assert!(has_permission(&user, Resource::Users, Operation::ReadOwn));
+
+        // And ConnectionsUser permissions
+        assert!(has_permission(&user, Resource::Connections, Operation::CreateOwn));
+        assert!(has_permission(&user, Resource::Connections, Operation::ReadOwn));
+        assert!(has_permission(&user, Resource::Connections, Operation::DeleteOwn));
+        assert!(has_permission(&user, Resource::Files, Operation::ReadOwn));
+        assert!(has_permission(&user, Resource::Batches, Operation::ReadOwn));
+
+        // But still not admin-level permissions
+        assert!(!has_permission(&user, Resource::Connections, Operation::ReadAll));
+        assert!(!has_permission(&user, Resource::Users, Operation::CreateAll));
     }
 
     #[test]
@@ -685,6 +884,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         }
     }
 
@@ -696,13 +896,19 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme".to_string(),
-                email: "org@acme.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: alice.id,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme".to_string(),
+                    email: "org@acme.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: alice.id,
+                },
+                &[
+                    crate::api::models::users::Role::StandardUser,
+                    crate::api::models::users::Role::BatchAPIUser,
+                ],
+            )
             .await
             .unwrap();
 
@@ -720,13 +926,19 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme".to_string(),
-                email: "org@acme.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: alice.id,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme".to_string(),
+                    email: "org@acme.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: alice.id,
+                },
+                &[
+                    crate::api::models::users::Role::StandardUser,
+                    crate::api::models::users::Role::BatchAPIUser,
+                ],
+            )
             .await
             .unwrap();
         orgs.add_member(org.id, bob.id, "member").await.unwrap();
@@ -745,13 +957,19 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme".to_string(),
-                email: "org@acme.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: alice.id,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme".to_string(),
+                    email: "org@acme.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: alice.id,
+                },
+                &[
+                    crate::api::models::users::Role::StandardUser,
+                    crate::api::models::users::Role::BatchAPIUser,
+                ],
+            )
             .await
             .unwrap();
         orgs.add_member(org.id, charlie.id, "admin").await.unwrap();
@@ -770,13 +988,19 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme".to_string(),
-                email: "org@acme.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: alice.id,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme".to_string(),
+                    email: "org@acme.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: alice.id,
+                },
+                &[
+                    crate::api::models::users::Role::StandardUser,
+                    crate::api::models::users::Role::BatchAPIUser,
+                ],
+            )
             .await
             .unwrap();
 
@@ -795,13 +1019,19 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme".to_string(),
-                email: "org@acme.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: alice.id, // alice = owner
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme".to_string(),
+                    email: "org@acme.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: alice.id, // alice = owner
+                },
+                &[
+                    crate::api::models::users::Role::StandardUser,
+                    crate::api::models::users::Role::BatchAPIUser,
+                ],
+            )
             .await
             .unwrap();
         orgs.add_member(org.id, bob.id, "member").await.unwrap();

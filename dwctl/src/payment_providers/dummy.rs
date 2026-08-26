@@ -7,13 +7,20 @@ use async_trait::async_trait;
 use sqlx::PgPool;
 
 use crate::{
-    api::models::users::CurrentUser,
+    config::CreditsConfig,
     db::{
         handlers::{credits::Credits, repository::Repository},
         models::credits::{CreditTransactionCreateDBRequest, CreditTransactionType},
     },
-    payment_providers::{PaymentError, PaymentProvider, PaymentSession, Result, WebhookEvent},
+    payment_providers::{CheckoutPayer, PaymentError, PaymentProvider, PaymentSession, Result, WebhookEvent},
 };
+
+#[cfg(test)]
+use crate::payment_providers::AutoTopupDeclineKind;
+
+/// Marks a dummy session as setup-mode (card verification, no charge), standing
+/// in for Stripe's `CheckoutSessionMode::Setup`.
+const DUMMY_SETUP_SESSION_PREFIX: &str = "dummy_setup_";
 
 /// Dummy payment provider that adds credits automatically
 pub struct DummyProvider {
@@ -30,28 +37,28 @@ impl From<crate::config::DummyConfig> for DummyProvider {
 impl PaymentProvider for DummyProvider {
     async fn create_checkout_session(
         &self,
-        user: &CurrentUser,
+        payer: &CheckoutPayer,
         creditee_id: Option<&str>,
         _cancel_url: &str,
         success_url: &str,
     ) -> Result<String> {
         // Determine which user will receive the credits
-        // If creditee_id is provided, use that; otherwise use the authenticated user
-        let user_id_string = user.id.to_string();
-        let recipient_id = creditee_id.unwrap_or(&user_id_string);
+        // If creditee_id is provided, use that; otherwise use the payer
+        let payer_id_string = payer.id.to_string();
+        let recipient_id = creditee_id.unwrap_or(&payer_id_string);
 
         // Generate a unique session ID that includes both payer and recipient user IDs
         // Format: dummy_session_{recipient_id}_{payer_id}_{uuid}
-        let session_id = format!("dummy_session_{}_{}_{}", recipient_id, user.id, uuid::Uuid::new_v4());
+        let session_id = format!("dummy_session_{}_{}_{}", recipient_id, payer.id, uuid::Uuid::new_v4());
 
         // Build success URL with session ID
         let redirect_url = success_url.replace("{CHECKOUT_SESSION_ID}", &session_id);
 
         tracing::info!(
-            "Dummy provider created checkout session {} for user {} (payer: {})",
+            "Dummy provider created checkout session {} for creditee {} (payer: {})",
             session_id,
             recipient_id,
-            user.id
+            payer.id
         );
 
         // Return the success URL - payment is instantly "complete" for dummy provider
@@ -91,7 +98,7 @@ impl PaymentProvider for DummyProvider {
         })
     }
 
-    async fn process_payment_session(&self, db_pool: &PgPool, session_id: &str) -> Result<()> {
+    async fn process_payment_session(&self, db_pool: &PgPool, session_id: &str, credits_config: &CreditsConfig) -> Result<()> {
         // Acquire connection early for idempotency check
         let mut conn = db_pool.acquire().await?;
 
@@ -102,6 +109,38 @@ impl PaymentProvider for DummyProvider {
                 tracing::trace!("Transaction for session_id {} already exists, skipping (fast path)", session_id);
                 return Ok(());
             }
+        }
+
+        // Setup-mode sessions carry their own prefix, mirroring the Stripe
+        // provider's dispatch on `CheckoutSessionMode`.
+        if let Some(rest) = session_id.strip_prefix(DUMMY_SETUP_SESSION_PREFIX) {
+            let target_id: crate::types::UserId = rest
+                .split('_')
+                .next()
+                .unwrap_or_default()
+                .parse()
+                .map_err(|e| PaymentError::InvalidData(format!("Invalid dummy setup target user ID: {}", e)))?;
+
+            {
+                let mut users = crate::db::handlers::users::Users::new(&mut conn);
+                if users.get_by_id(target_id).await?.is_none() {
+                    return Err(PaymentError::InvalidData("Setup session target user not found".to_string()));
+                }
+                users
+                    .set_payment_provider_id_if_empty(target_id, &format!("dummy_cus_{}", target_id))
+                    .await?;
+                users.set_verified(target_id).await?;
+            }
+
+            if let Err(e) = Credits::new(&mut conn)
+                .grant_verification_credits(credits_config.verification_credits, target_id, session_id)
+                .await
+            {
+                tracing::error!(session_id, target_id = %target_id, error = %e, "Verification credits grant failed");
+            }
+
+            tracing::info!("Successfully fulfilled dummy setup session {} for user {}", session_id, target_id);
+            return Ok(());
         }
 
         // Get payment session details to extract user_id
@@ -152,6 +191,20 @@ impl PaymentProvider for DummyProvider {
         let mut credits = Credits::new(&mut conn);
         credits.create_transaction(&request).await?;
 
+        // Best-effort first-payment match, mirroring the Stripe provider: never let
+        // the bonus undo the recorded purchase.
+        if let Err(e) = credits
+            .grant_first_payment_match(
+                credits_config.first_payment_match_up_to,
+                payment_session.creditee_id,
+                payment_session.amount,
+                session_id,
+            )
+            .await
+        {
+            tracing::error!(session_id, creditee_id = %payment_session.creditee_id, error = %e, "First-payment match failed; purchase unaffected, grant manually if needed");
+        }
+
         tracing::info!(
             "Successfully fulfilled checkout session {} for user {}",
             session_id,
@@ -165,14 +218,21 @@ impl PaymentProvider for DummyProvider {
         Ok(None)
     }
 
-    async fn process_webhook_event(&self, _db_pool: &PgPool, _event: &WebhookEvent) -> Result<()> {
+    async fn process_webhook_event(&self, _db_pool: &PgPool, _event: &WebhookEvent, _credits_config: &CreditsConfig) -> Result<()> {
         // Dummy provider doesn't use webhooks
         Ok(())
     }
 
-    async fn create_auto_topup_checkout_session(&self, user: &CurrentUser, _cancel_url: &str, success_url: &str) -> Result<String> {
+    async fn create_setup_checkout_session(&self, payer: &CheckoutPayer, _cancel_url: &str, success_url: &str) -> Result<String> {
+        // Distinct prefix from the payment/auto-topup sessions so
+        // `process_payment_session` can dispatch on it.
+        let session_id = format!("{}{}_{}", DUMMY_SETUP_SESSION_PREFIX, payer.id, uuid::Uuid::new_v4());
+        Ok(success_url.replace("{CHECKOUT_SESSION_ID}", &session_id))
+    }
+
+    async fn create_auto_topup_checkout_session(&self, payer: &CheckoutPayer, _cancel_url: &str, success_url: &str) -> Result<String> {
         // Dummy provider: always redirect to success URL (no real payment flow)
-        let session_id = format!("dummy_session_{}_{}", user.id, uuid::Uuid::new_v4());
+        let session_id = format!("dummy_session_{}_{}", payer.id, uuid::Uuid::new_v4());
         let redirect_url = success_url.replace("{CHECKOUT_SESSION_ID}", &session_id);
         Ok(redirect_url)
     }
@@ -194,6 +254,18 @@ impl PaymentProvider for DummyProvider {
         })
     }
 
+    async fn accrue_invoice_item(
+        &self,
+        _amount_cents: i64,
+        customer_id: &str,
+        _description: &str,
+        idempotency_key: &str,
+    ) -> Result<String> {
+        // Deterministic from the idempotency key, so a retry of the same top-up
+        // returns the same line item, as Stripe's idempotency would.
+        Ok(format!("dummy_ii_{customer_id}_{idempotency_key}"))
+    }
+
     async fn charge_auto_topup(
         &self,
         _amount_cents: i64,
@@ -201,11 +273,34 @@ impl PaymentProvider for DummyProvider {
         _payment_method_id: &str,
         _idempotency_key: &str,
     ) -> Result<String> {
+        #[cfg(test)]
+        match _customer_id {
+            "cus_test_soft_decline" => {
+                return Err(PaymentError::AutoTopupDeclined(AutoTopupDeclineKind::Soft));
+            }
+            "cus_test_hard_decline" => {
+                return Err(PaymentError::AutoTopupDeclined(AutoTopupDeclineKind::Hard));
+            }
+            "cus_test_provider_error" => {
+                return Err(PaymentError::ProviderApi("simulated provider failure".to_string()));
+            }
+            _ => {}
+        }
+
         // Dummy provider always succeeds - return a fake payment intent ID
         Ok(format!("dummy_pi_{}", uuid::Uuid::new_v4()))
     }
 
     async fn get_default_payment_method(&self, customer_id: &str) -> Result<Option<String>> {
+        #[cfg(test)]
+        match customer_id {
+            "cus_test_no_payment_method" => return Ok(None),
+            "cus_test_payment_method_lookup_error" => {
+                return Err(PaymentError::ProviderApi("simulated payment method lookup failure".to_string()));
+            }
+            _ => {}
+        }
+
         Ok(Some(format!("dummy_pm_{}", customer_id)))
     }
 
@@ -217,21 +312,27 @@ impl PaymentProvider for DummyProvider {
         Ok(format!("dummy_cus_{}", uuid::Uuid::new_v4()))
     }
 
-    async fn create_billing_portal_session(&self, user: &CurrentUser, return_url: &str) -> Result<String> {
-        // Check if user has a payment provider ID (required for billing portal)
-        let _customer_id = user.payment_provider_id.as_ref().ok_or(PaymentError::NoCustomerId)?;
-
+    async fn create_billing_portal_session(&self, customer_id: &str, return_url: &str) -> Result<String> {
         // For dummy provider, return a mock billing portal URL that redirects back to the provided return_url
-        Ok(format!("{}?dummy_billing_portal=true&user_id={}", return_url, user.id))
+        Ok(format!("{}?dummy_billing_portal=true&customer_id={}", return_url, customer_id))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::models::users::Role;
+    use crate::api::models::users::{CurrentUser, Role};
+    use crate::payment_providers::CheckoutPayer;
     use rust_decimal::Decimal;
     use sqlx::PgPool;
+
+    fn payer_from(user: &CurrentUser) -> CheckoutPayer {
+        CheckoutPayer {
+            id: user.id,
+            email: user.email.clone(),
+            payment_provider_id: user.payment_provider_id.clone(),
+        }
+    }
 
     /// Helper to create a test user in the database
     async fn create_test_user(pool: &PgPool) -> CurrentUser {
@@ -248,6 +349,7 @@ mod tests {
             avatar_url: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         }
     }
 
@@ -273,7 +375,7 @@ mod tests {
 
         // Step 1: Create checkout session
         let checkout_url = provider
-            .create_checkout_session(&user, None, cancel_url, success_url)
+            .create_checkout_session(&payer_from(&user), None, cancel_url, success_url)
             .await
             .unwrap();
 
@@ -301,7 +403,9 @@ mod tests {
         assert_eq!(count_before.count.unwrap(), 0, "Transaction should not exist before processing");
 
         // Step 2: Frontend calls backend to process payment
-        let result = provider.process_payment_session(&pool, session_id).await;
+        let result = provider
+            .process_payment_session(&pool, session_id, &crate::config::CreditsConfig::default())
+            .await;
         assert!(result.is_ok(), "Payment processing should succeed");
 
         // Step 3: Verify transaction was created
@@ -335,7 +439,7 @@ mod tests {
 
         // Create checkout session
         let checkout_url = provider
-            .create_checkout_session(&user, None, cancel_url, success_url)
+            .create_checkout_session(&payer_from(&user), None, cancel_url, success_url)
             .await
             .unwrap();
 
@@ -345,9 +449,15 @@ mod tests {
         let session_id = query_pairs.get("session_id").unwrap();
 
         // Process payment multiple times (simulating retries, webhook + manual, etc.)
-        let result1 = provider.process_payment_session(&pool, session_id).await;
-        let result2 = provider.process_payment_session(&pool, session_id).await;
-        let result3 = provider.process_payment_session(&pool, session_id).await;
+        let result1 = provider
+            .process_payment_session(&pool, session_id, &crate::config::CreditsConfig::default())
+            .await;
+        let result2 = provider
+            .process_payment_session(&pool, session_id, &crate::config::CreditsConfig::default())
+            .await;
+        let result3 = provider
+            .process_payment_session(&pool, session_id, &crate::config::CreditsConfig::default())
+            .await;
 
         assert!(result1.is_ok());
         assert!(result2.is_ok());

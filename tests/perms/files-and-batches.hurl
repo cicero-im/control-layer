@@ -318,7 +318,11 @@ jsonpath "$.object" == "list"
 jsonpath "$.data" count == 1
 jsonpath "$.data[0].id" == "{{user2_thinking_file_id}}"
 
-# Admin sees all files (6 total: 3 from user1, 1 from user2, 2 from admin)
+# Admin sees all files (3 from user1 + 1 from user2 + 2 from admin = 6
+# explicit uploads). Responses are batchless on this branch, so the
+# `/v1/responses` path's `create_realtime` / `create_flex` calls no
+# longer mint synthetic per-request `files` rows like the old
+# `create_single_request_batch` did.
 GET http://localhost:3001/ai/v1/files
 [Cookies]
 dwctl_session: {{admin_jwt}}
@@ -435,8 +439,22 @@ HTTP 201
 user1_batch_id: jsonpath "$.id"
 [Asserts]
 jsonpath "$.input_file_id" == "{{user1_gpt4_file_id}}"
-jsonpath "$.status" == "in_progress"
+jsonpath "$.status" == "validating"
 jsonpath "$.endpoint" == "/v1/chat/completions"
+jsonpath "$.output_file_id" != null
+jsonpath "$.error_file_id" != null
+
+# Poll until the worker populates the batch and transitions to in_progress
+GET http://localhost:3001/ai/v1/batches/{{user1_batch_id}}
+[Options]
+retry: 10
+retry-interval: 500
+[Cookies]
+dwctl_session: {{user_jwt}}
+HTTP 200
+[Asserts]
+jsonpath "$.status" == "in_progress"
+jsonpath "$.request_counts.total" > 0
 
 # User1 CANNOT create batch from user2's file
 POST http://localhost:3001/ai/v1/batches
@@ -1133,15 +1151,19 @@ HTTP 201
 user1_revoke_test_batch_id: jsonpath "$.id"
 [Asserts]
 jsonpath "$.input_file_id" == "{{user1_revoke_test_file_id}}"
-jsonpath "$.status" == "in_progress"
+jsonpath "$.status" == "validating"
 
 # -----------------------------------------------------------------------------
-# Retrieve batch to get output and error file IDs (wait for processing to complete)
+# Retrieve batch to get output and error file IDs.
+# Poll until the batch reaches a terminal status instead of relying on a fixed
+# delay - batch processing time varies under CI load, so a one-shot check after
+# a fixed delay is flaky. retry re-issues the request until the assert passes.
 # -----------------------------------------------------------------------------
 
 GET http://localhost:3001/ai/v1/batches/{{user1_revoke_test_batch_id}}
 [Options]
-delay: 10000
+retry: 30
+retry-interval: 1000
 [Cookies]
 dwctl_session: {{user_jwt}}
 HTTP 200
@@ -1153,10 +1175,15 @@ user1_revoke_test_error_file_id: jsonpath "$.error_file_id"
 user1_revoke_test_batch_status: jsonpath "$.status"
 
 # -----------------------------------------------------------------------------
-# Debug: Check batch details
+# Check batch request counts. Poll until the counts settle (both requests
+# accounted for) rather than asserting once, since the count fields may lag
+# slightly behind the terminal status transition under load.
 # -----------------------------------------------------------------------------
 
 GET http://localhost:3001/ai/v1/batches/{{user1_revoke_test_batch_id}}
+[Options]
+retry: 30
+retry-interval: 1000
 [Cookies]
 dwctl_session: {{user_jwt}}
 HTTP 200
@@ -1168,9 +1195,15 @@ jsonpath "$.request_counts.failed" exists
 # -----------------------------------------------------------------------------
 # User1 CAN read the output file content
 # Should contain successful response for gpt-4-mock request (line 1 of mixed.jsonl)
+# Poll until the output file is populated - the file row exists from batch
+# creation, but its content is written asynchronously as requests complete, so
+# a one-shot read can race ahead of the worker and see an empty body.
 # -----------------------------------------------------------------------------
 
 GET http://localhost:3001/ai/v1/files/{{user1_revoke_test_output_file_id}}/content
+[Options]
+retry: 30
+retry-interval: 1000
 [Cookies]
 dwctl_session: {{user_jwt}}
 HTTP 200
@@ -1181,9 +1214,15 @@ body contains "gpt-4-mock"
 # -----------------------------------------------------------------------------
 # User1 CAN read the error file content
 # Should contain "Unauthorized" error for mock-gpt-markdown request (line 2 of mixed.jsonl)
+# Poll until the error file is populated - like the output file, its content is
+# written asynchronously as the failing request is processed, so a one-shot read
+# can race ahead of the worker and see an empty body.
 # -----------------------------------------------------------------------------
 
 GET http://localhost:3001/ai/v1/files/{{user1_revoke_test_error_file_id}}/content
+[Options]
+retry: 30
+retry-interval: 1000
 [Cookies]
 dwctl_session: {{user_jwt}}
 HTTP 200

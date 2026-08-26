@@ -17,13 +17,18 @@ use crate::auth::permissions::{RequiresPermission, can_read_all_resources, opera
 use crate::AppState;
 use crate::db::{
     handlers::api_keys::ApiKeys,
+    handlers::connections::Connections,
     handlers::deployments::{DeploymentFilter, Deployments},
     handlers::repository::Repository,
     handlers::tariffs::Tariffs,
+    handlers::users::Users,
     models::api_keys::ApiKeyPurpose,
     models::deployments::{ModelStatus, ModelType},
+    models::users::UserDBResponse,
 };
 use crate::errors::{Error, Result};
+use crate::image_normalizer::{ImageInput, ImageNormalizer, Mode as ImageNormalizerMode, walker as image_walker};
+use crate::reasoning::ModelReasoningPolicy;
 use crate::types::Resource;
 use axum::{
     Json,
@@ -36,6 +41,7 @@ use chrono::Utc;
 use fusillade::Storage;
 use futures::StreamExt;
 use futures::stream::Stream;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
@@ -137,7 +143,7 @@ fn validate_custom_id(custom_id: &str) -> Result<()> {
 /// `/v1/chat/completions` requires a `Chat` model.
 fn validate_endpoint_model_type(url: &str, model: &str, model_type: &ModelType) -> Result<()> {
     let expected = match url {
-        "/v1/chat/completions" | "/v1/completions" | "/v1/responses" => ModelType::Chat,
+        "/v1/chat/completions" | "/v1/completions" | "/v1/responses" | "/v1/messages" => ModelType::Chat,
         "/v1/embeddings" => ModelType::Embeddings,
         // Unknown endpoints skip type validation
         _ => return Ok(()),
@@ -164,12 +170,12 @@ impl OpenAIBatchRequest {
     /// # Arguments
     /// * `endpoint` - The target endpoint (e.g., "http://localhost:8080/ai")
     /// * `api_key` - The API key to inject for request execution
-    /// * `accessible_models` - Map of model aliases to their optional ModelType
+    /// * `accessible_models` - Model type and effective reasoning policy by alias
     fn to_internal(
         &self,
         endpoint: &str,
         api_key: String,
-        accessible_models: &HashMap<String, Option<ModelType>>,
+        accessible_models: &HashMap<String, AccessibleBatchModel>,
         allowed_url_paths: &[String],
     ) -> Result<fusillade::RequestTemplateInput> {
         // Validate custom_id is safe for HTTP headers
@@ -192,15 +198,27 @@ impl OpenAIBatchRequest {
             .to_string();
 
         // Validate model access
-        let model_type = accessible_models.get(&model).ok_or_else(|| Error::ModelAccessDenied {
+        let accessible_model = accessible_models.get(&model).ok_or_else(|| Error::ModelAccessDenied {
             model_name: model.clone(),
             message: format!("Model '{}' has not been configured or is not available to user.", model),
         })?;
 
         // Validate endpoint matches model type (skip if model type is unknown)
-        if let Some(model_type) = model_type {
+        if let Some(model_type) = &accessible_model.model_type {
             validate_endpoint_model_type(&self.url, &model, model_type)?;
         }
+
+        accessible_model
+            .reasoning_policy
+            .validate_request(&self.url, &self.body)
+            .map_err(|error| match error.status_code() {
+                422 => Error::UnprocessableEntity {
+                    message: error.message().to_string(),
+                },
+                _ => Error::BadRequest {
+                    message: error.message().to_string(),
+                },
+            })?;
 
         // Strip 'priority' key from body if present (users shouldn't control priority)
         let mut sanitized_body = self.body.clone();
@@ -250,7 +268,9 @@ impl OpenAIBatchRequest {
 }
 
 /// Configuration for file stream processing.
-#[derive(Debug)]
+//
+// Debug is implemented manually below because the `normalizer` field
+// holds an `Arc<dyn ImageNormalizer>` which does not implement Debug.
 struct FileStreamConfig {
     /// Maximum file size in bytes (0 = unlimited)
     max_file_size: u64,
@@ -260,6 +280,162 @@ struct FileStreamConfig {
     max_request_body_size: u64,
     /// Channel buffer size for streaming
     buffer_size: usize,
+    /// Optional image normaliser. When `Some`, each parsed template's body is
+    /// walked for `image_url` fields containing HTTP(S) URLs (per the user's
+    /// mode); each is ingested into the content store and replaced with an
+    /// opaque `dw-img://` token. The dispatcher swaps tokens for short-lived
+    /// signed URLs at send time. When `None`, bodies pass through unchanged.
+    normalizer: Option<Arc<dyn ImageNormalizer>>,
+    /// Walker mode. Image normalisation is a deployment-level posture
+    /// (controlled by `config.image_normalizer.enabled`); when on, batch
+    /// ingest pins this to [`ImageNormalizerMode::All`] so every image
+    /// input — HTTP URLs *and* `data:` URIs — flows through the
+    /// content-addressed store.
+    normalizer_mode: ImageNormalizerMode,
+    /// Optional DB pool for `image_access` bookkeeping. `None` disables
+    /// the bookkeeping (the substitution itself still runs).
+    access_pool: Option<sqlx::PgPool>,
+    /// Who to attribute `image_access` rows to: the acting human, plus the
+    /// owning org when the upload is in org context (so org members can view
+    /// it, but personal uploads stay private to the user).
+    access_attribution: Option<crate::api::handlers::images::ImageAttribution>,
+}
+
+impl std::fmt::Debug for FileStreamConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FileStreamConfig")
+            .field("max_file_size", &self.max_file_size)
+            .field("max_requests_per_file", &self.max_requests_per_file)
+            .field("max_request_body_size", &self.max_request_body_size)
+            .field("buffer_size", &self.buffer_size)
+            .field("normalizer_enabled", &self.normalizer.is_some())
+            .field("normalizer_mode", &self.normalizer_mode)
+            .field("image_access_enabled", &self.access_pool.is_some())
+            .field("access_attribution", &self.access_attribution)
+            .finish()
+    }
+}
+
+/// Walk a single batch template's body and replace `image_url` fields with
+/// opaque `dw-img://{sha256}` tokens via the normaliser. Records each ingested
+/// image in `image_access` so the user can later view their submitted bytes
+/// via the dashboard endpoint. No-op when the normaliser is unset or the
+/// body is not valid JSON (the existing line parser would already have
+/// rejected non-JSON).
+/// Returned by `normalize_template_body_in_place` so the caller can map
+/// transient/store errors to a different `FileUploadError` than a real
+/// "bad input" — important for user-facing messaging (transient outages
+/// should not surface as "fix your file").
+#[derive(Debug)]
+enum BatchNormalizeError {
+    /// User-supplied URL/data was unacceptable (bad scheme, denied IP,
+    /// MIME mismatch, oversized, malformed). Surface as a validation
+    /// error.
+    BadInput(String),
+    /// The origin returned a non-408/429 4xx for a referenced image (forbidden,
+    /// gated, missing; 408/429 are transient and handled as `Transient`). The
+    /// user's URL is at fault — surface as a client error so they fix the
+    /// reference, not a retryable/server failure.
+    Unfetchable(String),
+    /// Upstream fetch failed for a reason that isn't a clean origin 4xx —
+    /// e.g. a transport-level send error or a redirect without a Location
+    /// header. Not the file's fault, so surface as a service error (503) the
+    /// client may retry, not a validation error.
+    FetchFailed(String),
+    /// Transient: timed out or origin 5xx after the configured retries.
+    /// Surface as a "try again" so users aren't told to fix their file.
+    Transient(String),
+    /// The content store itself failed (GCS unreachable, IAM error).
+    /// Surface as "service unavailable".
+    StoreFailed(String),
+}
+
+async fn normalize_template_body_in_place(
+    normalizer: Option<&Arc<dyn ImageNormalizer>>,
+    mode: ImageNormalizerMode,
+    template: &mut fusillade::RequestTemplateInput,
+    access_pool: Option<&sqlx::PgPool>,
+    access_attribution: Option<crate::api::handlers::images::ImageAttribution>,
+) -> std::result::Result<(), BatchNormalizeError> {
+    let Some(normalizer) = normalizer else {
+        return Ok(());
+    };
+    let mut body_value: serde_json::Value = match serde_json::from_str(&template.body) {
+        Ok(v) => v,
+        Err(_) => return Ok(()), // non-JSON body — let existing handling deal with it
+    };
+    // Async closures can't propagate enum errors cleanly through the
+    // walker's `Result<String, E>` shape, so we route the variant via a
+    // shared cell — set once on first failure, returned to the caller.
+    let err_cell: std::sync::Mutex<Option<BatchNormalizeError>> = std::sync::Mutex::new(None);
+    let walker_result = image_walker::substitute_with(&mut body_value, mode, |url| {
+        let normalizer = Arc::clone(normalizer);
+        let access_pool = access_pool.cloned();
+        let err_cell = &err_cell;
+        let is_data_uri = url.starts_with("data:");
+        async move {
+            let input = if is_data_uri {
+                ImageInput::DataUri(url)
+            } else {
+                ImageInput::HttpUrl(url)
+            };
+            match normalizer.ingest(input).await {
+                Ok(ingested) => {
+                    if let (Some(pool), Some(attribution)) = (access_pool, access_attribution) {
+                        // Batch ingest is already async (file upload latency dominates),
+                        // so we AWAIT the bookkeeping write rather than fire-and-forget —
+                        // the user's later "view what I submitted" lookup depends on it.
+                        // Records real (mime, bytes_len) captured from the ingest result.
+                        crate::api::handlers::images::record_image_access(
+                            &pool,
+                            attribution,
+                            ingested.token,
+                            &ingested.mime,
+                            ingested.bytes_len,
+                        )
+                        .await;
+                    }
+                    Ok::<String, ()>(ingested.token.to_dw_img_uri())
+                }
+                Err(e) => {
+                    let mapped = match e {
+                        crate::image_normalizer::NormalizeError::BadInput(m) => BatchNormalizeError::BadInput(m),
+                        crate::image_normalizer::NormalizeError::Unfetchable(m) => BatchNormalizeError::Unfetchable(m),
+                        crate::image_normalizer::NormalizeError::FetchFailed(m) => BatchNormalizeError::FetchFailed(m),
+                        crate::image_normalizer::NormalizeError::Transient(m) => BatchNormalizeError::Transient(m),
+                        crate::image_normalizer::NormalizeError::StoreFailed(m) => BatchNormalizeError::StoreFailed(m),
+                        crate::image_normalizer::NormalizeError::NotFound => {
+                            BatchNormalizeError::StoreFailed("image token not found in store".to_string())
+                        }
+                    };
+                    if let Ok(mut g) = err_cell.lock()
+                        && g.is_none()
+                    {
+                        *g = Some(mapped);
+                    }
+                    // Bubble up a sentinel so the walker stops; the real
+                    // error lives in `err_cell`.
+                    Err(())
+                }
+            }
+        }
+    })
+    .await;
+    if walker_result.is_err() {
+        // Unwrap the variant set by the closure above.
+        let e = err_cell
+            .into_inner()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| BatchNormalizeError::StoreFailed("unknown normalisation error".into()));
+        return Err(e);
+    }
+    let count = walker_result.expect("walker_result is Ok by control flow above");
+    if count > 0 {
+        template.body = serde_json::to_string(&body_value)
+            .map_err(|e| BatchNormalizeError::StoreFailed(format!("re-serialise after image normalisation: {e}")))?;
+    }
+    Ok(())
 }
 
 /// Errors that can occur during file upload processing.
@@ -284,6 +460,45 @@ enum FileUploadError {
     ModelAccessDenied { model: String, line: u64 },
     /// Per-line validation error (custom_id, method, url, etc.)
     ValidationError { line: u64, message: String },
+    /// A well-formed line whose reasoning budget cannot be processed.
+    UnprocessableValidationError { line: u64, message: String },
+    /// Image normalisation transient failure (origin timeout / 5xx after
+    /// retries, GCS network blip). Surface as 503 so the client retries
+    /// rather than thinking the file is malformed.
+    ImageTransient { line: u64, message: String },
+    /// Image normaliser content-store backend failed (GCS unreachable,
+    /// IAM error). 502/503 territory; not the user's fault.
+    ImageStoreFailed { line: u64, message: String },
+    /// A referenced image's origin returned a non-408/429 4xx (forbidden, gated,
+    /// missing; 408/429 are transient and surface as `ImageTransient`). The file
+    /// references an image the user cannot grant us access to — their bad input,
+    /// but the batch file itself is well-formed, so this is 422 (unprocessable)
+    /// rather than 400 (malformed) or a 5xx.
+    ImageUnfetchable { line: u64, message: String },
+    /// Image fetch failed in a way that is NOT a clean origin 4xx (e.g. a
+    /// transport-level send error, or a redirect without a Location header).
+    /// An upstream/reference problem, not a malformed batch file, so it must
+    /// NOT surface as a validation (400) error (this path maps to 503, which
+    /// the client may retry).
+    ImageFetchFailed { line: u64, message: String },
+    /// Upload specified an unsupported `purpose`. Only `batch` is accepted; any
+    /// other value (e.g. the typo `batches`) is a client error. Detected during
+    /// multipart parsing and aborted before the upload is committed — avoiding a
+    /// 500 on read-back and preventing an orphaned file (regardless of field order).
+    InvalidPurpose { purpose: String },
+}
+
+/// Map a `BatchNormalizeError` variant to the `FileUploadError` that
+/// gives the user the right action: "fix your file" vs. "try again" vs.
+/// "service issue".
+fn map_batch_normalize_error(e: BatchNormalizeError, line: u64) -> FileUploadError {
+    match e {
+        BatchNormalizeError::BadInput(message) => FileUploadError::ValidationError { line, message },
+        BatchNormalizeError::Unfetchable(message) => FileUploadError::ImageUnfetchable { line, message },
+        BatchNormalizeError::FetchFailed(message) => FileUploadError::ImageFetchFailed { line, message },
+        BatchNormalizeError::Transient(message) => FileUploadError::ImageTransient { line, message },
+        BatchNormalizeError::StoreFailed(message) => FileUploadError::ImageStoreFailed { line, message },
+    }
 }
 
 impl FileUploadError {
@@ -291,9 +506,11 @@ impl FileUploadError {
     fn into_http_error(self) -> Error {
         match self {
             FileUploadError::StreamInterrupted { message } => {
-                // Stream errors are server-side issues we can't determine the cause of
-                Error::Internal {
-                    operation: format!("upload file: {}", message),
+                // The multipart body was malformed or the connection dropped — a client/transport
+                // problem, not a server fault. (Length-limit errors are mapped to FileTooLarge
+                // before reaching here.) Return 400 so it doesn't surface as a spurious 5xx.
+                Error::BadRequest {
+                    message: format!("Failed to read multipart upload: {message}"),
                 }
             }
             FileUploadError::FileTooLarge { max } => {
@@ -336,6 +553,27 @@ impl FileUploadError {
             },
             FileUploadError::ValidationError { line, message } => Error::BadRequest {
                 message: format!("Line {}: {}", line, message),
+            },
+            FileUploadError::UnprocessableValidationError { line, message } => Error::UnprocessableEntity {
+                message: format!("Line {}: {}", line, message),
+            },
+            FileUploadError::ImageTransient { line, message } => Error::ServiceUnavailable {
+                message: format!("Line {}: image fetch failed after retries, please retry: {}", line, message),
+            },
+            FileUploadError::ImageStoreFailed { line, message } => Error::ServiceUnavailable {
+                message: format!("Line {}: image content store temporarily unavailable: {}", line, message),
+            },
+            FileUploadError::ImageUnfetchable { line, message } => Error::UnprocessableEntity {
+                message: format!(
+                    "Line {}: referenced image could not be retrieved ({}); ensure the URL is publicly accessible and does not require authentication",
+                    line, message
+                ),
+            },
+            FileUploadError::ImageFetchFailed { line, message } => Error::ServiceUnavailable {
+                message: format!("Line {}: referenced image could not be fetched (upstream error): {}", line, message),
+            },
+            FileUploadError::InvalidPurpose { purpose } => Error::BadRequest {
+                message: format!("Invalid purpose '{}'. Only 'batch' is supported.", purpose),
             },
         }
     }
@@ -391,22 +629,79 @@ type FileStreamResult = (
     Arc<Mutex<Option<FileUploadError>>>,
 );
 
+fn resolve_upload_stream_result(
+    result: fusillade::FileStreamResult,
+    error_slot: &Arc<Mutex<Option<FileUploadError>>>,
+) -> Result<fusillade::FileId> {
+    match result {
+        fusillade::FileStreamResult::Success(file_id) => Ok(file_id),
+        fusillade::FileStreamResult::Aborted => {
+            let upload_err = match error_slot.lock() {
+                Ok(mut guard) => guard.take(),
+                Err(poisoned) => poisoned.into_inner().take(),
+            };
+            if let Some(upload_err) = upload_err {
+                tracing::warn!("File upload aborted with error: {:?}", upload_err);
+                return Err(upload_err.into_http_error());
+            }
+
+            Err(Error::Internal {
+                operation: "create file: fusillade returned Aborted without an upload error".to_string(),
+            })
+        }
+    }
+}
+
+/// Context for validating and routing requests parsed from file uploads.
+struct FileRequestContext {
+    endpoint: String,
+    api_key: String,
+    accessible_models: HashMap<String, AccessibleBatchModel>,
+    allowed_url_paths: Vec<String>,
+}
+
+struct AccessibleBatchModel {
+    model_type: Option<ModelType>,
+    reasoning_policy: ModelReasoningPolicy,
+}
+
+fn map_request_validation_error(error: &Error, line: u64) -> FileUploadError {
+    match error {
+        Error::ModelAccessDenied { model_name, .. } => FileUploadError::ModelAccessDenied {
+            model: model_name.clone(),
+            line,
+        },
+        Error::UnprocessableEntity { message } => FileUploadError::UnprocessableValidationError {
+            line,
+            message: message.clone(),
+        },
+        _ => FileUploadError::ValidationError {
+            line,
+            message: error.to_string(),
+        },
+    }
+}
+
 /// Helper function to create a stream of FileStreamItem from multipart upload
 /// This handles the entire multipart parsing inside the stream
-///
-/// # Arguments
-/// * `endpoint` - Target endpoint for batch requests (e.g., "http://localhost:8080/ai")
-/// * `api_key` - API key to inject for request execution
-#[tracing::instrument(skip(multipart, api_key, accessible_models), fields(config.max_file_size, config.max_requests_per_file, uploaded_by = ?uploaded_by, endpoint = %endpoint, config.buffer_size))]
+#[tracing::instrument(skip(multipart, req_ctx), fields(config.max_file_size, config.max_requests_per_file, uploaded_by = ?uploaded_by, endpoint = %req_ctx.endpoint, config.buffer_size))]
 fn create_file_stream(
     mut multipart: Multipart,
     config: FileStreamConfig,
     uploaded_by: Option<String>,
-    endpoint: String,
-    api_key: String,
-    accessible_models: HashMap<String, Option<ModelType>>,
-    allowed_url_paths: Vec<String>,
+    req_ctx: FileRequestContext,
+    api_key_id: Option<uuid::Uuid>,
 ) -> FileStreamResult {
+    let FileRequestContext {
+        endpoint,
+        api_key,
+        accessible_models,
+        allowed_url_paths,
+    } = req_ctx;
+    let normalizer = config.normalizer.clone();
+    let normalizer_mode = config.normalizer_mode;
+    let access_pool = config.access_pool.clone();
+    let access_attribution = config.access_attribution;
     let (tx, rx) = mpsc::channel(config.buffer_size);
     // std::sync::Mutex is appropriate here because:
     // 1. Lock is held only briefly (no await points while locked)
@@ -421,6 +716,7 @@ fn create_file_stream(
         let mut incomplete_utf8_bytes = Vec::with_capacity(4);
         let mut metadata = fusillade::FileMetadata {
             uploaded_by,
+            api_key_id,
             ..Default::default()
         };
         let mut file_processed = false;
@@ -433,7 +729,7 @@ fn create_file_stream(
                     Ok(mut guard) => *guard = Some($error),
                     Err(poisoned) => *poisoned.into_inner() = Some($error),
                 }
-                let _ = tx.send(fusillade::FileStreamItem::Error("aborted".to_string())).await;
+                let _ = tx.send(fusillade::FileStreamItem::Abort).await;
                 return;
             }};
         }
@@ -460,7 +756,16 @@ fn create_file_stream(
             match field_name {
                 "purpose" => {
                     if let Ok(value) = field.text().await {
-                        metadata.purpose = Some(value);
+                        // Validate eagerly: an unsupported purpose is a client (400)
+                        // error. Without this it's stored raw, the upload can still
+                        // commit, and the read-back parse fails as a 500 — leaving an
+                        // orphaned file. `abort!` stops the stream so nothing is
+                        // committed (regardless of multipart field order). Only "batch"
+                        // is supported.
+                        match value.parse::<fusillade::batch::Purpose>() {
+                            Ok(fusillade::batch::Purpose::Batch) => metadata.purpose = Some(value),
+                            _ => abort!(FileUploadError::InvalidPurpose { purpose: value }),
+                        }
                     }
                 }
                 "expires_after[anchor]" => {
@@ -593,7 +898,23 @@ fn create_file_stream(
                                             // Transform to internal format (includes model access validation)
                                             match openai_req.to_internal(&endpoint, api_key.clone(), &accessible_models, &allowed_url_paths)
                                             {
-                                                Ok(template) => {
+                                                Ok(mut template) => {
+                                                    // Normalise image URLs in the per-template body
+                                                    // before the size cap check, since substitution
+                                                    // replaces (potentially large) HTTP URLs with
+                                                    // short opaque tokens — bodies usually shrink.
+                                                    if let Err(e) = normalize_template_body_in_place(
+                                                        normalizer.as_ref(),
+                                                        normalizer_mode,
+                                                        &mut template,
+                                                        access_pool.as_ref(),
+                                                        access_attribution,
+                                                    )
+                                                    .await
+                                                    {
+                                                        abort!(map_batch_normalize_error(e, line_count + 1));
+                                                    }
+
                                                     // Check per-request body size limit (0 = unlimited)
                                                     if config.max_request_body_size > 0
                                                         && template.body.len() as u64 > config.max_request_body_size
@@ -616,16 +937,7 @@ fn create_file_stream(
                                                 }
                                                 Err(e) => {
                                                     // Map the Error back to FileUploadError
-                                                    let upload_err = match &e {
-                                                        Error::ModelAccessDenied { model_name, .. } => FileUploadError::ModelAccessDenied {
-                                                            model: model_name.clone(),
-                                                            line: line_count + 1,
-                                                        },
-                                                        _ => FileUploadError::ValidationError {
-                                                            line: line_count + 1,
-                                                            message: e.to_string(),
-                                                        },
-                                                    };
+                                                    let upload_err = map_request_validation_error(&e, line_count + 1);
                                                     abort!(upload_err);
                                                 }
                                             }
@@ -677,7 +989,20 @@ fn create_file_stream(
                             match serde_json::from_str::<OpenAIBatchRequest>(trimmed) {
                                 Ok(openai_req) => {
                                     match openai_req.to_internal(&endpoint, api_key.clone(), &accessible_models, &allowed_url_paths) {
-                                        Ok(template) => {
+                                        Ok(mut template) => {
+                                            // Normalise image URLs in the trailing line as well.
+                                            if let Err(e) = normalize_template_body_in_place(
+                                                normalizer.as_ref(),
+                                                normalizer_mode,
+                                                &mut template,
+                                                access_pool.as_ref(),
+                                                access_attribution,
+                                            )
+                                            .await
+                                            {
+                                                abort!(map_batch_normalize_error(e, line_count + 1));
+                                            }
+
                                             // Check per-request body size limit (0 = unlimited)
                                             if config.max_request_body_size > 0 && template.body.len() as u64 > config.max_request_body_size
                                             {
@@ -697,16 +1022,7 @@ fn create_file_stream(
                                             }
                                         }
                                         Err(e) => {
-                                            let upload_err = match &e {
-                                                Error::ModelAccessDenied { model_name, .. } => FileUploadError::ModelAccessDenied {
-                                                    model: model_name.clone(),
-                                                    line: line_count + 1,
-                                                },
-                                                _ => FileUploadError::ValidationError {
-                                                    line: line_count + 1,
-                                                    message: e.to_string(),
-                                                },
-                                            };
+                                            let upload_err = map_request_validation_error(&e, line_count + 1);
                                             abort!(upload_err);
                                         }
                                     }
@@ -772,8 +1088,10 @@ Each line must be a valid JSON object containing `custom_id`, `method`, `url`, a
         (status = 400, description = "Invalid file format, malformed JSON, missing required fields, etc."),
         (status = 403, description = "Model referenced in the file is not configured or not accessible to your account."),
         (status = 413, description = "File exceeds the maximum allowed size."),
+        (status = 422, description = "A referenced image URL could not be retrieved because its origin refused access (e.g. 403/404). The file is well-formed but references an image that is forbidden, gated, or missing."),
         (status = 429, description = "Too many concurrent uploads. Retry after a short delay."),
-        (status = 500, description = "An unexpected error occurred. Retry the request or contact support if the issue persists.")
+        (status = 500, description = "An unexpected error occurred. Retry the request or contact support if the issue persists."),
+        (status = 503, description = "A referenced image could not be fetched due to a transient upstream/store error, or the service is briefly overloaded. Retry after a short delay.")
     )
 )]
 #[tracing::instrument(skip_all, fields(user_id = %current_user.id))]
@@ -790,7 +1108,8 @@ pub async fn upload_file<P: PoolProvider>(
         None
     };
 
-    let max_file_size = state.config.limits.files.max_file_size;
+    let config = state.current_config();
+    let max_file_size = config.limits.files.max_file_size;
 
     // Early rejection based on Content-Length header (if present)
     // This avoids streaming a large file only to reject it later.
@@ -814,27 +1133,56 @@ pub async fn upload_file<P: PoolProvider>(
         message: format!("Invalid multipart request: {}", e),
     })?;
 
-    let stream_config = FileStreamConfig {
-        max_file_size: state.config.limits.files.max_file_size,
-        max_requests_per_file: state.config.limits.files.max_requests_per_file,
-        max_request_body_size: state.config.limits.requests.max_body_size,
-        buffer_size: state.config.batches.files.upload_buffer_size,
-    };
-    // When in org context, attribute file ownership to the org (not the individual user)
+    // When in org context, attribute file ownership to the org (not the individual user).
+    // Also used for the hidden API key lookup below.
     let target_user_id = current_user.active_organization.unwrap_or(current_user.id);
     let uploaded_by = Some(target_user_id.to_string());
 
-    // Get or create user-specific hidden batch API key for batch request execution
-    let target_user_id = current_user.active_organization.unwrap_or(current_user.id);
+    // Re-use the AppState-bound normaliser singleton (built once at
+    // startup). The dispatcher will JIT-resign any `dw-img://` tokens
+    // produced here with a fresh short-lived signed URL before sending
+    // to the provider.
+    let normalizer = if config.image_normalizer.enabled {
+        Some(state.image_normalizer.clone())
+    } else {
+        None
+    };
+    // Image normalisation is a system-wide setting (controlled by
+    // `config.image_normalizer.enabled`). When on, every image input —
+    // HTTP(S) URL or `data:` URI — gets normalised through the store.
+    let normalizer_mode = ImageNormalizerMode::All;
+    let stream_config = FileStreamConfig {
+        max_file_size: config.limits.files.max_file_size,
+        max_requests_per_file: config.limits.files.max_requests_per_file,
+        max_request_body_size: config.limits.requests.max_body_size,
+        buffer_size: config.batches.files.upload_buffer_size,
+        normalizer,
+        normalizer_mode,
+        access_pool: Some(state.db.write().clone()),
+        // image_access is attributed to the acting human plus, for org-context
+        // uploads, the owning org — so org members can view org-key images
+        // while a personal upload stays private to the user. This is distinct
+        // from file ownership above, which is credited to the org.
+        access_attribution: Some(crate::api::handlers::images::ImageAttribution {
+            user_id: current_user.id,
+            organization_id: current_user.active_organization,
+        }),
+    };
+
+    // Get or create user-specific hidden batch API key for batch request execution.
+    // We need the key ID for per-member attribution within orgs.
+    // A capped authenticating key resolves to its cap-scope child (the template
+    // key is only the legacy COALESCE fallback for batches without their own
+    // key, but keep it scope-consistent with batch creation).
     let mut conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
     let mut api_keys_repo = ApiKeys::new(&mut conn);
-    let user_api_key = api_keys_repo
-        .get_or_create_hidden_key(target_user_id, ApiKeyPurpose::Batch, current_user.id)
+    let (user_api_key, api_key_id) = api_keys_repo
+        .resolve_batch_execution_key(target_user_id, current_user.id, current_user.api_key_id)
         .await
         .map_err(Error::Database)?;
 
     // Construct batch execution endpoint (where fusillade will send requests)
-    let endpoint = format!("http://{}:{}/ai", state.config.host, state.config.port);
+    let endpoint = format!("http://{}:{}/ai", config.host, config.port);
 
     // Query models accessible to the user for validation during file parsing
     let mut deployments_repo = Deployments::new(&mut conn);
@@ -843,8 +1191,24 @@ pub async fn upload_file<P: PoolProvider>(
         .with_statuses(vec![ModelStatus::Active])
         .with_deleted(false);
     let accessible_deployments = deployments_repo.list(&filter).await.map_err(Error::Database)?;
-    let accessible_models: HashMap<String, Option<ModelType>> =
-        accessible_deployments.into_iter().map(|d| (d.alias, d.model_type)).collect();
+    let aliases = accessible_deployments
+        .iter()
+        .map(|deployment| deployment.alias.clone())
+        .collect::<Vec<_>>();
+    let mut reasoning_policies = deployments_repo.get_reasoning_policies(&aliases).await.map_err(Error::Database)?;
+    let accessible_models: HashMap<String, AccessibleBatchModel> = accessible_deployments
+        .into_iter()
+        .map(|deployment| {
+            let reasoning_policy = reasoning_policies.remove(&deployment.alias).unwrap_or_default();
+            (
+                deployment.alias,
+                AccessibleBatchModel {
+                    model_type: deployment.model_type,
+                    reasoning_policy,
+                },
+            )
+        })
+        .collect();
 
     // drop conn so it isn't persisted for entire upload process
     drop(conn);
@@ -854,14 +1218,17 @@ pub async fn upload_file<P: PoolProvider>(
         multipart,
         stream_config,
         uploaded_by,
-        endpoint,
-        user_api_key,
-        accessible_models,
-        state.config.batches.allowed_url_paths.clone(),
+        FileRequestContext {
+            endpoint,
+            api_key: user_api_key,
+            accessible_models,
+            allowed_url_paths: config.batches.allowed_url_paths.clone(),
+        },
+        Some(api_key_id),
     );
 
     // Create file via request manager with streaming
-    let created_file_id = state.request_manager.create_file_stream(file_stream).await.map_err(|e| {
+    let created_file_result = state.request_manager.create_file_stream(file_stream).await.map_err(|e| {
         // Check if WE aborted (control-layer error in slot)
         // Handle poisoned mutex gracefully - the data is still valid
         let upload_err = match error_slot.lock() {
@@ -883,6 +1250,8 @@ pub async fn upload_file<P: PoolProvider>(
         }
     })?;
 
+    let created_file_id = resolve_upload_stream_result(created_file_result, &error_slot)?;
+
     tracing::debug!("File {} uploaded successfully", created_file_id);
 
     // Build response using the fusillade file
@@ -895,16 +1264,10 @@ pub async fn upload_file<P: PoolProvider>(
             operation: format!("retrieve created file: {}", e),
         })?;
 
-    // Validate purpose (only batch is supported)
-    if let Some(purpose) = file.purpose
-        && purpose != fusillade::Purpose::Batch
-    {
-        return Err(Error::BadRequest {
-            message: format!("Invalid purpose '{}'. Only 'batch' is supported.", purpose),
-        });
-    }
-
-    // Convert fusillade Purpose to API Purpose
+    // Convert fusillade Purpose to API Purpose. The purpose is validated during
+    // multipart parsing (only `batch` is accepted), so a file read back here always
+    // has purpose `batch` or none — the old post-read-back re-check was unreachable
+    // (a corrupt purpose would already fail to parse in get_file above).
     let api_purpose = match file.purpose {
         Some(fusillade::batch::Purpose::Batch) => Purpose::Batch,
         Some(fusillade::batch::Purpose::BatchOutput) => Purpose::BatchOutput,
@@ -922,6 +1285,11 @@ pub async fn upload_file<P: PoolProvider>(
             filename: file.name,
             purpose: api_purpose,
             expires_at: file.expires_at.map(|dt| dt.timestamp()),
+            created_by_email: None,
+            context_name: None,
+            context_type: None,
+            source: file.source_connection_id.map(|_| "sync".to_string()),
+            source_name: None, // Upload response — no connection lookup needed
         }),
     ))
 }
@@ -965,13 +1333,69 @@ pub async fn list_files<P: PoolProvider>(
         .as_ref()
         .and_then(|id_str| uuid::Uuid::parse_str(id_str).ok().map(fusillade::FileId::from));
 
+    // Translate member_id (or own flag in org context) to api_key_ids for fusillade filtering.
+    // Uses a short-lived connection so we don't hold it across the fusillade call.
+    //
+    // Note: this only matches files created after hidden key attribution was deployed.
+    // Legacy files with api_key_id = NULL won't match the filter.
+    let api_key_ids_filter = if let Some(member_id) = query.member_id {
+        let mut read_conn = state.db.read().acquire().await.map_err(|e| Error::Database(e.into()))?;
+        let key_ids = match current_user.active_organization {
+            Some(org_id) => ApiKeys::new(&mut read_conn)
+                .find_hidden_key_ids(org_id, ApiKeyPurpose::Batch, member_id)
+                .await
+                .map_err(Error::Database)?,
+            None if can_read_all_files => ApiKeys::new(&mut read_conn)
+                .find_all_hidden_key_ids_by_creator(ApiKeyPurpose::Batch, member_id)
+                .await
+                .map_err(Error::Database)?,
+            None => {
+                return Err(Error::BadRequest {
+                    message: "member_id filter is only available in organization context or for platform managers".to_string(),
+                });
+            }
+        };
+        if key_ids.is_empty() {
+            return Ok(Json(FileListResponse {
+                object_type: ListObject::List,
+                data: vec![],
+                first_id: None,
+                last_id: None,
+                has_more: false,
+            }));
+        }
+        Some(key_ids)
+    } else if let Some(org_id) = current_user.active_organization.filter(|_| query.own) {
+        // own=true in org context: filter to files created by the current user's hidden key
+        let mut read_conn = state.db.read().acquire().await.map_err(|e| Error::Database(e.into()))?;
+        let key_ids = ApiKeys::new(&mut read_conn)
+            .find_hidden_key_ids(org_id, ApiKeyPurpose::Batch, current_user.id)
+            .await
+            .map_err(Error::Database)?;
+        if key_ids.is_empty() {
+            return Ok(Json(FileListResponse {
+                object_type: ListObject::List,
+                data: vec![],
+                first_id: None,
+                last_id: None,
+                has_more: false,
+            }));
+        }
+        Some(key_ids)
+    } else {
+        None
+    };
+
     // Build filter based on permissions
     let filter = fusillade::FileFilter {
-        // Filter by ownership if user can't read all files, or if explicitly requested
-        // In org context, show files owned by the org instead of the individual user
-        uploaded_by: if !can_read_all_files || query.own {
-            let target_user_id = current_user.active_organization.unwrap_or(current_user.id);
-            Some(target_user_id.to_string())
+        // Ownership scoping:
+        // - Org context: always scope to org (unified view for both PMs and standard users)
+        // - Personal context + PM: no filter (sees all files), unless ?own=true
+        // - Personal context + standard user: scope to own files only
+        uploaded_by: if let Some(org_id) = current_user.active_organization {
+            Some(org_id.to_string())
+        } else if !can_read_all_files || query.own {
+            Some(current_user.id.to_string())
         } else {
             None
         },
@@ -981,10 +1405,10 @@ pub async fn list_files<P: PoolProvider>(
         search: query.search.clone(),
         after,
         limit: Some((limit + 1) as usize), // Fetch one extra to check has_more
+        api_key_ids: api_key_ids_filter,
         ascending: query.order == "asc",
     };
 
-    use fusillade::Storage;
     let mut files = state.request_manager.list_files(filter).await.map_err(|e| Error::Internal {
         operation: format!("list files: {}", e),
     })?;
@@ -998,6 +1422,67 @@ pub async fn list_files<P: PoolProvider>(
     let first_id = files.first().map(|f| f.id.0.to_string());
     let last_id = files.last().map(|f| f.id.0.to_string());
 
+    // Resolve creator/context metadata for all returned files.
+    // Uses a fresh connection (not held across the fusillade call above).
+    let mut read_conn = state.db.read().acquire().await.map_err(|e| Error::Database(e.into()))?;
+
+    // Resolve individual creators via api_key_id → api_keys.created_by
+    let api_key_ids: Vec<uuid::Uuid> = files
+        .iter()
+        .filter_map(|f| f.api_key_id)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let api_key_creator_map: std::collections::HashMap<uuid::Uuid, uuid::Uuid> = if !api_key_ids.is_empty() {
+        ApiKeys::new(&mut read_conn)
+            .get_creators_by_key_ids(api_key_ids)
+            .await
+            .map_err(Error::Database)?
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    // Collect all unique user IDs: owners (uploaded_by) + individual creators
+    let mut all_user_ids: std::collections::HashSet<uuid::Uuid> = std::collections::HashSet::new();
+    for f in &files {
+        if let Some(owner_id) = f.uploaded_by.as_ref().and_then(|id| uuid::Uuid::parse_str(id).ok()) {
+            all_user_ids.insert(owner_id);
+        }
+        if let Some(api_key_id) = f.api_key_id
+            && let Some(&creator_id) = api_key_creator_map.get(&api_key_id)
+        {
+            all_user_ids.insert(creator_id);
+        }
+    }
+
+    // Bulk fetch all users for email + user_type + display_name
+    let user_map: std::collections::HashMap<uuid::Uuid, UserDBResponse> = if !all_user_ids.is_empty() {
+        Users::new(&mut read_conn)
+            .get_bulk(all_user_ids.into_iter().collect())
+            .await
+            .map_err(|e| Error::Internal {
+                operation: format!("fetch users: {}", e),
+            })?
+    } else {
+        std::collections::HashMap::new()
+    };
+
+    // Bulk fetch connection names for synced files
+    let source_conn_ids: Vec<uuid::Uuid> = files
+        .iter()
+        .filter_map(|f| f.source_connection_id)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let connection_info: std::collections::HashMap<uuid::Uuid, (String, uuid::Uuid)> = if !source_conn_ids.is_empty() {
+        Connections::new(&mut read_conn)
+            .get_names_by_ids(&source_conn_ids)
+            .await
+            .map_err(Error::Database)?
+    } else {
+        std::collections::HashMap::new()
+    };
+
     let data: Vec<FileResponse> = files
         .iter()
         .map(|f| {
@@ -1009,14 +1494,37 @@ pub async fn list_files<P: PoolProvider>(
                 None => Purpose::Batch, // Default to Batch for backwards compatibility
             };
 
+            // Resolve individual creator email via api_key_id
+            let individual_creator_id = f.api_key_id.and_then(|key_id| api_key_creator_map.get(&key_id).copied());
+            let created_by_email = individual_creator_id.and_then(|uid| user_map.get(&uid)).map(|u| u.email.clone());
+
+            // Resolve context from file owner (uploaded_by field)
+            let owner_id = f.uploaded_by.as_ref().and_then(|id| uuid::Uuid::parse_str(id).ok());
+            let owner = owner_id.and_then(|id| user_map.get(&id));
+            let (context_name, context_type) = match owner {
+                Some(u) if u.user_type == "organization" => {
+                    let name = u.display_name.clone().unwrap_or_else(|| u.email.clone());
+                    (Some(name), Some("organization".to_string()))
+                }
+                Some(_) => (Some("Personal".to_string()), Some("personal".to_string())),
+                None => (None, None),
+            };
+
             FileResponse {
-                id: f.id.0.to_string(), // Use full UUID, not Display truncation
+                id: f.id.0.to_string(),
                 object_type: ObjectType::File,
                 bytes: f.size_bytes,
                 created_at: f.created_at.timestamp(),
                 filename: f.name.clone(),
                 purpose: api_purpose,
                 expires_at: f.expires_at.map(|dt| dt.timestamp()),
+                created_by_email,
+                context_name,
+                context_type,
+                source: f.source_connection_id.map(|_| "sync".to_string()),
+                source_name: f
+                    .source_connection_id
+                    .and_then(|id| connection_info.get(&id).map(|(name, _)| name.clone())),
             }
         })
         .collect();
@@ -1082,6 +1590,51 @@ pub async fn get_file<P: PoolProvider>(
         None => Purpose::Batch, // Default to Batch for backwards compatibility
     };
 
+    // Enrich with creator/context metadata (same as list_files)
+    let mut read_conn = state.db.read().acquire().await.map_err(|e| Error::Database(e.into()))?;
+
+    // Resolve individual creator email via api_key_id
+    let created_by_email = if let Some(api_key_id) = file.api_key_id {
+        let creator_map = ApiKeys::new(&mut read_conn)
+            .get_creators_by_key_ids(vec![api_key_id])
+            .await
+            .map_err(Error::Database)?;
+        if let Some(&creator_id) = creator_map.get(&api_key_id) {
+            Users::new(&mut read_conn)
+                .get_bulk(vec![creator_id])
+                .await
+                .map_err(|e| Error::Internal {
+                    operation: format!("fetch creator user: {}", e),
+                })?
+                .get(&creator_id)
+                .map(|u| u.email.clone())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // Resolve context from file owner (uploaded_by field)
+    let (context_name, context_type) = if let Some(owner_id) = file.uploaded_by.as_ref().and_then(|id| Uuid::parse_str(id).ok()) {
+        let user_map = Users::new(&mut read_conn)
+            .get_bulk(vec![owner_id])
+            .await
+            .map_err(|e| Error::Internal {
+                operation: format!("fetch owner user: {}", e),
+            })?;
+        match user_map.get(&owner_id) {
+            Some(u) if u.user_type == "organization" => {
+                let name = u.display_name.clone().unwrap_or_else(|| u.email.clone());
+                (Some(name), Some("organization".to_string()))
+            }
+            Some(_) => (Some("Personal".to_string()), Some("personal".to_string())),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
     Ok(Json(FileResponse {
         id: file.id.0.to_string(), // Use full UUID, not Display truncation
         object_type: ObjectType::File,
@@ -1090,6 +1643,22 @@ pub async fn get_file<P: PoolProvider>(
         filename: file.name,
         purpose: api_purpose,
         expires_at: file.expires_at.map(|dt| dt.timestamp()),
+        created_by_email,
+        context_name,
+        context_type,
+        source: file.source_connection_id.map(|_| "sync".to_string()),
+        source_name: if let Some(conn_id) = file.source_connection_id {
+            match Connections::new(&mut read_conn).get_by_id(conn_id).await {
+                Ok(Some(conn)) => Some(conn.name),
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(error = %e, connection_id = %conn_id, "Failed to look up connection name for file");
+                    None
+                }
+            }
+        } else {
+            None
+        },
     }))
 }
 
@@ -1123,8 +1692,6 @@ pub async fn get_file_content<P: PoolProvider>(
     let file_id = Uuid::parse_str(&file_id_str).map_err(|_| Error::BadRequest {
         message: "Invalid file ID format".to_string(),
     })?;
-
-    use fusillade::Storage;
 
     // First, get the file to check ownership
     let file = state
@@ -1165,7 +1732,7 @@ pub async fn get_file_content<P: PoolProvider>(
                     .map_err(|e| Error::Internal {
                         operation: format!("get batch status: {}", e),
                     })?;
-                let still_processing = status.pending_requests > 0 || status.in_progress_requests > 0;
+                let still_processing = !status.is_finished();
                 (still_processing, Some(status.completed_requests as usize))
             } else {
                 (false, None)
@@ -1187,7 +1754,7 @@ pub async fn get_file_content<P: PoolProvider>(
                     .map_err(|e| Error::Internal {
                         operation: format!("get batch status: {}", e),
                     })?;
-                let still_processing = status.pending_requests > 0 || status.in_progress_requests > 0;
+                let still_processing = !status.is_finished();
                 (still_processing, Some(status.failed_requests as usize))
             } else {
                 (false, None)
@@ -1393,9 +1960,6 @@ pub async fn get_file_cost_estimate<P: PoolProvider>(
     Query(query): Query<FileCostEstimateQuery>,
     current_user: RequiresPermission<resource::Files, operation::ReadOwn>,
 ) -> Result<Json<crate::api::models::files::FileCostEstimate>> {
-    use rust_decimal::Decimal;
-    use std::collections::HashMap;
-
     let can_read_all_files = can_read_all_resources(&current_user, Resource::Files);
 
     let file_id = Uuid::parse_str(&file_id_str).map_err(|_| Error::BadRequest {
@@ -1582,7 +2146,94 @@ mod tests {
     use crate::db::models::api_keys::ApiKeyPurpose;
     use crate::test::utils::*;
     use sqlx::PgPool;
+    use std::sync::{Arc, Mutex};
     use uuid::Uuid;
+
+    async fn upload_batch_jsonl(
+        app: &axum_test::TestServer,
+        user: &crate::api::models::users::UserResponse,
+        jsonl: &str,
+    ) -> axum_test::TestResponse {
+        app.post("/ai/v1/files")
+            .add_header(&add_auth_headers(user)[0].0, &add_auth_headers(user)[0].1)
+            .add_header(&add_auth_headers(user)[1].0, &add_auth_headers(user)[1].1)
+            .multipart(axum_test::multipart::MultipartForm::new().add_text("purpose", "batch").add_part(
+                "file",
+                axum_test::multipart::Part::bytes(jsonl.as_bytes().to_vec()).file_name("reasoning-batch.jsonl"),
+            ))
+            .await
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn validates_reasoning_controls_during_upload(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+        let deployment = create_test_deployment(&pool, user.id, "reasoning-model", "reasoning-model").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        sqlx::query(
+            r#"
+            UPDATE deployed_models
+            SET reasoning_translation_overrides = $1
+            WHERE id = $2
+            "#,
+        )
+        .bind(serde_json::json!({
+            "chat_completions": {
+                "mode": "override",
+                "translation": {
+                    "unsupported_efforts": ["none", "minimal", "low", "medium", "xhigh", "max"],
+                    "writes": [
+                        {"target_path": "/reasoning_effort", "values": {"high": "high"}},
+                        {"target_path": "/thinking_token_budget", "values": {"high": 8192}}
+                    ]
+                }
+            },
+            "responses": {"mode": "disabled"}
+        }))
+        .bind(deployment.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let omitted = upload_batch_jsonl(
+            &app,
+            &user,
+            r#"{"custom_id":"omitted","method":"POST","url":"/v1/chat/completions","body":{"model":"reasoning-model","messages":[]}}"#,
+        )
+        .await;
+        omitted.assert_status(axum::http::StatusCode::CREATED);
+
+        let provider_native = upload_batch_jsonl(
+            &app,
+            &user,
+            r#"{"custom_id":"native","method":"POST","url":"/v1/chat/completions","body":{"model":"reasoning-model","messages":[],"thinking":{"type":"enabled"}}}"#,
+        )
+        .await;
+        provider_native.assert_status(axum::http::StatusCode::BAD_REQUEST);
+        assert!(provider_native.text().contains("use 'reasoning_effort'"));
+
+        let unsupported = upload_batch_jsonl(
+            &app,
+            &user,
+            r#"{"custom_id":"unsupported","method":"POST","url":"/v1/chat/completions","body":{"model":"reasoning-model","messages":[],"reasoning_effort":"medium"}}"#,
+        )
+        .await;
+        unsupported.assert_status(axum::http::StatusCode::BAD_REQUEST);
+        assert!(unsupported.text().contains("not supported by this provider"));
+
+        let missing_budget_limit = upload_batch_jsonl(
+            &app,
+            &user,
+            r#"{"custom_id":"budget","method":"POST","url":"/v1/chat/completions","body":{"model":"reasoning-model","messages":[],"reasoning_effort":"high"}}"#,
+        )
+        .await;
+        missing_budget_limit.assert_status(axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(missing_budget_limit.text().contains("max_completion_tokens is not set"));
+    }
 
     #[sqlx::test]
     #[test_log::test]
@@ -1674,6 +2325,57 @@ mod tests {
         upload_response.assert_status(axum::http::StatusCode::BAD_REQUEST);
         let error_body = upload_response.text();
         assert!(error_body.contains("model"));
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_upload_invalid_purpose_returns_400(pool: PgPool) {
+        // Any unsupported purpose must be a 400 — and must NOT write a file.
+        // Previously the value was stored raw, the read-back parse failed as a 500,
+        // and an orphaned file was left committed. Covers the typo case, empty, and
+        // the system-only variants (batch_output / batch_error) — valid enum values
+        // that are still not allowed for uploads. (Parsing lowercases first, so
+        // "BATCH"/"Batch" map to Batch and are accepted — not exercised here.)
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+
+        let jsonl = r#"{"custom_id":"r1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"hi"}]}}"#;
+
+        for bad_purpose in ["batches", "", "batch_output", "batch_error"] {
+            let file_part = axum_test::multipart::Part::bytes(jsonl.as_bytes()).file_name("test-batch.jsonl");
+            let resp = app
+                .post("/ai/v1/files")
+                .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+                .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+                .multipart(
+                    axum_test::multipart::MultipartForm::new()
+                        .add_text("purpose", bad_purpose)
+                        .add_part("file", file_part),
+                )
+                .await;
+
+            // 400 (not a 500), with the canonical message.
+            resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
+            let body = resp.text();
+            assert!(
+                body.contains("Only 'batch' is supported"),
+                "purpose={bad_purpose:?}: unexpected body: {body}"
+            );
+        }
+
+        // None of those uploads left an orphaned file behind.
+        let list = app
+            .get("/ai/v1/files")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        list.assert_status(axum::http::StatusCode::OK);
+        let listed: serde_json::Value = list.json();
+        assert_eq!(
+            listed["data"].as_array().map(|a| a.len()),
+            Some(0),
+            "expected no files, got: {listed}"
+        );
     }
 
     #[sqlx::test]
@@ -2285,6 +2987,38 @@ mod tests {
 
     #[sqlx::test]
     #[test_log::test]
+    async fn test_upload_accepts_messages_url_path(pool: PgPool) {
+        // The Anthropic Messages ingress (/v1/messages) is an allowed batch URL
+        // path: the body is stored opaquely and translated at dispatch. A Chat
+        // model satisfies the endpoint's model-type check.
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+
+        let deployment = create_test_deployment(&pool, user.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        let jsonl_content = r#"{"custom_id":"request-1","method":"POST","url":"/v1/messages","body":{"model":"gpt-4","max_tokens":16,"messages":[{"role":"user","content":"Hello"}]}}"#;
+
+        let file_part = axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("test-batch.jsonl");
+
+        let upload_response = app
+            .post("/ai/v1/files")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .multipart(
+                axum_test::multipart::MultipartForm::new()
+                    .add_text("purpose", "batch")
+                    .add_part("file", file_part),
+            )
+            .await;
+
+        upload_response.assert_status(axum::http::StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
     async fn test_upload_strips_priority_field(pool: PgPool) {
         let (app, _bg_services) = create_test_app(pool.clone(), false).await;
         let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
@@ -2573,13 +3307,28 @@ mod tests {
         let batch_id = batch["id"].as_str().expect("Should have id");
         let output_file_id = batch["output_file_id"].as_str().expect("Should have output_file_id");
 
-        // Manually complete all requests by updating their state in the database
         // Extract batch UUID from "batch_xxx" format
         let batch_uuid = batch_id.strip_prefix("batch_").unwrap_or(batch_id);
         let batch_uuid = Uuid::parse_str(batch_uuid).expect("Valid batch UUID");
 
-        // Use unchecked query since fusillade schema is created at runtime
-        // Must set completed_at to satisfy the completed_fields_check constraint
+        // Wait for the underway worker to populate the batch with requests
+        for attempt in 0..200 {
+            let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM fusillade.requests WHERE batch_id = $1")
+                .bind(batch_uuid)
+                .fetch_one(&pool)
+                .await
+                .expect("Failed to count requests");
+            if count > 0 {
+                break;
+            }
+            assert!(
+                attempt < 199,
+                "Timed out waiting for requests to be populated for batch {batch_uuid}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // Manually complete all requests
         sqlx::query(
             r#"
             UPDATE fusillade.requests
@@ -2833,10 +3582,23 @@ mod tests {
         let batch_id_str = batch["id"].as_str().expect("Should have id");
         let output_file_id = batch["output_file_id"].as_str().expect("Should have output_file_id");
 
-        // Complete all requests so the output file has content
         let batch_uuid_str = batch_id_str.strip_prefix("batch_").unwrap_or(batch_id_str);
         let batch_uuid = Uuid::parse_str(batch_uuid_str).expect("Valid batch UUID");
 
+        // Wait for the underway worker to populate requests
+        loop {
+            let count = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM fusillade.requests WHERE batch_id = $1")
+                .bind(batch_uuid)
+                .fetch_one(&pool)
+                .await
+                .expect("Failed to count requests");
+            if count > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+
+        // Complete all requests so the output file has content
         sqlx::query(
             r#"
             UPDATE fusillade.requests
@@ -2914,15 +3676,21 @@ mod tests {
 
     #[test]
     fn test_file_upload_error_into_http_error_stream_interrupted() {
+        // A multipart parse/stream failure means the client sent a malformed body or the
+        // connection dropped — a client/transport problem, not a server fault. It must map
+        // to 400 (not 500) so it doesn't surface as a 5xx server error. Length-limit errors
+        // are split off to FileTooLarge before reaching this variant.
         let err = super::FileUploadError::StreamInterrupted {
-            message: "connection reset".to_string(),
+            message: "Multipart parsing failed: connection reset".to_string(),
         };
         let http_err = err.into_http_error();
+        assert_eq!(http_err.status_code(), axum::http::StatusCode::BAD_REQUEST);
         match http_err {
-            crate::errors::Error::Internal { operation } => {
-                assert!(operation.contains("connection reset"));
+            crate::errors::Error::BadRequest { message } => {
+                // Underlying detail is preserved so the client can fix their request.
+                assert!(message.contains("connection reset"));
             }
-            _ => panic!("Expected Internal error"),
+            other => panic!("Expected BadRequest error, got {other:?}"),
         }
     }
 
@@ -2999,6 +3767,21 @@ mod tests {
     }
 
     #[test]
+    fn test_file_upload_error_into_http_error_invalid_purpose() {
+        let err = super::FileUploadError::InvalidPurpose {
+            purpose: "batches".to_string(),
+        };
+        let http_err = err.into_http_error();
+        match http_err {
+            crate::errors::Error::BadRequest { message } => {
+                assert!(message.contains("batches"));
+                assert!(message.contains("Only 'batch' is supported"));
+            }
+            _ => panic!("Expected BadRequest error"),
+        }
+    }
+
+    #[test]
     fn test_file_upload_error_into_http_error_empty_file() {
         let err = super::FileUploadError::EmptyFile;
         let http_err = err.into_http_error();
@@ -3040,6 +3823,83 @@ mod tests {
                 assert!(message.contains("custom_id too long"));
             }
             _ => panic!("Expected BadRequest error"),
+        }
+    }
+
+    #[test]
+    fn test_batch_fetch_failed_maps_to_service_unavailable_not_validation() {
+        // A non-retryable upstream image fetch failure that is not a clean
+        // origin 4xx (e.g. a transport-level send error) must surface as a 503
+        // service error, not a 400 "fix your file" validation error: the
+        // batch file isn't malformed, the referenced image just couldn't be
+        // fetched.
+        let mapped = super::map_batch_normalize_error(super::BatchNormalizeError::FetchFailed("send: connection reset".to_string()), 5);
+        assert!(
+            matches!(mapped, super::FileUploadError::ImageFetchFailed { .. }),
+            "FetchFailed must map to ImageFetchFailed, got {mapped:?}"
+        );
+        match mapped.into_http_error() {
+            crate::errors::Error::ServiceUnavailable { message } => {
+                assert!(message.contains("Line 5"));
+                assert!(message.contains("connection reset"));
+            }
+            _ => panic!("Expected ServiceUnavailable error"),
+        }
+    }
+
+    #[test]
+    fn test_batch_unfetchable_maps_to_unprocessable_entity_not_server_error() {
+        // A referenced image whose origin returned a 4xx (e.g. a 403 on a
+        // gated URL) is the user's bad input — surface as 422, not a 5xx. The
+        // batch file is well-formed; the image reference just can't be fetched.
+        let mapped = super::map_batch_normalize_error(super::BatchNormalizeError::Unfetchable("origin 403 Forbidden".to_string()), 5);
+        assert!(
+            matches!(mapped, super::FileUploadError::ImageUnfetchable { .. }),
+            "Unfetchable must map to ImageUnfetchable, got {mapped:?}"
+        );
+        match mapped.into_http_error() {
+            crate::errors::Error::UnprocessableEntity { message } => {
+                assert!(message.contains("Line 5"));
+                assert!(message.contains("403 Forbidden"));
+            }
+            _ => panic!("Expected UnprocessableEntity error"),
+        }
+    }
+
+    #[test]
+    fn test_resolve_upload_stream_result_aborted_maps_error_slot_to_http_error() {
+        let error_slot = Arc::new(Mutex::new(Some(super::FileUploadError::InvalidJson {
+            line: 7,
+            error: "expected value".to_string(),
+        })));
+
+        let err = super::resolve_upload_stream_result(fusillade::FileStreamResult::Aborted, &error_slot)
+            .expect_err("aborted stream should map to an HTTP error");
+
+        match err {
+            crate::errors::Error::BadRequest { message } => {
+                assert!(message.contains("line 7"));
+                assert!(message.contains("expected value"));
+            }
+            other => panic!("Expected BadRequest error, got {other:?}"),
+        }
+
+        let slot = error_slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(slot.is_none(), "error slot should be consumed");
+    }
+
+    #[test]
+    fn test_resolve_upload_stream_result_aborted_without_error_slot_is_internal() {
+        let error_slot = Arc::new(Mutex::new(None));
+
+        let err = super::resolve_upload_stream_result(fusillade::FileStreamResult::Aborted, &error_slot)
+            .expect_err("aborted stream without a control-layer error should be internal");
+
+        match err {
+            crate::errors::Error::Internal { operation } => {
+                assert!(operation.contains("fusillade returned Aborted without an upload error"));
+            }
+            other => panic!("Expected Internal error, got {other:?}"),
         }
     }
 
@@ -3416,5 +4276,97 @@ mod tests {
             .await;
 
         upload_response.assert_status(axum::http::StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_list_files_member_id_rejected_outside_org_context(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let auth = add_auth_headers(&user);
+
+        // Attempt member_id filter without org context → should return 400
+        let resp = app
+            .get(&format!("/ai/v1/files?member_id={}", Uuid::new_v4()))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        resp.assert_status(axum::http::StatusCode::BAD_REQUEST);
+        let body = resp.text();
+        assert!(
+            body.contains("organization context"),
+            "Expected error about org context, got: {}",
+            body
+        );
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_list_files_member_id_no_key_returns_empty(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let org = create_test_org(&pool, user.id).await;
+        let auth = add_auth_headers(&user);
+        let org_cookie = format!("dw_active_org={}", org.id);
+
+        // Filter by a member who has never uploaded files → empty list
+        let resp = app
+            .get(&format!("/ai/v1/files?member_id={}", Uuid::new_v4()))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(body["data"].as_array().unwrap().len(), 0);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_list_files_enrichment_in_personal_context(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+        let deployment = create_test_deployment(&pool, user.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+        let auth = add_auth_headers(&user);
+
+        // Upload a file in personal context
+        let jsonl_content = r#"{"custom_id":"req-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let file_part = axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("personal-test.jsonl");
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part("file", file_part)
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        upload_resp.assert_status(axum::http::StatusCode::CREATED);
+
+        // List in personal context → enrichment fields should be present
+        // (enrichment is always applied since authorization already controls visibility)
+        let list_resp = app
+            .get("/ai/v1/files")
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        list_resp.assert_status_ok();
+        let body: serde_json::Value = list_resp.json();
+        let files = body["data"].as_array().unwrap();
+        assert!(!files.is_empty(), "Expected at least one personal file");
+        for file in files {
+            assert!(
+                file.get("context_name").is_some() && !file["context_name"].is_null(),
+                "context_name should be present even in personal context"
+            );
+            assert_eq!(
+                file["context_type"].as_str(),
+                Some("personal"),
+                "personal file should have context_type=personal"
+            );
+        }
     }
 }

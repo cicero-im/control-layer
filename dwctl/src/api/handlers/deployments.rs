@@ -4,7 +4,7 @@ use sqlx_pool_router::PoolProvider;
 
 use crate::api::models::deployments::{ModelFacets, ModelListResponse, TrafficRoutingAction, TrafficRoutingRule};
 use crate::db::models::deployments::{
-    MODEL_CATALOG_METADATA_MAX_BYTES, MODEL_CATALOG_METADATA_MAX_EXTRA_KEYS, ModelCatalogMetadata, TrafficRuleAction,
+    LoadBalancingStrategy, MODEL_CATALOG_METADATA_MAX_BYTES, MODEL_CATALOG_METADATA_MAX_EXTRA_KEYS, ModelCatalogMetadata, TrafficRuleAction,
 };
 use crate::db::models::tariffs::TariffCreateDBRequest;
 use crate::{
@@ -25,6 +25,7 @@ use crate::{
         },
     },
     errors::{Error, Result},
+    reasoning::ReasoningTranslationOverrides,
     types::{DeploymentId, Resource},
 };
 use axum::{
@@ -32,6 +33,62 @@ use axum::{
     response::Json,
 };
 use sqlx::Acquire;
+
+fn validate_reasoning_translation_overrides(overrides: Option<&ReasoningTranslationOverrides>) -> Result<()> {
+    if let Some(overrides) = overrides {
+        overrides.validate().map_err(|error| Error::BadRequest {
+            message: error.to_string(),
+        })?;
+    }
+    Ok(())
+}
+
+/// Validate the inter-attempt backoff shape. The values argument carries
+/// whatever the request is about to write (which may be the values from a
+/// create request, or the proposed values from a partial update).
+///
+/// Cross-field invariants that depend on *unchanged* fields during a partial
+/// update are not asserted here — the DB CHECK constraints in migration 098
+/// are the backstop for those rare cases. The goal of this function is a
+/// friendly API-layer error for the common single-field mistake.
+fn validate_backoff(initial_ms: Option<i32>, max_ms: Option<i32>, factor: Option<f64>, max_total_ms: Option<i32>) -> Result<()> {
+    if let Some(initial) = initial_ms
+        && initial < 1
+    {
+        return Err(Error::BadRequest {
+            message: format!("backoff_initial_ms must be >= 1 (got {})", initial),
+        });
+    }
+    if let Some(max) = max_ms
+        && max < 1
+    {
+        return Err(Error::BadRequest {
+            message: format!("backoff_max_ms must be >= 1 (got {})", max),
+        });
+    }
+    if let Some(f) = factor
+        && (f < 1.0 || !f.is_finite())
+    {
+        return Err(Error::BadRequest {
+            message: format!("backoff_factor must be >= 1.0 and finite (got {})", f),
+        });
+    }
+    if let (Some(initial), Some(max)) = (initial_ms, max_ms)
+        && max < initial
+    {
+        return Err(Error::BadRequest {
+            message: format!("backoff_max_ms ({}) must be >= backoff_initial_ms ({})", max, initial),
+        });
+    }
+    if let (Some(max), Some(budget)) = (max_ms, max_total_ms)
+        && budget < max
+    {
+        return Err(Error::BadRequest {
+            message: format!("backoff_max_total_ms ({}) must be >= backoff_max_ms ({})", budget, max),
+        });
+    }
+    Ok(())
+}
 
 /// Validate that model catalog metadata is within size and key count limits.
 fn validate_metadata(metadata: &ModelCatalogMetadata) -> Result<()> {
@@ -124,14 +181,16 @@ fn db_component_to_response(c: DeploymentComponentDBResponse) -> ModelComponentR
     path = "/models",
     tag = "models",
     summary = "List deployed models",
-    description = "List all deployed models, optionally filtered by endpoint",
+    description = "List all deployed models, optionally filtered by endpoint, group, or availability",
     params(
         ("endpoint" = Option<i32>, Query, description = "Filter by inference endpoint ID"),
+        ("group" = Option<String>, Query, description = "Filter by group IDs (comma-separated UUIDs)"),
         ("accessible" = Option<bool>, Query, description = "Filter to only models the current user can access (defaults to false for admins, true for users)"),
-        ("include" = Option<String>, Query, description = "Include additional data (comma-separated: 'groups', 'metrics', 'status', 'pricing', 'endpoints', 'facets'). Only platform managers can include groups. Status shows probe monitoring information. Pricing shows simple customer rates for regular users, full pricing structure including current active tariffs for users with Pricing::ReadAll permission. Endpoints includes full inference endpoint details. Facets returns distinct providers, capabilities, and model types for filter dropdowns."),
+        ("include" = Option<String>, Query, description = "Include additional data (comma-separated: 'groups', 'metrics', 'status', 'pricing', 'endpoints', 'facets', 'reasoning_capabilities'). Only platform managers can include groups. Status shows probe monitoring information. Pricing includes active customer tariffs and prompt-cache pricing; provider pricing remains restricted to users with Pricing::ReadAll permission. Endpoints includes full inference endpoint details. Facets returns distinct providers, capabilities, and model types for filter dropdowns. Reasoning capabilities shows efforts supported by every provider behind each model."),
         ("provider" = Option<String>, Query, description = "Filter by provider name (case-insensitive exact match against metadata.provider)"),
         ("model_type" = Option<String>, Query, description = "Filter by model type (CHAT, EMBEDDINGS, RERANKER)"),
         ("capability" = Option<String>, Query, description = "Filter by capability (returns models that have this capability)"),
+        ("available_for_realtime" = Option<bool>, Query, description = "Filter by realtime availability. true returns models without a realtime deny rule; false returns models with one."),
         ("sort" = Option<String>, Query, description = "Sort field: created_at (default), alias, intelligence_index, released_at, context_window, provider, price_from"),
         ("sort_direction" = Option<String>, Query, description = "Sort direction: asc or desc (default depends on sort field)"),
         ("deleted" = Option<bool>, Query, description = "Show deleted models when true (admin only), non-deleted models when false, and all models when not specified"),
@@ -283,6 +342,10 @@ pub async fn list_deployed_models<P: PoolProvider>(
         filter = filter.with_capability(capability.trim().to_string());
     }
 
+    if let Some(available_for_realtime) = query.available_for_realtime {
+        filter = filter.with_realtime_availability(available_for_realtime);
+    }
+
     // Apply sort if specified
     if let Some(sort_field) = query.sort {
         filter = filter.with_sort(sort_field, query.sort_direction);
@@ -360,6 +423,14 @@ pub async fn list_deployed_models<P: PoolProvider>(
     let include_pricing = includes.contains(&"pricing");
     let include_endpoints = includes.contains(&"endpoints");
     let include_components = includes.contains(&"components");
+    let include_reasoning_capabilities = includes.contains(&"reasoning_capabilities");
+
+    let reasoning_policies = if include_reasoning_capabilities {
+        let aliases = models.iter().map(|model| model.alias.clone()).collect::<Vec<_>>();
+        repo.get_reasoning_policies(&aliases).await?
+    } else {
+        Default::default()
+    };
 
     // Use ModelEnricher to add requested data
     let enricher = DeployedModelEnricher {
@@ -377,6 +448,17 @@ pub async fn list_deployed_models<P: PoolProvider>(
     };
 
     let response = enricher.enrich_many(models).await?;
+    let response = if include_reasoning_capabilities {
+        response
+            .into_iter()
+            .map(|model| {
+                let supported_efforts = reasoning_policies.get(&model.alias).and_then(|policy| policy.supported_efforts());
+                model.with_supported_reasoning_efforts(supported_efforts)
+            })
+            .collect()
+    } else {
+        response
+    };
 
     // Fetch facets if requested (reuse existing repo/connection to avoid
     // acquiring a second read connection which could self-deadlock under pool
@@ -469,7 +551,8 @@ pub async fn create_deployed_model<P: PoolProvider>(
         DeployedModelCreate::Composite(c) => &c.allowed_batch_completion_windows,
     };
     if let Some(windows) = batch_windows {
-        let allowed = &state.config.batches.allowed_completion_windows;
+        let config = state.current_config();
+        let allowed = &config.batches.allowed_completion_windows;
         for window in windows {
             if !allowed.contains(window) {
                 return Err(Error::BadRequest {
@@ -491,6 +574,21 @@ pub async fn create_deployed_model<P: PoolProvider>(
     if let Some(m) = metadata {
         validate_metadata(m)?;
     }
+
+    if let DeployedModelCreate::Standard(standard) = &create {
+        validate_reasoning_translation_overrides(standard.reasoning_translation_overrides.as_ref())?;
+    }
+
+    // Validate backoff shape. Both standard and composite models surface
+    // backoff config to onwards, so both carry the knobs and both need
+    // validating — otherwise a bad value slips past the API and trips the
+    // DB CHECK constraint (migration 098), surfacing as a 500 instead of a
+    // friendly 400.
+    let (b_initial, b_max, b_factor, b_total) = match &create {
+        DeployedModelCreate::Standard(s) => (s.backoff_initial_ms, s.backoff_max_ms, s.backoff_factor, s.backoff_max_total_ms),
+        DeployedModelCreate::Composite(c) => (c.backoff_initial_ms, c.backoff_max_ms, c.backoff_factor, c.backoff_max_total_ms),
+    };
+    validate_backoff(Some(b_initial), Some(b_max), Some(b_factor), b_total)?;
 
     let mut tx = state.db.write().begin().await.map_err(|e| Error::Database(e.into()))?;
 
@@ -586,7 +684,7 @@ pub async fn update_deployed_model<P: PoolProvider>(
     State(state): State<AppState<P>>,
     Path(deployment_id): Path<DeploymentId>,
     current_user: RequiresPermission<resource::Models, operation::UpdateAll>,
-    Json(update): Json<DeployedModelUpdate>,
+    Json(mut update): Json<DeployedModelUpdate>,
 ) -> Result<Json<DeployedModelResponse>> {
     let has_system_access = has_permission(&current_user, resource::Models.into(), operation::SystemAccess.into());
 
@@ -600,7 +698,8 @@ pub async fn update_deployed_model<P: PoolProvider>(
 
     // Validate allowed batch completion windows against global config
     if let Some(Some(windows)) = &update.allowed_batch_completion_windows {
-        let allowed = &state.config.batches.allowed_completion_windows;
+        let config = state.current_config();
+        let allowed = &config.batches.allowed_completion_windows;
         for window in windows {
             if !allowed.contains(window) {
                 return Err(Error::BadRequest {
@@ -618,11 +717,15 @@ pub async fn update_deployed_model<P: PoolProvider>(
     if let Some(m) = &update.metadata {
         validate_metadata(m)?;
     }
+    validate_reasoning_translation_overrides(update.reasoning_translation_overrides.as_ref().and_then(Option::as_ref))?;
 
     let mut tx = state.db.write().begin().await.map_err(|e| Error::Database(e.into()))?;
 
-    // Verify deployment exists and check access based on permissions
-    let model_alias = {
+    // Verify deployment exists and check access based on permissions.
+    // We also keep the current row so we can (a) validate the *merged* backoff
+    // state — not just the fields in this PATCH — and (b) derive the
+    // standard-model fallback invariant below.
+    let (model_alias, is_composite, prev_lb_strategy, cur_initial, cur_max, cur_factor, cur_total) = {
         let mut repo = Deployments::new(tx.acquire().await.map_err(|e| Error::Database(e.into()))?);
         match repo.get_by_id(deployment_id).await {
             Ok(Some(model)) => {
@@ -632,7 +735,15 @@ pub async fn update_deployed_model<P: PoolProvider>(
                         id: deployment_id.to_string(),
                     });
                 }
-                model.alias.clone()
+                (
+                    model.alias.clone(),
+                    model.is_composite,
+                    model.lb_strategy,
+                    model.backoff_initial_ms,
+                    model.backoff_max_ms,
+                    model.backoff_factor,
+                    model.backoff_max_total_ms,
+                )
             }
             Ok(None) => {
                 return Err(Error::NotFound {
@@ -643,6 +754,51 @@ pub async fn update_deployed_model<P: PoolProvider>(
             Err(e) => return Err(e.into()),
         }
     };
+
+    if is_composite && update.reasoning_translation_overrides.is_some() {
+        return Err(Error::BadRequest {
+            message: "reasoning_translation_overrides is only supported for standard models".to_string(),
+        });
+    }
+
+    // Validate the backoff state the update would *result in*, merging
+    // incoming fields over the stored values. Without merging, a one-sided
+    // partial update (e.g. only raising initial_ms above the stored max_ms)
+    // slips past the API and trips the DB CHECK as a 500 instead of a 400.
+    validate_backoff(
+        Some(update.backoff_initial_ms.unwrap_or(cur_initial)),
+        Some(update.backoff_max_ms.unwrap_or(cur_max)),
+        Some(update.backoff_factor.unwrap_or(cur_factor)),
+        match update.backoff_max_total_ms {
+            Some(v) => v,      // explicit set or clear
+            None => cur_total, // unchanged
+        },
+    )?;
+
+    // For a standard (single-provider) model, backoff is inert unless
+    // fallback + with_replacement + max_attempts>1 are all set (onwards'
+    // SelectIter otherwise yields once). The dashboard sends these companions,
+    // but a raw API PATCH of just `backoff_enabled` would save a config that
+    // does nothing — so derive them here too, mirroring create. Composite
+    // models manage fallback separately (Routing Configuration), so leave
+    // them untouched.
+    if !is_composite {
+        match update.backoff_enabled {
+            Some(true) => {
+                update.fallback_enabled = Some(true);
+                update.fallback_with_replacement = Some(true);
+                // Respect an explicit caller value; otherwise default to 3.
+                if update.fallback_max_attempts.is_none() {
+                    update.fallback_max_attempts = Some(Some(3));
+                }
+            }
+            Some(false) => {
+                // Standard-model fallback exists only to serve backoff retries.
+                update.fallback_enabled = Some(false);
+            }
+            None => {} // not touching backoff → leave fallback as-is
+        }
+    }
 
     // Resolve traffic routing rules if provided
     let resolved_rules = match &update.traffic_routing_rules {
@@ -659,6 +815,16 @@ pub async fn update_deployed_model<P: PoolProvider>(
     let db_request = DeploymentUpdateDBRequest::from(update);
     let mut repo = Deployments::new(tx.acquire().await.map_err(|e| Error::Database(e.into()))?);
     let model = repo.update(deployment_id, &db_request).await?;
+
+    // When a composite is switched into `priority` load balancing, derive the
+    // failover order from the existing weights (highest weight = highest
+    // priority) instead of leaving every component at the default sort_order = 0.
+    // Only on the actual transition, so a later weight tweak doesn't clobber a
+    // hand-tuned priority order.
+    if is_composite && prev_lb_strategy != LoadBalancingStrategy::Priority && model.lb_strategy == LoadBalancingStrategy::Priority {
+        let mut repo = Deployments::new(tx.acquire().await.map_err(|e| Error::Database(e.into()))?);
+        repo.renumber_components_by_weight(deployment_id).await?;
+    }
 
     // Apply traffic rule changes
     match &resolved_rules {
@@ -741,7 +907,7 @@ pub async fn update_deployed_model<P: PoolProvider>(
     path = "/models/{id}",
     tag = "models",
     summary = "Get deployed model",
-    description = "Get a specific deployed model",
+    description = "Get a specific deployed model. include=pricing includes active customer tariffs and prompt-cache pricing.",
     params(
         ("id" = uuid::Uuid, Path, description = "Deployment ID to retrieve"),
         GetModelQuery
@@ -839,24 +1005,21 @@ pub async fn get_deployed_model<P: PoolProvider>(
 
     for &include in &all_includes {
         match include {
-            "groups" => {
+            "groups"
                 // Only users with Groups::ReadAll can include groups
-                if can_read_groups {
+                if can_read_groups => {
                     include_groups = true;
                 }
-            }
-            "metrics" => {
+            "metrics"
                 // Only users with Analytics::ReadAll can include metrics
-                if can_read_metrics {
+                if can_read_metrics => {
                     include_metrics = true;
                 }
-            }
-            "endpoints" => {
+            "endpoints"
                 // Model endpoints is priviliged information for admins
-                if can_read_all_models {
+                if can_read_all_models => {
                     include_endpoints = true;
                 }
-            }
             "status" => {
                 // Status is allowed for all users
                 include_status = true;
@@ -1074,14 +1237,21 @@ pub async fn add_model_component<P: PoolProvider>(
         }
     }
 
-    // Add the component
+    // Add the component. Its priority position is always assigned by the server
+    // as "one past the current last component" so sort_order stays unique and
+    // dense within the composite — the client-supplied `sort_order` is ignored
+    // (reordering is done via PATCH, which moves-and-reindexes). Lock the
+    // composite first so concurrent adds can't both read the same MAX and
+    // collide on a position.
     let mut repo = Deployments::new(tx.acquire().await.map_err(|e| Error::Database(e.into()))?);
+    repo.lock_composite(id).await?;
+    let sort_order = repo.next_component_sort_order(id).await?;
     let request = DeploymentComponentCreateDBRequest {
         composite_model_id: id,
         deployed_model_id: component_id,
         weight: body.weight,
         enabled: body.enabled,
-        sort_order: body.sort_order,
+        sort_order,
     };
 
     let component = repo.add_component(&request).await?;
@@ -1130,16 +1300,22 @@ pub async fn update_model_component<P: PoolProvider>(
         });
     }
 
-    let mut pool_conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
-    let mut repo = Deployments::new(&mut pool_conn);
-
-    let component = repo
-        .update_component(id, component_id, body.weight, body.enabled, body.sort_order)
-        .await?
-        .ok_or_else(|| Error::NotFound {
-            resource: "component".to_string(),
-            id: format!("{}/{}", id, component_id),
-        })?;
+    // A sort_order change moves the component and renumbers the whole composite,
+    // so run on a transaction to keep that multi-row rewrite atomic.
+    let mut tx = state.db.write().begin().await.map_err(|e| Error::Database(e.into()))?;
+    let component = {
+        let mut repo = Deployments::new(tx.acquire().await.map_err(|e| Error::Database(e.into()))?);
+        // Serialize with other component mutations on this composite so the
+        // move-and-reindex below isn't interleaved with a concurrent add/reorder.
+        repo.lock_composite(id).await?;
+        repo.update_component(id, component_id, body.weight, body.enabled, body.sort_order)
+            .await?
+            .ok_or_else(|| Error::NotFound {
+                resource: "component".to_string(),
+                id: format!("{}/{}", id, component_id),
+            })?
+    };
+    tx.commit().await.map_err(|e| Error::Database(e.into()))?;
 
     Ok(Json(db_component_to_response(component)))
 }
@@ -1172,17 +1348,26 @@ pub async fn remove_model_component<P: PoolProvider>(
     Path((id, component_id)): Path<(DeploymentId, DeploymentId)>,
     _: RequiresPermission<resource::CompositeModels, operation::UpdateAll>,
 ) -> Result<Json<String>> {
-    let mut pool_conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
-    let mut repo = Deployments::new(&mut pool_conn);
+    // Remove and then compact the remaining components back to a dense 0..n-1
+    // sequence, so a deletion doesn't leave a gap in the priority order. Lock the
+    // composite and run both in one transaction to serialize with concurrent
+    // add/reorder.
+    let mut tx = state.db.write().begin().await.map_err(|e| Error::Database(e.into()))?;
+    {
+        let mut repo = Deployments::new(tx.acquire().await.map_err(|e| Error::Database(e.into()))?);
+        repo.lock_composite(id).await?;
 
-    let removed = repo.remove_component(id, component_id).await?;
+        let removed = repo.remove_component(id, component_id).await?;
+        if !removed {
+            return Err(Error::NotFound {
+                resource: "component".to_string(),
+                id: format!("{}/{}", id, component_id),
+            });
+        }
 
-    if !removed {
-        return Err(Error::NotFound {
-            resource: "component".to_string(),
-            id: format!("{}/{}", id, component_id),
-        });
+        repo.compact_component_sort_order(id).await?;
     }
+    tx.commit().await.map_err(|e| Error::Database(e.into()))?;
 
     Ok(Json("Component removed".to_string()))
 }
@@ -1196,8 +1381,8 @@ mod tests {
             models::{pagination::PaginatedResponse, users::Role},
         },
         db::{
-            handlers::{Groups, Repository},
-            models::groups::GroupCreateDBRequest,
+            handlers::{CacheTariffOverrides, CacheTariffs, Deployments, Groups, Repository},
+            models::{api_keys::ApiKeyPurpose, deployments::TrafficRuleAction, groups::GroupCreateDBRequest},
         },
         test::utils::*,
         types::DeploymentId,
@@ -1227,6 +1412,89 @@ mod tests {
         let response_body: PaginatedResponse<DeployedModelResponse> = response.json();
         // Should be empty initially, but test that it returns proper structure
         assert!(response_body.data.is_empty() || !response_body.data.is_empty());
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn admin_models_include_pricing_exposes_cache_tariffs(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let admin = create_test_admin_user(&pool, Role::PlatformManager).await;
+        let priced = create_test_deployment(&pool, admin.id, "priced-model", "priced-model").await;
+        let unpriced = create_test_deployment(&pool, admin.id, "unpriced-model", "unpriced-model").await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        CacheTariffs::new(&mut conn)
+            .enable(
+                priced.id,
+                &crate::config::CachePricingConfig::default(),
+                CacheTariffOverrides {
+                    write_multiplier_5m: Some(rust_decimal::Decimal::new(125, 2)),
+                    write_multiplier_1h: Some(rust_decimal::Decimal::new(2, 0)),
+                    write_multiplier_24h: Some(rust_decimal::Decimal::new(25, 1)),
+                    read_multiplier: Some(rust_decimal::Decimal::new(1, 1)),
+                    min_prefix_tokens: Some(2048),
+                },
+            )
+            .await
+            .unwrap();
+
+        let response = app
+            .get("/admin/api/v1/models?include=pricing")
+            .add_header(&add_auth_headers(&admin)[0].0, &add_auth_headers(&admin)[0].1)
+            .add_header(&add_auth_headers(&admin)[1].0, &add_auth_headers(&admin)[1].1)
+            .await;
+        response.assert_status_ok();
+        let body: serde_json::Value = response.json();
+        let models = body["data"].as_array().expect("list response should contain data");
+        let priced_model = models
+            .iter()
+            .find(|model| model["id"] == priced.id.to_string())
+            .expect("priced model should be listed");
+        let unpriced_model = models
+            .iter()
+            .find(|model| model["id"] == unpriced.id.to_string())
+            .expect("unpriced model should be listed");
+        let cache_pricing = &priced_model["cache_pricing"];
+        assert_eq!(cache_pricing["enabled"], true);
+        assert_eq!(cache_pricing["write_multiplier_5m"], "1.2500");
+        assert_eq!(cache_pricing["write_multiplier_1h"], "2.0000");
+        assert_eq!(cache_pricing["write_multiplier_24h"], "2.5000");
+        assert_eq!(cache_pricing["read_multiplier"], "0.1000");
+        assert_eq!(cache_pricing["min_prefix_tokens"], 2048);
+        assert!(cache_pricing["valid_from"].is_string());
+        assert_eq!(cache_pricing["valid_until"], serde_json::Value::Null);
+        assert_eq!(
+            unpriced_model["cache_pricing"],
+            json!({
+                "enabled": false,
+                "write_multiplier_5m": null,
+                "write_multiplier_1h": null,
+                "write_multiplier_24h": null,
+                "read_multiplier": null,
+                "min_prefix_tokens": null,
+                "valid_from": null,
+                "valid_until": null,
+            })
+        );
+
+        let response = app
+            .get(&format!("/admin/api/v1/models/{}?include=pricing", priced.id))
+            .add_header(&add_auth_headers(&admin)[0].0, &add_auth_headers(&admin)[0].1)
+            .add_header(&add_auth_headers(&admin)[1].0, &add_auth_headers(&admin)[1].1)
+            .await;
+        response.assert_status_ok();
+        let model: serde_json::Value = response.json();
+        assert_eq!(model["cache_pricing"]["enabled"], true);
+        assert_eq!(model["cache_pricing"]["min_prefix_tokens"], 2048);
+
+        let response = app
+            .get(&format!("/admin/api/v1/models/{}", priced.id))
+            .add_header(&add_auth_headers(&admin)[0].0, &add_auth_headers(&admin)[0].1)
+            .add_header(&add_auth_headers(&admin)[1].0, &add_auth_headers(&admin)[1].1)
+            .await;
+        response.assert_status_ok();
+        let model: serde_json::Value = response.json();
+        assert!(model.get("cache_pricing").is_none());
     }
 
     #[sqlx::test]
@@ -1325,6 +1593,47 @@ mod tests {
 
     #[sqlx::test]
     #[test_log::test]
+    async fn test_composite_model_patch_rejects_reasoning_translation_overrides(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_admin_user(&pool, Role::PlatformManager).await;
+
+        let response = app
+            .post("/admin/api/v1/models")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .json(&json!({
+                "type": "composite",
+                "model_name": "reasoning-composite",
+                "alias": "reasoning-composite"
+            }))
+            .await;
+        response.assert_status_ok();
+        let model: DeployedModelResponse = response.json();
+
+        let response = app
+            .patch(&format!("/admin/api/v1/models/{}", model.id))
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .json(&json!({
+                "reasoning_translation_overrides": {
+                    "chat_completions": { "mode": "disabled" }
+                }
+            }))
+            .await;
+
+        response.assert_status_bad_request();
+
+        let stored =
+            sqlx::query_scalar::<_, Option<serde_json::Value>>("SELECT reasoning_translation_overrides FROM deployed_models WHERE id = $1")
+                .bind(model.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(stored, None);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
     async fn test_list_deployments_with_groups_include(pool: PgPool) {
         let (app, _bg_services) = create_test_app(pool.clone(), false).await;
         let admin_user = create_test_admin_user(&pool, Role::PlatformManager).await;
@@ -1390,6 +1699,69 @@ mod tests {
                 .data
                 .iter()
                 .any(|it| { it.id == deployment.id && it.groups.as_deref().is_some_and(|gs| gs.iter().any(|g| g.id == group.id)) })
+        );
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_list_deployments_with_reasoning_capabilities_include(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let admin_user = create_test_admin_user(&pool, Role::PlatformManager).await;
+        let test_endpoint_id = get_test_endpoint_id(&pool).await;
+
+        sqlx::query("UPDATE inference_endpoints SET reasoning_translation = $1 WHERE id = $2")
+            .bind(json!({
+                "chat_completions": {
+                    "unsupported_efforts": ["minimal", "xhigh", "max"],
+                    "writes": [{
+                        "target_path": "/reasoning_effort",
+                        "values": {
+                            "none": "none",
+                            "low": "low",
+                            "medium": "medium",
+                            "high": "high"
+                        }
+                    }]
+                }
+            }))
+            .bind(test_endpoint_id)
+            .execute(&pool)
+            .await
+            .expect("Failed to configure reasoning translation");
+
+        let deployment = create_test_deployment(&pool, admin_user.id, "reasoning-model", "reasoning-alias").await;
+
+        let response = app
+            .get("/admin/api/v1/models")
+            .add_header(&add_auth_headers(&admin_user)[0].0, &add_auth_headers(&admin_user)[0].1)
+            .add_header(&add_auth_headers(&admin_user)[1].0, &add_auth_headers(&admin_user)[1].1)
+            .await;
+
+        response.assert_status_ok();
+        let body: serde_json::Value = response.json();
+        let model = body["data"]
+            .as_array()
+            .and_then(|models| models.iter().find(|model| model["id"] == deployment.id.to_string()))
+            .expect("Created model should be listed");
+        assert!(model.get("supported_reasoning_efforts").is_none());
+
+        let response = app
+            .get("/admin/api/v1/models?include=pricing,reasoning_capabilities")
+            .add_header(&add_auth_headers(&admin_user)[0].0, &add_auth_headers(&admin_user)[0].1)
+            .add_header(&add_auth_headers(&admin_user)[1].0, &add_auth_headers(&admin_user)[1].1)
+            .await;
+
+        response.assert_status_ok();
+        let body: serde_json::Value = response.json();
+        let model = body["data"]
+            .as_array()
+            .and_then(|models| models.iter().find(|model| model["id"] == deployment.id.to_string()))
+            .expect("Created model should be listed");
+        assert_eq!(
+            model["supported_reasoning_efforts"],
+            json!({
+                "chat_completions": ["none", "low", "medium", "high"]
+            })
         );
     }
 
@@ -2924,6 +3296,72 @@ mod tests {
         response.assert_status_ok();
         let all_models: PaginatedResponse<DeployedModelResponse> = response.json();
         assert!(all_models.data.len() >= 3, "Empty group list should return all models");
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_list_models_with_available_for_realtime_filter(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let admin_user = create_test_admin_user(&pool, Role::PlatformManager).await;
+
+        let allowed_deployment = create_test_deployment(&pool, admin_user.id, "realtime-allowed-model", "realtime-allowed-alias").await;
+        let denied_deployment = create_test_deployment(&pool, admin_user.id, "realtime-denied-model", "realtime-denied-alias").await;
+        let redirected_deployment =
+            create_test_deployment(&pool, admin_user.id, "realtime-redirected-model", "realtime-redirected-alias").await;
+        let redirect_target = create_test_deployment(&pool, admin_user.id, "realtime-target-model", "realtime-target-alias").await;
+        let other_group_deployment = create_test_deployment(&pool, admin_user.id, "other-group-model", "other-group-alias").await;
+
+        let mut conn = pool.acquire().await.unwrap();
+
+        let group = {
+            let mut group_repo = Groups::new(&mut conn);
+            let group = group_repo
+                .create(&GroupCreateDBRequest {
+                    name: "Realtime Test Group".to_string(),
+                    description: Some("Models used for realtime availability filtering".to_string()),
+                    created_by: admin_user.id,
+                })
+                .await
+                .unwrap();
+
+            for deployment_id in [allowed_deployment.id, denied_deployment.id, redirected_deployment.id] {
+                group_repo
+                    .add_deployment_to_group(deployment_id, group.id, admin_user.id)
+                    .await
+                    .unwrap();
+            }
+
+            group
+        };
+
+        {
+            let mut deployment_repo = Deployments::new(&mut conn);
+            deployment_repo
+                .set_traffic_rules(denied_deployment.id, &[(ApiKeyPurpose::Realtime, TrafficRuleAction::Deny)])
+                .await
+                .unwrap();
+            deployment_repo
+                .set_traffic_rules(
+                    redirected_deployment.id,
+                    &[(ApiKeyPurpose::Realtime, TrafficRuleAction::Redirect(redirect_target.id))],
+                )
+                .await
+                .unwrap();
+        }
+
+        let response = app
+            .get(&format!("/admin/api/v1/models?group={}&available_for_realtime=true", group.id))
+            .add_header(&add_auth_headers(&admin_user)[0].0, &add_auth_headers(&admin_user)[0].1)
+            .add_header(&add_auth_headers(&admin_user)[1].0, &add_auth_headers(&admin_user)[1].1)
+            .await;
+        response.assert_status_ok();
+
+        let realtime_models: PaginatedResponse<DeployedModelResponse> = response.json();
+        assert_eq!(realtime_models.total_count, 2);
+        assert!(get_model_by_id(allowed_deployment.id, &realtime_models).is_some());
+        assert!(get_model_by_id(redirected_deployment.id, &realtime_models).is_some());
+        assert!(get_model_by_id(denied_deployment.id, &realtime_models).is_none());
+        assert!(get_model_by_id(other_group_deployment.id, &realtime_models).is_none());
     }
 
     // ===== Traffic Routing Rules Tests =====

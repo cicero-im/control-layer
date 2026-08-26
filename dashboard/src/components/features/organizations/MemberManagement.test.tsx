@@ -7,6 +7,7 @@ import { ReactNode } from "react";
 import { describe, it, expect, beforeAll, afterEach, afterAll } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { MemberManagement } from "./MemberManagement";
+import { OrganizationProvider } from "../../../contexts/organization/OrganizationContext";
 import { handlers } from "../../../api/control-layer/mocks/handlers";
 
 const server = setupServer(...handlers);
@@ -21,7 +22,9 @@ function createWrapper() {
   });
   return ({ children }: { children: ReactNode }) => (
     <QueryClientProvider client={queryClient}>
-      <MemoryRouter>{children}</MemoryRouter>
+      <MemoryRouter>
+        <OrganizationProvider>{children}</OrganizationProvider>
+      </MemoryRouter>
     </QueryClientProvider>
   );
 }
@@ -82,7 +85,7 @@ describe("MemberManagement", () => {
     });
   });
 
-  it("shows invite form when clicking Invite Member", async () => {
+  it("opens the invite modal when clicking Invite Member", async () => {
     const user = userEvent.setup();
     const { container } = render(
       <MemberManagement organizationId="org-550e8400-0001" />,
@@ -97,11 +100,17 @@ describe("MemberManagement", () => {
       within(container).getByRole("button", { name: /invite member/i }),
     );
 
+    const dialog = await screen.findByRole("dialog");
     expect(
-      within(container).getByPlaceholderText("Enter email address..."),
+      within(dialog).getByPlaceholderText("Enter email address..."),
     ).toBeInTheDocument();
+    // Member is selected by default, with the API keys toggle off.
+    expect(within(dialog).getByRole("radio", { name: "Member" })).toBeChecked();
     expect(
-      within(container).getByRole("button", { name: /send invite/i }),
+      within(dialog).getByRole("switch", { name: "Can generate API keys" }),
+    ).not.toBeChecked();
+    expect(
+      within(dialog).getByRole("button", { name: /send invite/i }),
     ).toBeInTheDocument();
   });
 
@@ -124,6 +133,11 @@ describe("MemberManagement", () => {
     expect(
       within(container).queryByTitle("Remove member"),
     ).not.toBeInTheDocument();
+
+    // No role-change buttons
+    expect(
+      within(container).queryByRole("button", { name: /change role for/i }),
+    ).not.toBeInTheDocument();
   });
 
   it("opens remove member dialog", async () => {
@@ -134,7 +148,7 @@ describe("MemberManagement", () => {
     );
 
     await waitFor(() => {
-      expect(within(container).getByText("Sarah Chen")).toBeInTheDocument();
+      expect(within(container).getByText("James Wilson")).toBeInTheDocument();
     });
 
     const removeButtons = within(container).getAllByTitle("Remove member");
@@ -142,7 +156,7 @@ describe("MemberManagement", () => {
 
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).getByText("Remove Member")).toBeInTheDocument();
-    expect(within(dialog).getByText(/Sarah Chen/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/James Wilson/)).toBeInTheDocument();
   });
 
   it("cancels remove member dialog", async () => {
@@ -165,6 +179,43 @@ describe("MemberManagement", () => {
     await waitFor(() => {
       expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     });
+  });
+
+  it("shows leave button for current user and no remove button", async () => {
+    const { container } = render(
+      <MemberManagement organizationId="org-550e8400-0001" />,
+      { wrapper: createWrapper() },
+    );
+
+    await waitFor(() => {
+      expect(within(container).getByText("Sarah Chen")).toBeInTheDocument();
+    });
+
+    expect(
+      within(container).getByTitle("Leave organization"),
+    ).toBeInTheDocument();
+
+    // Current user's row should not have a remove button
+    const removeButtons = within(container).getAllByTitle("Remove member");
+    expect(removeButtons).toHaveLength(1); // Only for the other member
+  });
+
+  it("opens leave confirmation dialog", async () => {
+    const user = userEvent.setup();
+    const { container } = render(
+      <MemberManagement organizationId="org-550e8400-0001" />,
+      { wrapper: createWrapper() },
+    );
+
+    await waitFor(() => {
+      expect(within(container).getByText("Sarah Chen")).toBeInTheDocument();
+    });
+
+    await user.click(within(container).getByTitle("Leave organization"));
+
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Leave Organization")).toBeInTheDocument();
+    expect(within(dialog).getByText(/API keys will be deleted/)).toBeInTheDocument();
   });
 
   it("shows cancel invite button for pending invites", async () => {

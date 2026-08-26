@@ -11,20 +11,28 @@ import {
   Eye,
   Layers,
   Brain,
+  Braces,
   Code,
+  Copy,
 } from "lucide-react";
-import { useModels, useGroups } from "../../../../api/control-layer";
+import {
+  useModels,
+  useGroups,
+  useProviderDisplayConfigs,
+  providerIconUrl,
+} from "../../../../api/control-layer";
 import type {
   Model,
+  ModelDisplayCategory,
   ModelSortField,
   SortDirection,
 } from "../../../../api/control-layer/types";
-import { useAuthorization } from "../../../../utils";
+import { useAuthorization, copyToClipboard } from "../../../../utils";
 import {
   formatContextLength,
   formatTariffPrice,
   getTariffDisplayName,
-  getUserFacingTariffs,
+  getVisibleTariffsForModel,
 } from "../../../../utils/formatters";
 import { isPlaygroundDenied } from "../../../../utils/modelAccess";
 import { IntelligenceBars, EmbeddingScore } from "../IntelligenceIndicator";
@@ -32,6 +40,7 @@ import { Input } from "../../../ui/input";
 import { Badge } from "../../../ui/badge";
 import { Button } from "../../../ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "../../../ui/popover";
+
 import {
   Table,
   TableBody,
@@ -52,13 +61,17 @@ import {
 } from "../../../ui/hover-card";
 import { Skeleton } from "../../../ui/skeleton";
 import { ApiExamples } from "../../../modals";
+import { CatalogIcon } from "./CatalogIcon";
+import { useIsMobile } from "../../../../hooks/use-mobile";
+import { MobileModelsView } from "../manage/MobileModelsView";
+
 
 const EVERYONE_GROUP_ID = "00000000-0000-0000-0000-000000000000";
 
-const MODEL_TYPE_SECTIONS: { type: string; label: string }[] = [
-  { type: "CHAT", label: "Generation Models" },
-  { type: "EMBEDDINGS", label: "Embedding Models" },
-  { type: "RERANKER", label: "Reranker Models" },
+const MODEL_PURPOSE_SECTIONS: { type: ModelDisplayCategory; label: string }[] = [
+  { type: "generation", label: "Generation" },
+  { type: "embedding", label: "Embedding" },
+  { type: "ocr", label: "OCR" },
 ];
 
 const CAPABILITY_CONFIG: Record<
@@ -69,16 +82,15 @@ const CAPABILITY_CONFIG: Record<
   vision: { icon: Eye, label: "Vision / image input", color: "text-gray-400" },
   reasoning: { icon: Brain, label: "Reasoning", color: "text-gray-400" },
   embeddings: { icon: Layers, label: "Text embeddings", color: "text-gray-400" },
+  enhanced_structured_generation: { icon: Braces, label: "Enhanced structured generation", color: "text-gray-400" },
 };
 
-const DEFAULT_SORT_DIRECTIONS: Record<ModelSortField, SortDirection> = {
+const DEFAULT_SORT_DIRECTIONS: Partial<Record<ModelSortField, SortDirection>> = {
   alias: "asc",
-  provider: "asc",
   intelligence_index: "desc",
   released_at: "desc",
   context_window: "desc",
   price_from: "asc",
-  created_at: "desc",
 };
 
 function formatReleaseDate(dateStr: string): string {
@@ -86,9 +98,8 @@ function formatReleaseDate(dateStr: string): string {
   return date.toLocaleDateString("en-US", { month: "short", year: "numeric" });
 }
 
-function getCheapestInputPrice(tariffs: Model["tariffs"]): string | null {
-  if (!tariffs) return null;
-  const visible = getUserFacingTariffs(tariffs);
+function getCheapestInputPrice(model: Model): string | null {
+  const visible = getVisibleTariffsForModel(model);
   if (visible.length === 0) return null;
   let cheapest = Infinity;
   for (const t of visible) {
@@ -97,6 +108,17 @@ function getCheapestInputPrice(tariffs: Model["tariffs"]): string | null {
   }
   if (!isFinite(cheapest)) return null;
   return formatTariffPrice(String(cheapest));
+}
+
+function getCheapestInputPriceValue(model: Model): number | null {
+  const visible = getVisibleTariffsForModel(model);
+  if (visible.length === 0) return null;
+  let cheapest = Infinity;
+  for (const t of visible) {
+    const price = parseFloat(t.input_price_per_token);
+    if (price < cheapest) cheapest = price;
+  }
+  return Number.isFinite(cheapest) ? cheapest : null;
 }
 
 /** Derive display capabilities from model type + backend capabilities. */
@@ -114,6 +136,17 @@ function getDisplayCapabilities(model: Model): string[] {
     }
   }
   return caps;
+}
+
+function getCatalogTabForModel(model: Model): ModelDisplayCategory | null {
+  if (model.metadata?.display_category) {
+    return model.metadata.display_category;
+  }
+  if (model.model_type === "EMBEDDINGS") return "embedding";
+  if (model.model_type === "CHAT" || model.model_type === "RERANKER") {
+    return "generation";
+  }
+  return null;
 }
 
 function CapabilityIcons({ capabilities }: { capabilities: string[] }) {
@@ -174,9 +207,8 @@ function SortButton({
   );
 }
 
-function PricingTiers({ tariffs }: { tariffs: Model["tariffs"] }) {
-  if (!tariffs) return null;
-  const tiers = getUserFacingTariffs(tariffs);
+function PricingTiers({ model }: { model: Model }) {
+  const tiers = getVisibleTariffsForModel(model);
   if (tiers.length === 0) return null;
 
   return (
@@ -208,7 +240,7 @@ function ExpandedContent({ model }: { model: Model }) {
       )}
 
       {model.tariffs && model.tariffs.length > 0 && (
-        <PricingTiers tariffs={model.tariffs} />
+        <PricingTiers model={model} />
       )}
 
       {useCases.length > 0 && (
@@ -231,7 +263,9 @@ function ExpandedContent({ model }: { model: Model }) {
 
 function ModelRow({
   model,
-  isChat,
+  providerLabel,
+  providerIcon,
+  providerConfigMap,
   isLatest,
   isExpanded,
   onToggleExpand,
@@ -239,7 +273,9 @@ function ModelRow({
   onApiClick,
 }: {
   model: Model;
-  isChat: boolean;
+  providerLabel: string;
+  providerIcon?: string | null;
+  providerConfigMap: Map<string, { display_name: string; icon?: string | null }>;
   isLatest: boolean;
   isExpanded: boolean;
   onToggleExpand: () => void;
@@ -247,20 +283,22 @@ function ModelRow({
   onApiClick: () => void;
 }) {
   const navigate = useNavigate();
-  const visibleTariffs = model.tariffs ? getUserFacingTariffs(model.tariffs) : [];
+  const [copied, setCopied] = useState(false);
+  const visibleTariffs = getVisibleTariffsForModel(model);
   const cheapestPrice =
-    visibleTariffs.length > 0 ? getCheapestInputPrice(model.tariffs) : null;
+    visibleTariffs.length > 0 ? getCheapestInputPrice(model) : null;
 
   const playgroundAvailable = !isPlaygroundDenied(model);
+  const isChat = getCatalogTabForModel(model) !== "embedding";
   const colCount = 9;
 
   return (
     <Fragment>
       <TableRow
-        className="cursor-pointer hover:bg-muted/50 transition-colors [&>td]:py-3"
+        className="group cursor-pointer hover:bg-muted/50 transition-colors [&>td]:py-1.5 max-[699px]:[&>td]:py-1"
         onClick={onClick}
       >
-        <TableCell className="w-8 px-2">
+        <TableCell className="px-2 max-[699px]:w-8 max-[699px]:px-1.5">
           <button
             onClick={(e) => {
               e.stopPropagation();
@@ -276,23 +314,115 @@ function ModelRow({
             )}
           </button>
         </TableCell>
-        <TableCell>
-          <div className="flex items-center gap-2">
-            <span className="font-medium">{model.alias}</span>
-            {isLatest && (
-              <span className="inline-flex items-center rounded-full bg-blue-100 text-blue-800 px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase">
-                New
-              </span>
-            )}
+        <TableCell className="overflow-hidden max-[699px]:w-full max-[699px]:whitespace-normal max-[699px]:px-1">
+          <div className="flex min-w-0 items-center gap-2 max-[699px]:items-start max-[699px]:gap-1.5">
+            <div className="min-w-0 flex-1">
+              <div className="flex min-w-0 items-center gap-2 max-[699px]:flex-wrap max-[699px]:gap-1.5">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <span className="font-medium truncate">{model.display_name || model.alias}</span>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <span className="font-mono text-xs">{model.alias}</span>
+                  </TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <button
+                      type="button"
+                      className="shrink-0 p-0.5 text-gray-400 hover:text-gray-600 transition-colors"
+                      aria-label="Copy model alias"
+                      onClick={async (e) => {
+                        e.stopPropagation();
+                        if (await copyToClipboard(model.alias)) {
+                          setCopied(true);
+                          setTimeout(() => setCopied(false), 1500);
+                        }
+                      }}
+                    >
+                      {copied ? (
+                        <Check className="h-3.5 w-3.5 text-green-600" />
+                      ) : (
+                        <Copy className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent>
+                    <span className="font-mono text-xs">{model.alias}</span>
+                  </TooltipContent>
+                </Tooltip>
+                {isLatest && (
+                  <span className="inline-flex items-center shrink-0 rounded-full bg-blue-100 text-blue-800 px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase">
+                    New
+                  </span>
+                )}
+                {model.metadata?.quantization && (
+                  <span className="inline-flex items-center shrink-0 rounded-full bg-gray-100 text-gray-600 px-2 py-0.5 text-[10px] font-semibold tracking-wide uppercase">
+                    {model.metadata.quantization}
+                  </span>
+                )}
+                {model.metadata?.extra?.deployment_providers?.map((dp) => {
+                  const config = providerConfigMap.get(dp);
+                  if (!config) return null;
+                  return (
+                    <Tooltip key={dp}>
+                      <TooltipTrigger asChild>
+                        <span className="hidden shrink-0 min-[700px]:inline-flex">
+                          <CatalogIcon
+                            icon={providerIconUrl(dp, config.icon)}
+                            label={config.display_name}
+                            size="sm"
+                            fallback="none"
+                          />
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent>{config.display_name}</TooltipContent>
+                    </Tooltip>
+                  );
+                })}
+              </div>
+
+              <div className="mt-1 hidden min-w-0 flex-wrap items-center gap-1.5 text-xs text-muted-foreground max-[699px]:flex">
+                <CatalogIcon
+                  icon={providerIcon || undefined}
+                  label={providerLabel}
+                  size="sm"
+                  fallback="none"
+                />
+                <span className="truncate">{providerLabel}</span>
+                {model.metadata?.extra?.deployment_providers?.map((dp) => {
+                  const config = providerConfigMap.get(dp);
+                  if (!config) return null;
+
+                  return (
+                    <CatalogIcon
+                      key={dp}
+                      icon={providerIconUrl(dp, config.icon)}
+                      label={config.display_name}
+                      size="sm"
+                      fallback="none"
+                    />
+                  );
+                })}
+              </div>
+            </div>
           </div>
         </TableCell>
-        <TableCell className="text-muted-foreground">
-          {model.metadata?.provider || "\u2014"}
+        <TableCell className="overflow-hidden max-[699px]:hidden">
+          <div className="flex items-center gap-2 min-w-0">
+            <CatalogIcon
+              icon={providerIcon || undefined}
+              label={providerLabel}
+              size="sm"
+              fallback="none"
+            />
+            <span className="text-sm text-muted-foreground truncate">{providerLabel}</span>
+          </div>
         </TableCell>
-        <TableCell>
+        <TableCell className="hidden md:table-cell">
           <CapabilityIcons capabilities={getDisplayCapabilities(model)} />
         </TableCell>
-        <TableCell>
+        <TableCell className="hidden md:table-cell">
           {isChat ? (
             model.metadata?.intelligence_index != null ? (
               <IntelligenceBars value={model.metadata.intelligence_index} metadata={model.metadata} />
@@ -303,7 +433,7 @@ function ModelRow({
             <EmbeddingScore metadata={model.metadata} />
           )}
         </TableCell>
-        <TableCell className="tabular-nums text-muted-foreground whitespace-nowrap">
+        <TableCell className="hidden md:table-cell tabular-nums text-muted-foreground text-xs">
           {cheapestPrice && visibleTariffs.length > 0 ? (
             <HoverCard openDelay={150} closeDelay={100}>
               <HoverCardTrigger asChild>
@@ -334,30 +464,18 @@ function ModelRow({
             "\u2014"
           )}
         </TableCell>
-        <TableCell className="tabular-nums text-muted-foreground">
+        <TableCell className="hidden md:table-cell tabular-nums text-muted-foreground text-xs">
           {model.metadata?.context_window
             ? formatContextLength(model.metadata.context_window)
             : "\u2014"}
         </TableCell>
-        <TableCell className="text-muted-foreground whitespace-nowrap">
+        <TableCell className="hidden md:table-cell text-muted-foreground text-xs">
           {model.metadata?.released_at
             ? formatReleaseDate(model.metadata.released_at)
             : "\u2014"}
         </TableCell>
-        <TableCell className="text-right pr-3 lg:pr-6">
-          <div className="flex items-center justify-end gap-1.5">
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={(e) => {
-                e.stopPropagation();
-                onApiClick();
-              }}
-              className="text-xs h-7 px-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100"
-            >
-              <Code className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline ml-1">API</span>
-            </Button>
+        <TableCell className="w-px whitespace-nowrap text-right pr-3 lg:pr-6 max-[699px]:sticky max-[699px]:right-0 max-[699px]:z-10 max-[699px]:px-1.5 max-[699px]:bg-background">
+          <div className="flex items-center justify-end gap-1.5 max-[699px]:gap-1">
             {playgroundAvailable && (
               <Button
                 variant="outline"
@@ -368,11 +486,24 @@ function ModelRow({
                     `/playground?model=${encodeURIComponent(model.id)}`,
                   );
                 }}
-                className="text-xs h-7 px-2.5 border-blue-200 text-blue-700 hover:bg-blue-50 hover:text-blue-800"
+                className="text-xs h-7 px-2.5 border-blue-200 text-blue-700 hover:bg-blue-50 hover:text-blue-800 max-[699px]:px-2"
               >
-                Try it &rarr;
+                <span className="max-[699px]:hidden">Try it &rarr;</span>
+                <span className="hidden max-[699px]:inline">Try</span>
               </Button>
             )}
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={(e) => {
+                e.stopPropagation();
+                onApiClick();
+              }}
+              className="text-xs h-7 px-2 text-gray-500 hover:text-gray-700 hover:bg-gray-100 max-[699px]:px-1.5"
+            >
+              <Code className="h-3.5 w-3.5" />
+              <span className="hidden ml-1 max-[699px]:inline lg:inline">API</span>
+            </Button>
           </div>
         </TableCell>
       </TableRow>
@@ -388,8 +519,9 @@ function ModelRow({
 }
 
 function SectionTable({
+  tableKey,
   models,
-  isChat,
+  providerConfigMap,
   expandedRows,
   onToggleExpand,
   onRowClick,
@@ -398,15 +530,16 @@ function SectionTable({
   sortDirection,
   onSort,
 }: {
+  tableKey: string;
   models: Model[];
-  isChat: boolean;
+  providerConfigMap: Map<string, { display_name: string; icon?: string | null }>;
   expandedRows: Set<string>;
   onToggleExpand: (id: string) => void;
   onRowClick: (id: string) => void;
   onApiClick: (model: Model) => void;
   sortField: ModelSortField | null;
   sortDirection: SortDirection | null;
-  onSort: (field: ModelSortField) => void;
+  onSort: (tableKey: string, field: ModelSortField) => void;
 }) {
   const newModelIds = useMemo(() => {
     const cutoff = new Date();
@@ -421,52 +554,161 @@ function SectionTable({
     return ids;
   }, [models]);
 
-  const sortProps = { sortField, sortDirection, onSort };
+  const sortedModels = useMemo(() => {
+    const compareNumbers = (a?: number | null, b?: number | null) => {
+      if (a == null && b == null) return 0;
+      if (a == null) return 1;
+      if (b == null) return -1;
+      return a - b;
+    };
+
+    // Default: preserve server-side order (released_at desc, nulls last)
+    if (!sortField) {
+      return models;
+    }
+
+    const directionMultiplier = sortDirection === "asc" ? 1 : -1;
+
+    const compareReleasedAt = (a: Model, b: Model) => {
+      const aDate = a.metadata?.released_at;
+      const bDate = b.metadata?.released_at;
+      if (!aDate && !bDate) return 0;
+      if (!aDate) return 1;
+      if (!bDate) return -1;
+      return aDate.localeCompare(bDate);
+    };
+
+    return [...models].sort((a, b) => {
+      let comparison = 0;
+
+      switch (sortField) {
+        case "alias":
+          comparison = a.alias.localeCompare(b.alias);
+          break;
+        case "intelligence_index":
+          comparison = compareNumbers(
+            a.metadata?.intelligence_index,
+            b.metadata?.intelligence_index,
+          );
+          break;
+        case "price_from": {
+          comparison = compareNumbers(
+            getCheapestInputPriceValue(a),
+            getCheapestInputPriceValue(b),
+          );
+          break;
+        }
+        case "context_window":
+          comparison = compareNumbers(
+            a.metadata?.context_window,
+            b.metadata?.context_window,
+          );
+          break;
+        case "released_at":
+          comparison = compareReleasedAt(a, b);
+          break;
+      }
+
+      if (comparison !== 0) {
+        return comparison * directionMultiplier;
+      }
+
+      return a.alias.localeCompare(b.alias);
+    });
+  }, [models, sortDirection, sortField]);
+
+  const getProviderData = (model: Model) => {
+    const providerKey = (model.metadata?.provider?.trim() || "Other").toLowerCase();
+    const providerConfig = providerConfigMap.get(providerKey);
+
+    return {
+      providerLabel:
+        providerConfig?.display_name ||
+        model.metadata?.provider?.trim() ||
+        "Other",
+      providerIcon: providerIconUrl(providerKey, providerConfig?.icon),
+    };
+  };
 
   return (
     <div className="border rounded-lg overflow-hidden">
       <div className="overflow-x-auto">
-        <Table>
+        <Table className="w-full max-[699px]:table-fixed">
           <TableHeader>
             <TableRow>
-              <TableHead className="w-8 px-2" />
-              <TableHead className="min-w-[200px]">
-                <SortButton field="alias" label="Name" {...sortProps} />
+              <TableHead className="px-2 max-[699px]:w-8 max-[699px]:px-1.5" />
+              <TableHead className="max-[699px]:w-full">
+                <SortButton
+                  field="alias"
+                  label="Name"
+                  sortField={sortField}
+                  sortDirection={sortDirection}
+                  onSort={(field) => onSort(tableKey, field)}
+                />
               </TableHead>
-              <TableHead className="min-w-[100px]">
-                <SortButton field="provider" label="Provider" {...sortProps} />
+              <TableHead className="max-[699px]:hidden">
+                Provider
               </TableHead>
-              <TableHead className="min-w-[100px]">
+              <TableHead className="hidden md:table-cell">
                 Capabilities
               </TableHead>
-              <TableHead className="min-w-[130px]">
-                <SortButton field="intelligence_index" label="Intelligence" {...sortProps} />
+              <TableHead className="hidden md:table-cell">
+                <SortButton
+                  field="intelligence_index"
+                  label="Intelligence"
+                  sortField={sortField}
+                  sortDirection={sortDirection}
+                  onSort={(field) => onSort(tableKey, field)}
+                />
               </TableHead>
-              <TableHead className="min-w-[110px]">
-                <SortButton field="price_from" label="Cost" {...sortProps} />
+              <TableHead className="hidden md:table-cell">
+                <SortButton
+                  field="price_from"
+                  label="Cost"
+                  sortField={sortField}
+                  sortDirection={sortDirection}
+                  onSort={(field) => onSort(tableKey, field)}
+                />
               </TableHead>
-              <TableHead className="min-w-[80px]">
-                <SortButton field="context_window" label="Context" {...sortProps} />
+              <TableHead className="hidden md:table-cell">
+                <SortButton
+                  field="context_window"
+                  label="Context"
+                  sortField={sortField}
+                  sortDirection={sortDirection}
+                  onSort={(field) => onSort(tableKey, field)}
+                />
               </TableHead>
-              <TableHead className="min-w-[80px]">
-                <SortButton field="released_at" label="Released" {...sortProps} />
+              <TableHead className="hidden md:table-cell">
+                <SortButton
+                  field="released_at"
+                  label="Released"
+                  sortField={sortField}
+                  sortDirection={sortDirection}
+                  onSort={(field) => onSort(tableKey, field)}
+                />
               </TableHead>
-              <TableHead className="w-16" />
+              <TableHead className="max-[699px]:sticky max-[699px]:right-0 max-[699px]:z-10 max-[699px]:w-px max-[699px]:px-1.5 max-[699px]:bg-background" />
             </TableRow>
           </TableHeader>
           <TableBody>
-            {models.map((model) => (
-              <ModelRow
-                key={model.id}
-                model={model}
-                isChat={isChat}
-                isLatest={newModelIds.has(model.id)}
-                isExpanded={expandedRows.has(model.id)}
-                onToggleExpand={() => onToggleExpand(model.id)}
-                onClick={() => onRowClick(model.id)}
-                onApiClick={() => onApiClick(model)}
-              />
-            ))}
+            {sortedModels.map((model) => {
+              const { providerLabel, providerIcon } = getProviderData(model);
+              return (
+                <ModelRow
+                  key={model.id}
+                  model={model}
+                  providerLabel={providerLabel}
+                  providerIcon={providerIcon}
+                  providerConfigMap={providerConfigMap}
+                  isLatest={newModelIds.has(model.id)}
+                  isExpanded={expandedRows.has(model.id)}
+                  onToggleExpand={() => onToggleExpand(model.id)}
+                  onClick={() => onRowClick(model.id)}
+                  onApiClick={() => onApiClick(model)}
+                />
+              );
+            })}
           </TableBody>
         </Table>
       </div>
@@ -476,62 +718,73 @@ function SectionTable({
 
 function LoadingSkeleton() {
   return (
-    <div className="space-y-8">
-      <div>
-        <Skeleton className="h-6 w-48 mb-3" />
-        <div className="border rounded-lg overflow-hidden">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead className="w-8 px-2" />
-                <TableHead>Name</TableHead>
-                <TableHead>Provider</TableHead>
-                <TableHead>Capabilities</TableHead>
-                <TableHead>Intelligence</TableHead>
-                <TableHead>Cost</TableHead>
-                <TableHead>Context</TableHead>
-                <TableHead>Released</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {Array.from({ length: 5 }).map((_, i) => (
-                <TableRow key={i}>
-                  <TableCell className="w-8 px-2">
-                    <Skeleton className="h-4 w-4" />
-                  </TableCell>
-                  <TableCell>
-                    <Skeleton className="h-5 w-48" />
-                  </TableCell>
-                  <TableCell>
-                    <Skeleton className="h-5 w-20" />
-                  </TableCell>
-                  <TableCell>
-                    <Skeleton className="h-5 w-16" />
-                  </TableCell>
-                  <TableCell>
-                    <Skeleton className="h-5 w-20" />
-                  </TableCell>
-                  <TableCell>
-                    <Skeleton className="h-5 w-16" />
-                  </TableCell>
-                  <TableCell>
-                    <Skeleton className="h-5 w-12" />
-                  </TableCell>
-                  <TableCell>
-                    <Skeleton className="h-5 w-14" />
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
-      </div>
+    <div className="border rounded-lg overflow-hidden">
+      <Table className="table-fixed w-full">
+        <colgroup>
+          <col style={{ width: "3%" }} />
+          <col />
+          <col style={{ width: "13%" }} />
+          <col style={{ width: "10%" }} />
+          <col style={{ width: "11%" }} />
+          <col style={{ width: "10%" }} />
+          <col style={{ width: "8%" }} />
+          <col style={{ width: "8%" }} />
+          <col style={{ width: "12%" }} />
+        </colgroup>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="px-2 max-[699px]:w-8 max-[699px]:px-1.5" />
+            <TableHead>Name</TableHead>
+            <TableHead className="max-[699px]:hidden">Provider</TableHead>
+            <TableHead>Capabilities</TableHead>
+            <TableHead>Intelligence</TableHead>
+            <TableHead>Cost</TableHead>
+            <TableHead>Context</TableHead>
+            <TableHead>Released</TableHead>
+            <TableHead />
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {Array.from({ length: 8 }).map((_, i) => (
+            <TableRow key={i}>
+              <TableCell className="w-8 px-2 max-[699px]:px-1.5">
+                <Skeleton className="h-4 w-4" />
+              </TableCell>
+              <TableCell>
+                <Skeleton className="h-5 w-48" />
+              </TableCell>
+              <TableCell className="max-[699px]:hidden">
+                <div className="flex items-center gap-2">
+                  <Skeleton className="h-5 w-5 rounded" />
+                  <Skeleton className="h-5 w-20" />
+                </div>
+              </TableCell>
+              <TableCell className="hidden md:table-cell">
+                <Skeleton className="h-5 w-16" />
+              </TableCell>
+              <TableCell className="hidden md:table-cell">
+                <Skeleton className="h-5 w-20" />
+              </TableCell>
+              <TableCell className="hidden md:table-cell">
+                <Skeleton className="h-5 w-16" />
+              </TableCell>
+              <TableCell className="hidden md:table-cell">
+                <Skeleton className="h-5 w-12" />
+              </TableCell>
+              <TableCell className="hidden md:table-cell">
+                <Skeleton className="h-5 w-14" />
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
     </div>
   );
 }
 
 export const ModelCatalog: React.FC = () => {
   const navigate = useNavigate();
+  const isMobile = useIsMobile();
   const { hasPermission } = useAuthorization();
   const canManageGroups = hasPermission("manage-groups");
 
@@ -548,10 +801,9 @@ export const ModelCatalog: React.FC = () => {
       return new Set();
     }
   });
-  const [sortField, setSortField] = useState<ModelSortField | null>(null);
-  const [sortDirection, setSortDirection] = useState<SortDirection | null>(
-    null,
-  );
+  const [tableSorts, setTableSorts] = useState<
+    Record<string, { field: ModelSortField; direction: SortDirection }>
+  >({});
   const [apiExamplesModel, setApiExamplesModel] = useState<Model | null>(null);
 
   // Debounce search for server-side filtering
@@ -577,33 +829,48 @@ export const ModelCatalog: React.FC = () => {
     include: "pricing",
     is_composite: true,
     search: debouncedSearch || undefined,
-    sort: sortField ?? undefined,
-    sort_direction: sortDirection ?? undefined,
+    sort: "released_at",
+    sort_direction: "desc",
   });
+  const { data: providerDisplayConfigs = [] } = useProviderDisplayConfigs();
 
-  const handleSort = (field: ModelSortField) => {
-    const defaultDir = DEFAULT_SORT_DIRECTIONS[field];
-    if (sortField === field) {
-      if (sortDirection === defaultDir) {
-        setSortDirection(defaultDir === "asc" ? "desc" : "asc");
-      } else {
-        setSortField(null);
-        setSortDirection(null);
+  const handleSort = (tableKey: string, field: ModelSortField) => {
+    const defaultDir = DEFAULT_SORT_DIRECTIONS[field] ?? "asc";
+    setTableSorts((current) => {
+      const existing = current[tableKey];
+      if (!existing || existing.field !== field) {
+        return {
+          ...current,
+          [tableKey]: { field, direction: defaultDir },
+        };
       }
-    } else {
-      setSortField(field);
-      setSortDirection(defaultDir);
-    }
+
+      return {
+        ...current,
+        [tableKey]: {
+          field,
+          direction: existing.direction === defaultDir
+            ? (defaultDir === "asc" ? "desc" : "asc")
+            : defaultDir,
+        },
+      };
+    });
   };
 
-  // Group models by type into sections
+  const providerConfigMap = useMemo(
+    () => new Map(providerDisplayConfigs.map((config) => [config.provider_key, config])),
+    [providerDisplayConfigs],
+  );
+
   const sections = useMemo(() => {
-    const allModels = data?.data || [];
-    return MODEL_TYPE_SECTIONS.map((section) => ({
-      ...section,
-      models: allModels.filter((m) => m.model_type === section.type),
-    })).filter((section) => section.models.length > 0);
-  }, [data]);
+    const all = data?.data || [];
+    return MODEL_PURPOSE_SECTIONS
+      .map((section) => ({
+        ...section,
+        models: all.filter((m) => getCatalogTabForModel(m) === section.type),
+      }))
+      .filter((section) => section.models.length > 0);
+  }, [data?.data]);
 
   const toggleExpand = (id: string) => {
     setExpandedRows((prev) => {
@@ -618,109 +885,109 @@ export const ModelCatalog: React.FC = () => {
   const hasAnyFilters = !!debouncedSearch;
 
   return (
-    <div className="p-4 md:p-6">
+    <div className="p-3 md:p-4">
       {/* Header */}
-      <div className="mb-6">
+      <div className="mb-3">
         <div className="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
           <h1 className="text-2xl md:text-3xl font-bold text-doubleword-neutral-900">
             Models
           </h1>
-          <div className="flex items-center gap-3">
-            {canManageGroups && (
+          <div className={`flex items-center gap-3 ${isMobile ? "w-full justify-center" : ""}`}>
+            {canManageGroups && !isMobile && (
               <div className="flex items-center gap-2">
-              <span className="text-sm text-muted-foreground">Group:</span>
-              <Popover>
-                <PopoverTrigger asChild>
-                  <button
-                    className="inline-flex items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 min-w-[160px]"
-                    aria-label="Filter by group"
-                  >
-                    <span className="flex-1 text-left truncate">
-                      {selectedGroups.length === 0 ? (
-                        <span className="text-muted-foreground">
-                          All groups
-                        </span>
-                      ) : selectedGroups.length === 1 ? (
-                        <span>
-                          {groups.find((g) => g.id === selectedGroups[0])
-                            ?.name || "Everyone"}
-                        </span>
+                <span className="text-sm text-muted-foreground">Group:</span>
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <button
+                      className="inline-flex items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 min-w-[160px]"
+                      aria-label="Filter by group"
+                    >
+                      <span className="flex-1 text-left truncate">
+                        {selectedGroups.length === 0 ? (
+                          <span className="text-muted-foreground">
+                            All groups
+                          </span>
+                        ) : selectedGroups.length === 1 ? (
+                          <span>
+                            {groups.find((g) => g.id === selectedGroups[0])
+                              ?.name || "Everyone"}
+                          </span>
+                        ) : (
+                          <span className="flex gap-1 flex-wrap">
+                            {selectedGroups.map((groupId) => {
+                              const group = groups.find(
+                                (g) => g.id === groupId,
+                              );
+                              return group ? (
+                                <span
+                                  key={groupId}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-secondary text-secondary-foreground text-xs"
+                                >
+                                  {group.name}
+                                  <X
+                                    className="h-3 w-3 cursor-pointer hover:opacity-70"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setSelectedGroups(
+                                        selectedGroups.filter(
+                                          (id) => id !== groupId,
+                                        ),
+                                      );
+                                    }}
+                                  />
+                                </span>
+                              ) : null;
+                            })}
+                          </span>
+                        )}
+                      </span>
+                      <ChevronDown className="h-4 w-4 opacity-50 shrink-0 ml-2" />
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" className="w-56 p-0">
+                    <div className="max-h-64 overflow-y-auto">
+                      {groups.length === 0 ? (
+                        <div className="p-3 text-sm text-muted-foreground">
+                          No groups available
+                        </div>
                       ) : (
-                        <span className="flex gap-1 flex-wrap">
-                          {selectedGroups.map((groupId) => {
-                            const group = groups.find(
-                              (g) => g.id === groupId,
-                            );
-                            return group ? (
-                              <span
-                                key={groupId}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-secondary text-secondary-foreground text-xs"
-                              >
-                                {group.name}
-                                <X
-                                  className="h-3 w-3 cursor-pointer hover:opacity-70"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSelectedGroups(
-                                      selectedGroups.filter(
-                                        (id) => id !== groupId,
-                                      ),
-                                    );
-                                  }}
-                                />
-                              </span>
-                            ) : null;
-                          })}
-                        </span>
+                        groups.map((group) => {
+                          const isSelected = selectedGroups.includes(group.id);
+                          return (
+                            <button
+                              key={group.id}
+                              onClick={() => {
+                                if (isSelected) {
+                                  setSelectedGroups(
+                                    selectedGroups.filter(
+                                      (id) => id !== group.id,
+                                    ),
+                                  );
+                                } else {
+                                  setSelectedGroups([
+                                    ...selectedGroups,
+                                    group.id,
+                                  ]);
+                                }
+                              }}
+                              className="w-full flex items-center gap-2 rounded-sm py-1.5 pl-2 pr-2 text-sm hover:bg-accent hover:text-accent-foreground transition-colors text-left cursor-default"
+                            >
+                              <div className="w-4 h-4 shrink-0 flex items-center justify-center">
+                                {isSelected && (
+                                  <Check className="h-4 w-4 text-primary" />
+                                )}
+                              </div>
+                              <span>{group.name}</span>
+                            </button>
+                          );
+                        })
                       )}
-                    </span>
-                    <ChevronDown className="h-4 w-4 opacity-50 shrink-0 ml-2" />
-                  </button>
-                </PopoverTrigger>
-                <PopoverContent align="end" className="w-56 p-0">
-                  <div className="max-h-64 overflow-y-auto">
-                    {groups.length === 0 ? (
-                      <div className="p-3 text-sm text-muted-foreground">
-                        No groups available
-                      </div>
-                    ) : (
-                      groups.map((group) => {
-                        const isSelected = selectedGroups.includes(group.id);
-                        return (
-                          <button
-                            key={group.id}
-                            onClick={() => {
-                              if (isSelected) {
-                                setSelectedGroups(
-                                  selectedGroups.filter(
-                                    (id) => id !== group.id,
-                                  ),
-                                );
-                              } else {
-                                setSelectedGroups([
-                                  ...selectedGroups,
-                                  group.id,
-                                ]);
-                              }
-                            }}
-                            className="w-full flex items-center gap-2 rounded-sm py-1.5 pl-2 pr-2 text-sm hover:bg-accent hover:text-accent-foreground transition-colors text-left cursor-default"
-                          >
-                            <div className="w-4 h-4 shrink-0 flex items-center justify-center">
-                              {isSelected && (
-                                <Check className="h-4 w-4 text-primary" />
-                              )}
-                            </div>
-                            <span>{group.name}</span>
-                          </button>
-                        );
-                      })
-                    )}
-                  </div>
-                </PopoverContent>
-              </Popover>
+                    </div>
+                  </PopoverContent>
+                </Popover>
               </div>
             )}
-            <div className="relative">
+            <div className={`relative ${isMobile ? "w-full" : ""}`}>
               <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 text-gray-400 w-4 h-4 z-10 pointer-events-none" />
               <Input
                 type="text"
@@ -734,7 +1001,6 @@ export const ModelCatalog: React.FC = () => {
           </div>
         </div>
       </div>
-
       {/* Content */}
       {isLoading ? (
         <LoadingSkeleton />
@@ -744,22 +1010,29 @@ export const ModelCatalog: React.FC = () => {
             ? "No models matching your filters"
             : "No models available"}
         </div>
+      ) : isMobile ? (
+        <MobileModelsView
+          models={data?.data || []}
+          providerConfigMap={providerConfigMap}
+          onNavigate={(id) => navigate(`/models/${id}`)}
+        />
       ) : (
-        <div className="space-y-8">
+        <div className="space-y-4">
           {sections.map((section) => (
             <div key={section.type}>
-              <h2 className="text-lg font-semibold text-gray-900 mb-3">
+              <h2 className="text-sm font-medium text-muted-foreground mb-1.5">
                 {section.label}
               </h2>
               <SectionTable
+                tableKey={section.type}
                 models={section.models}
-                isChat={section.type === "CHAT"}
+                providerConfigMap={providerConfigMap}
                 expandedRows={expandedRows}
                 onToggleExpand={toggleExpand}
                 onRowClick={(id) => navigate(`/models/${id}`)}
                 onApiClick={(model) => setApiExamplesModel(model)}
-                sortField={sortField}
-                sortDirection={sortDirection}
+                sortField={tableSorts[section.type]?.field ?? null}
+                sortDirection={tableSorts[section.type]?.direction ?? null}
                 onSort={handleSort}
               />
             </div>
@@ -771,6 +1044,7 @@ export const ModelCatalog: React.FC = () => {
         isOpen={apiExamplesModel !== null}
         onClose={() => setApiExamplesModel(null)}
         model={apiExamplesModel}
+        defaultTab="realtime"
       />
     </div>
   );

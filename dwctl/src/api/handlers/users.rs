@@ -23,6 +23,7 @@ use axum::{
     response::Json,
 };
 use rust_decimal::prelude::ToPrimitive;
+use serde::{Deserialize, Serialize};
 use tracing::error;
 
 // GET /user - List users (admin only)
@@ -98,7 +99,7 @@ pub async fn list_users<P: PoolProvider>(
     // If includes billing AND user has permission, create balances_map
     let balances_map = if includes.contains(&"billing") && can_view_billing {
         let mut credits_repo = Credits::new(&mut conn);
-        Some(credits_repo.get_users_balances_bulk(&user_ids, None).await?)
+        Some(credits_repo.get_users_balances_bulk(&user_ids).await?)
     } else {
         None
     };
@@ -224,8 +225,19 @@ pub async fn get_user<P: PoolProvider>(
         }
     };
 
-    // Use read replica for this read-only operation
-    let mut pool_conn = state.db.read().acquire().await.map_err(|e| Error::Database(e.into()))?;
+    // Primary pool, not the replica, despite being a read.
+    //
+    // Clients chain writes here straight into a re-read: finishing checkout
+    // (`PATCH /payments/{id}`) sets `verified` and the payment-provider id on
+    // the primary, then the SPA immediately refetches this endpoint to decide
+    // whether the account earned zero data retention. Served from a lagging
+    // replica that read returns `verified: false` for a user who just verified
+    // a card, and the compliance choice is silently dropped — the exact
+    // inter-endpoint consistency trap called out in CLAUDE.md.
+    //
+    // Costs the primary a single-row primary-key lookup. `list_users` still
+    // uses the replica: nothing chains a write into a list view.
+    let mut pool_conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
     let mut repo = Users::new(&mut pool_conn);
 
     let user = repo.get_by_id(target_user_id).await?.ok_or_else(|| Error::NotFound {
@@ -258,6 +270,7 @@ pub async fn get_user<P: PoolProvider>(
     if query.include.as_deref().is_some_and(|includes| includes.contains("organizations")) {
         let mut org_repo = Organizations::new(&mut pool_conn);
         let memberships = org_repo.list_user_organizations(target_user_id).await?;
+        let manage_keys_orgs = org_repo.user_manage_keys_org_ids(target_user_id).await?;
 
         let org_ids: Vec<UserId> = memberships.iter().map(|m| m.organization_id).collect();
         if !org_ids.is_empty() {
@@ -272,7 +285,10 @@ pub async fn get_user<P: PoolProvider>(
                         .map(|org| crate::api::models::organizations::OrganizationSummary {
                             id: m.organization_id,
                             name: org.display_name.clone().unwrap_or_else(|| org.username.clone()),
+                            can_manage_keys: matches!(m.role.as_str(), "owner" | "admin") || manage_keys_orgs.contains(&m.organization_id),
                             role: m.role.clone(),
+                            zero_data_retention: org.zero_data_retention,
+                            verified: org.verified,
                         })
                 })
                 .collect();
@@ -286,6 +302,20 @@ pub async fn get_user<P: PoolProvider>(
     // Include active organization for /users/current requests
     if is_current {
         response = response.with_active_organization(current_user.active_organization);
+
+        // Include onboarding redirect URL when the user is treated as "first login".
+        // A user is considered first login if last_login is null, or if last_login is
+        // within 10 seconds of created_at. The small time window accounts for cases
+        // where a background task updates last_login before the first /current call
+        // or before this handler reads the user from the database.
+        let is_first_login = response.last_login.is_none()
+            || response
+                .last_login
+                .is_some_and(|ll| (ll - response.created_at).num_seconds().abs() < 10);
+        let config = state.current_config();
+        if is_first_login && let Some(url) = &config.onboarding_url {
+            response = response.with_onboarding_redirect_url(url.clone());
+        }
     }
 
     Ok(Json(response))
@@ -329,6 +359,10 @@ pub async fn create_user<P: PoolProvider>(
     // explicitly via API and can tolerate activation delay.
 
     tx.commit().await.map_err(|e| Error::Database(e.into()))?;
+
+    // user.created webhook deliveries are created by the notification poller
+    // via PG LISTEN/NOTIFY on the users table.
+
     Ok((StatusCode::CREATED, Json(UserResponse::from(user))))
 }
 
@@ -462,11 +496,19 @@ pub async fn delete_user<P: PoolProvider>(
     let user_id_str = user_id.to_string();
     let batches = state
         .request_manager
-        .list_batches(Some(user_id_str.clone()), None, None, i64::MAX)
+        .list_batches(fusillade::ListBatchesFilter {
+            created_by: Some(user_id_str.clone()),
+            limit: Some(i64::MAX),
+            ..Default::default()
+        })
         .await
-        .map_err(|_| Error::NotFound {
-            resource: "Batch".to_string(),
-            id: user_id_str.clone(),
+        .map_err(|e| {
+            // A listing failure is an internal fault (DB unreachable, etc.), not
+            // a missing resource — don't mislabel it as 404 "Batch not found".
+            tracing::error!(user_id = %user_id, error = %e, "Failed to list batches for user deletion");
+            Error::Internal {
+                operation: "list user batches for deletion".to_string(),
+            }
         })?;
 
     for batch in batches {
@@ -482,15 +524,105 @@ pub async fn delete_user<P: PoolProvider>(
         }
     }
 
-    let mut conn = state.db.write().acquire().await.expect("Failed to acquire database connection");
-    let mut repo = Users::new(&mut conn);
+    // Soft-delete + scrub the user row and hard-delete their API keys
+    // (atomic, in repo.delete). Scoped so the connection borrow is released
+    // before we enqueue the background purge below.
+    let deleted = {
+        let mut conn = state.db.write().acquire().await.expect("Failed to acquire database connection");
+        let mut repo = Users::new(&mut conn);
+        repo.delete(user_id).await?
+    };
 
-    match repo.delete(user_id).await? {
-        true => Ok(StatusCode::NO_CONTENT),
-        false => Err(Error::NotFound {
+    if !deleted {
+        return Err(Error::NotFound {
             resource: "User".to_string(),
             id: user_id.to_string(),
-        }),
+        });
+    }
+
+    // Erase the user's fusillade data (files, batches, requests) in the
+    // background. API keys were already hard-deleted synchronously above so
+    // they stop authenticating immediately; fusillade data can be unbounded,
+    // so it is offloaded to an at-least-once underway job.
+    enqueue_purge_user_data(&state, user_id_str).await;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Input for the user-data purge background job. Carries the user id as a
+/// string because fusillade keys ownership (`created_by` / `uploaded_by`) as
+/// text.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PurgeUserDataInput {
+    pub user_id: String,
+}
+
+/// Build the underway job that erases a deleted user's fusillade data
+/// (batchless requests, batches, files) via `Storage::bulk_delete_data`,
+/// looping in chunks until nothing is left. Retryable on error so a crashed
+/// or partial purge is resumed.
+pub async fn build_purge_user_data_job<P: sqlx_pool_router::PoolProvider + Clone + Send + Sync + 'static>(
+    pool: sqlx::PgPool,
+    state: crate::tasks::TaskState<P>,
+) -> anyhow::Result<underway::Job<PurgeUserDataInput, crate::tasks::TaskState<P>>> {
+    use fusillade::Storage;
+    use underway::Job;
+    use underway::job::To;
+    use underway::task::Error as TaskError;
+
+    // Chunk size per bulk_delete_data call. bulk_delete_data only touches the
+    // user's batch/file rows and batchless requests (child rows are reaped by
+    // the orphan-purge daemon), so even large accounts drain in a few passes.
+    const BATCH_SIZE: i64 = 1000;
+
+    Job::<PurgeUserDataInput, _>::builder()
+        .state(state)
+        .step(|cx, input: PurgeUserDataInput| async move {
+            let mut total: u64 = 0;
+            loop {
+                match cx.state.request_manager.bulk_delete_data(&input.user_id, BATCH_SIZE).await {
+                    Ok(0) => {
+                        if total > 0 {
+                            tracing::info!(user_id = %input.user_id, rows = total, "Purged user fusillade data");
+                        }
+                        return To::done();
+                    }
+                    Ok(n) => total += n,
+                    Err(e) => {
+                        tracing::error!(user_id = %input.user_id, error = %e, "Failed to purge user fusillade data");
+                        return Err(TaskError::Retryable(e.to_string()));
+                    }
+                }
+            }
+        })
+        .name("purge-user-data")
+        .pool(pool)
+        .build()
+        .await
+        .map_err(Into::into)
+}
+
+/// Enqueue the purge-user-data job. Best-effort: the delete handler still
+/// returns success on failure (the row + keys are already gone). But a failed
+/// enqueue means the user's fusillade data is *not* scheduled for erasure and
+/// nothing retries it automatically — a right-to-erasure gap that must be
+/// visible, so it emits the background-error metric (severity `error`:
+/// triageable, ~1-month legal window, not a page) rather than a silent warn.
+async fn enqueue_purge_user_data<P: PoolProvider>(state: &AppState<P>, user_id: String) {
+    if let Err(e) = state
+        .task_runner
+        .purge_user_data_job
+        .enqueue(&PurgeUserDataInput { user_id: user_id.clone() })
+        .await
+    {
+        crate::background_error!(
+            crate::metrics::errors::component::TASK_WORKER,
+            "purge_user_data_enqueue",
+            Error,
+            user_id = %user_id,
+            error = %e,
+            "Failed to enqueue purge-user-data job; fusillade data will NOT be erased until retried (right-to-erasure gap)"
+        );
     }
 }
 
@@ -526,6 +658,71 @@ mod tests {
         assert_eq!(current_user.id, user.id);
         assert_eq!(current_user.email, user.email);
         assert_eq!(current_user.roles, user.roles);
+        assert!(!current_user.verified, "a fresh account has not proven a payment method");
+    }
+
+    /// `verified` has to reach the client, not just the database: the onboarding
+    /// ZDR gate reads it off `/users/current` to decide whether the account may
+    /// turn on zero data retention.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_current_user_reports_verified_once_set(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user(&pool, Role::StandardUser).await;
+
+        let fetch_verified = async |app: &axum_test::TestServer| -> bool {
+            let response = app
+                .get("/admin/api/v1/users/current")
+                .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+                .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+                .await;
+            response.assert_status_ok();
+            response.json::<UserResponse>().verified
+        };
+
+        assert!(!fetch_verified(&app).await, "starts unverified");
+
+        // The same call the Stripe payment and card-verification paths make.
+        let mut conn = pool.acquire().await.unwrap();
+        crate::db::handlers::users::Users::new(&mut conn)
+            .set_verified(user.id)
+            .await
+            .unwrap();
+        drop(conn);
+
+        assert!(fetch_verified(&app).await, "verification is visible to the client");
+    }
+
+    /// `TestDbPools` backs `.read()` with a genuinely read-only replica handle,
+    /// so a handler serving `verified` off the replica can hand back a stale
+    /// value the instant after checkout writes it. The onboarding ZDR gate
+    /// reads this endpoint immediately after `PATCH /payments/{id}` returns, so
+    /// it has to be read-after-write consistent, not eventually consistent.
+    ///
+    /// Deliberately no polling or retry: the very next read must already see it.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_current_user_verified_is_read_after_write_consistent(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user(&pool, Role::StandardUser).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        crate::db::handlers::users::Users::new(&mut conn)
+            .set_verified(user.id)
+            .await
+            .unwrap();
+        drop(conn);
+
+        let response = app
+            .get("/admin/api/v1/users/current")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        response.assert_status_ok();
+        assert!(
+            response.json::<UserResponse>().verified,
+            "a read immediately after set_verified must not be served stale"
+        );
     }
 
     #[sqlx::test]
@@ -1606,6 +1803,67 @@ mod tests {
         assert!(updated_user.roles.contains(&Role::StandardUser));
     }
 
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_admin_can_toggle_zero_data_retention(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let admin_user = create_test_admin_user(&pool, Role::PlatformManager).await;
+        let regular_user = create_test_user(&pool, Role::StandardUser).await;
+
+        // Defaults to false on creation.
+        assert!(!regular_user.zero_data_retention);
+
+        let update_data = json!({ "zero_data_retention": true });
+        let response = app
+            .patch(&format!("/admin/api/v1/users/{}", regular_user.id))
+            .add_header(&add_auth_headers(&admin_user)[0].0, &add_auth_headers(&admin_user)[0].1)
+            .add_header(&add_auth_headers(&admin_user)[1].0, &add_auth_headers(&admin_user)[1].1)
+            .json(&update_data)
+            .await;
+
+        response.assert_status_ok();
+        let updated_user: UserResponse = response.json();
+        assert!(updated_user.zero_data_retention, "admin should be able to enable ZDR");
+
+        // And back off again.
+        let update_data = json!({ "zero_data_retention": false });
+        let response = app
+            .patch(&format!("/admin/api/v1/users/{}", regular_user.id))
+            .add_header(&add_auth_headers(&admin_user)[0].0, &add_auth_headers(&admin_user)[0].1)
+            .add_header(&add_auth_headers(&admin_user)[1].0, &add_auth_headers(&admin_user)[1].1)
+            .json(&update_data)
+            .await;
+        response.assert_status_ok();
+        assert!(!response.json::<UserResponse>().zero_data_retention);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_standard_user_can_toggle_own_zero_data_retention(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user(&pool, Role::StandardUser).await;
+
+        let response = app
+            .patch(&format!("/admin/api/v1/users/{}", user.id))
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .json(&json!({ "zero_data_retention": true }))
+            .await;
+
+        response.assert_status_ok();
+        assert!(response.json::<UserResponse>().zero_data_retention);
+
+        let response = app
+            .patch(&format!("/admin/api/v1/users/{}", user.id))
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .json(&json!({ "zero_data_retention": false }))
+            .await;
+
+        response.assert_status_ok();
+        assert!(!response.json::<UserResponse>().zero_data_retention);
+    }
+
     async fn create_initial_credit_transaction(pool: &PgPool, user_id: UserId, amount: &str) -> Uuid {
         let mut conn = pool.acquire().await.expect("Failed to acquire connection");
         let mut credits_repo = Credits::new(&mut conn);
@@ -1796,5 +2054,113 @@ mod tests {
         let balance: UserResponse = response.json();
         assert_eq!(balance.id, user.id);
         assert_eq!(balance.credit_balance, Some(300.0));
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_onboarding_redirect_for_new_user_with_null_last_login(pool: PgPool) {
+        let mut config = create_test_config();
+        config.onboarding_url = Some("https://onboarding.example.com".to_string());
+        let (app, _bg_services) = create_test_app_with_config(pool.clone(), config, false).await;
+        let user = create_test_user(&pool, Role::StandardUser).await;
+
+        // New user has null last_login — should get onboarding redirect
+        let response = app
+            .get("/admin/api/v1/users/current")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+
+        response.assert_status_ok();
+        let current_user: UserResponse = response.json();
+        assert_eq!(
+            current_user.onboarding_redirect_url.as_deref(),
+            Some("https://onboarding.example.com"),
+        );
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_onboarding_redirect_for_recently_created_user_with_last_login_set(pool: PgPool) {
+        let mut config = create_test_config();
+        config.onboarding_url = Some("https://onboarding.example.com".to_string());
+        let (app, _bg_services) = create_test_app_with_config(pool.clone(), config, false).await;
+        let user = create_test_user(&pool, Role::StandardUser).await;
+
+        // Simulate the race: auth extractor's background task set last_login
+        // moments after account creation (within the 10-second window)
+        sqlx::query!(
+            "UPDATE users SET last_login = created_at + interval '1 second' WHERE id = $1",
+            user.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let response = app
+            .get("/admin/api/v1/users/current")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+
+        response.assert_status_ok();
+        let current_user: UserResponse = response.json();
+        assert_eq!(
+            current_user.onboarding_redirect_url.as_deref(),
+            Some("https://onboarding.example.com"),
+            "Should still redirect when last_login is within 10 seconds of created_at"
+        );
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_no_onboarding_redirect_for_returning_user(pool: PgPool) {
+        let mut config = create_test_config();
+        config.onboarding_url = Some("https://onboarding.example.com".to_string());
+        let (app, _bg_services) = create_test_app_with_config(pool.clone(), config, false).await;
+        let user = create_test_user(&pool, Role::StandardUser).await;
+
+        // Set last_login to well past the 10-second window (returning user)
+        sqlx::query!(
+            "UPDATE users SET last_login = created_at + interval '2 hours' WHERE id = $1",
+            user.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let response = app
+            .get("/admin/api/v1/users/current")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+
+        response.assert_status_ok();
+        let current_user: UserResponse = response.json();
+        assert!(
+            current_user.onboarding_redirect_url.is_none(),
+            "Returning user should not get onboarding redirect"
+        );
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_no_onboarding_redirect_when_not_configured(pool: PgPool) {
+        // Default test config has onboarding_url: None
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user(&pool, Role::StandardUser).await;
+
+        let response = app
+            .get("/admin/api/v1/users/current")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+
+        response.assert_status_ok();
+        let current_user: UserResponse = response.json();
+        assert!(
+            current_user.onboarding_redirect_url.is_none(),
+            "Should not include redirect when onboarding_url is not configured"
+        );
     }
 }

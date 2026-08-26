@@ -9,20 +9,24 @@ use crate::{
     errors::{Error, Result},
 };
 use axum::{extract::FromRequestParts, http::request::Parts};
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tracing::{debug, instrument, trace};
+
+/// Result of a successful authentication: the user and their last login timestamp.
+type AuthSuccess = (CurrentUser, Option<DateTime<Utc>>);
 
 /// Extract user from JWT session cookie if present and valid
 /// Returns:
 /// - None: No JWT cookie present
-/// - Some(Ok(user)): Valid JWT found, user fetched from DB with current data
+/// - Some(Ok((user, last_login))): Valid JWT found, user fetched from DB with current data
 /// - Some(Err(error)): JWT cookie present but invalid/malformed, or user not found/deleted
 #[instrument(skip(parts, config, db))]
 async fn try_jwt_session_auth(
     parts: &axum::http::request::Parts,
     config: &crate::config::Config,
     db: &PgPool,
-) -> Option<Result<CurrentUser>> {
+) -> Option<Result<AuthSuccess>> {
     let cookie_header = parts.headers.get(axum::http::header::COOKIE)?;
 
     let cookie_str = match cookie_header.to_str() {
@@ -67,18 +71,23 @@ async fn try_jwt_session_auth(
                 Err(e) => return Some(Err(Error::Database(e))),
             };
 
-            return Some(Ok(CurrentUser {
-                id: user.id,
-                username: user.username,
-                email: user.email,
-                is_admin: user.is_admin,
-                roles: user.roles,
-                display_name: user.display_name,
-                avatar_url: user.avatar_url,
-                payment_provider_id: user.payment_provider_id,
-                organizations: vec![],
-                active_organization: None,
-            }));
+            let last_login = user.last_login;
+            return Some(Ok((
+                CurrentUser {
+                    id: user.id,
+                    username: user.username,
+                    email: user.email,
+                    is_admin: user.is_admin,
+                    roles: user.roles,
+                    display_name: user.display_name,
+                    avatar_url: user.avatar_url,
+                    payment_provider_id: user.payment_provider_id,
+                    organizations: vec![],
+                    active_organization: None,
+                    api_key_id: None,
+                },
+                last_login,
+            )));
         }
     }
     None
@@ -87,14 +96,14 @@ async fn try_jwt_session_auth(
 /// Extract user from proxy header if present and valid
 /// Returns:
 /// - None: No proxy header present
-/// - Some(Ok(user)): Valid proxy header found and user authenticated
+/// - Some(Ok((user, last_login))): Valid proxy header found and user authenticated
 /// - Some(Err(error)): Proxy header present but user lookup/creation failed
 #[instrument(skip(parts, state), level = "TRACE")]
 async fn try_proxy_header_auth<P: sqlx_pool_router::PoolProvider + Clone + Send + Sync + 'static>(
     parts: &axum::http::request::Parts,
     state: &crate::AppState<P>,
-) -> Option<Result<CurrentUser>> {
-    let config = &state.config;
+) -> Option<Result<AuthSuccess>> {
+    let config = state.current_config();
     let db: &PgPool = state.db.write();
     tracing::trace!("Trying proxy header auth, config: {:?}", config.auth.proxy_header);
     // Extract external_user_id from header_name (required)
@@ -151,7 +160,7 @@ async fn try_proxy_header_auth<P: sqlx_pool_router::PoolProvider + Clone + Send 
         Err(e) => return Some(Err(DbError::from(e).into())),
     };
     let mut user_repo = Users::new(&mut tx);
-    let mut should_create_sample_files = false;
+    let mut is_new_user = false;
 
     // Get or create user with group sync (only if auto_create is enabled)
     let user_result = if config.auth.proxy_header.auto_create_users {
@@ -162,7 +171,7 @@ async fn try_proxy_header_auth<P: sqlx_pool_router::PoolProvider + Clone + Send 
             Ok((user, was_created)) => {
                 // Grant initial credits for newly created users
                 if was_created {
-                    should_create_sample_files = true;
+                    is_new_user = true;
                     let initial_credits = config.credits.initial_credits_for_standard_users;
                     if initial_credits > rust_decimal::Decimal::ZERO && user.roles.contains(&Role::StandardUser) {
                         use crate::db::handlers::credits::Credits;
@@ -179,20 +188,95 @@ async fn try_proxy_header_auth<P: sqlx_pool_router::PoolProvider + Clone + Send 
                             return Some(Err(Error::Database(e)));
                         }
                     }
+
+                    // Auto-org: join or create organization based on email domain
+                    if let Some(domain) = crate::auth::utils::email_domain(&user.email)
+                        && !crate::auth::utils::is_personal_email_domain(&domain)
+                    {
+                        use crate::db::handlers::Organizations;
+
+                        let mut org_repo = Organizations::new(&mut tx);
+                        match org_repo.find_by_domain(&domain).await {
+                            Ok(Some(org)) => {
+                                // Org exists. Whether that means anything happens here is
+                                // the organization's call, not ours.
+                                //
+                                // This used to call `add_member` directly, so anyone who
+                                // could receive mail at a company's domain landed inside
+                                // the organization that owns its billing account, with no
+                                // approval and no notice to either side. #1430 replaced
+                                // that with an automatic join request — which fixed the
+                                // silent membership but kept the silence: a request the
+                                // user never knowingly made, sitting on a queue they
+                                // couldn't read.
+                                //
+                                // Now signup does one of exactly two things:
+                                //
+                                //   auto-join ON  — the organization has said in advance
+                                //     that everyone at its domain belongs, so admit them
+                                //     as a member. Deliberate, and revocable by the org.
+                                //
+                                //   auto-join OFF — do nothing at all. The domain match
+                                //     is surfaced to the user in onboarding
+                                //     (`/users/{id}/onboarding-context`) and *they* decide
+                                //     whether to ask. Filing a request on their behalf,
+                                //     however well-meant, is still acting without them.
+                                match org_repo.auto_join_enabled(org.id).await {
+                                    Ok(true) => {
+                                        if let Err(e) = org_repo.add_member(org.id, user.id, "member").await {
+                                            tracing::warn!("Failed to auto-join user into org for domain {domain}: {e}");
+                                        }
+                                    }
+                                    Ok(false) => {
+                                        tracing::debug!(
+                                            "Organization claims domain {domain} but auto-join is off; leaving the choice to the user"
+                                        );
+                                    }
+                                    Err(e) => {
+                                        // Fail closed: an unreadable setting must not be
+                                        // treated as consent to admit a stranger.
+                                        tracing::warn!("Failed to read auto-join setting for org on domain {domain}: {e}");
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                // Nobody has claimed this domain yet, so there is nothing
+                                // to join and we deliberately don't invent one.
+                                //
+                                // Signing up used to auto-create an organization named
+                                // after the domain, which made the first person through
+                                // the door its owner by accident - typically whichever
+                                // engineer tried the product first, not whoever should
+                                // hold the billing account. The user starts in Personal
+                                // context and claims the domain if and when they create
+                                // a workspace, which is where the name is chosen and the
+                                // ownership is deliberate.
+                                tracing::debug!("No organization claims domain {domain}; leaving user in personal context");
+                            }
+                            Err(e) => {
+                                tracing::warn!("Failed to look up org by domain {domain}: {e}");
+                            }
+                        }
+                    }
                 }
 
-                Some(CurrentUser {
-                    id: user.id,
-                    username: user.username,
-                    email: user.email,
-                    is_admin: user.is_admin,
-                    roles: user.roles,
-                    display_name: user.display_name,
-                    avatar_url: user.avatar_url,
-                    payment_provider_id: user.payment_provider_id,
-                    organizations: vec![],
-                    active_organization: None,
-                })
+                let last_login = user.last_login;
+                Some((
+                    CurrentUser {
+                        id: user.id,
+                        username: user.username,
+                        email: user.email,
+                        is_admin: user.is_admin,
+                        roles: user.roles,
+                        display_name: user.display_name,
+                        avatar_url: user.avatar_url,
+                        payment_provider_id: user.payment_provider_id,
+                        organizations: vec![],
+                        active_organization: None,
+                        api_key_id: None,
+                    },
+                    last_login,
+                ))
             }
             Err(e) => return Some(Err(Error::Database(e))),
         }
@@ -202,18 +286,23 @@ async fn try_proxy_header_auth<P: sqlx_pool_router::PoolProvider + Clone + Send 
         match user_repo.get_user_by_external_user_id(external_user_id).await {
             Ok(Some(user)) => {
                 debug!("Found existing user");
-                Some(CurrentUser {
-                    id: user.id,
-                    username: user.username,
-                    email: user.email,
-                    is_admin: user.is_admin,
-                    roles: user.roles,
-                    display_name: user.display_name,
-                    avatar_url: user.avatar_url,
-                    payment_provider_id: user.payment_provider_id,
-                    organizations: vec![],
-                    active_organization: None,
-                })
+                let last_login = user.last_login;
+                Some((
+                    CurrentUser {
+                        id: user.id,
+                        username: user.username,
+                        email: user.email,
+                        is_admin: user.is_admin,
+                        roles: user.roles,
+                        display_name: user.display_name,
+                        avatar_url: user.avatar_url,
+                        payment_provider_id: user.payment_provider_id,
+                        organizations: vec![],
+                        active_organization: None,
+                        api_key_id: None,
+                    },
+                    last_login,
+                ))
             }
             Ok(None) => {
                 debug!("User not found and auto-create disabled");
@@ -229,11 +318,14 @@ async fn try_proxy_header_auth<P: sqlx_pool_router::PoolProvider + Clone + Send 
         Err(e) => return Some(Err(DbError::from(e).into())),
     }
 
+    // user.created webhook deliveries are created by the notification poller
+    // via PG LISTEN/NOTIFY on the users table.
+
     // Create sample files after commit so the user and API keys are persisted
-    if should_create_sample_files
+    if is_new_user
         && config.sample_files.enabled
         && config.batches.enabled
-        && let Some(ref user) = user_result
+        && let Some((ref user, _)) = user_result
     {
         let state_clone = state.clone();
         let user_id = user.id;
@@ -250,10 +342,10 @@ async fn try_proxy_header_auth<P: sqlx_pool_router::PoolProvider + Clone + Send 
 /// Extract user from API key in Authorization header if present and valid
 /// Returns:
 /// - None: No Authorization header or not a Bearer token
-/// - Some(Ok(user)): Valid API key found and user authenticated
+/// - Some(Ok((user, last_login))): Valid API key found and user authenticated
 /// - Some(Err(error)): Bearer token present but invalid or insufficient permissions
 #[instrument(skip(parts, db))]
-async fn try_api_key_auth(parts: &axum::http::request::Parts, db: &PgPool) -> Option<Result<CurrentUser>> {
+async fn try_api_key_auth(parts: &axum::http::request::Parts, db: &PgPool) -> Option<Result<AuthSuccess>> {
     // Extract Authorization header
     let auth_header = match parts.headers.get(axum::http::header::AUTHORIZATION) {
         Some(header) => header,
@@ -280,11 +372,15 @@ async fn try_api_key_auth(parts: &axum::http::request::Parts, db: &PgPool) -> Op
         Ok(conn) => conn,
         Err(e) => return Some(Err(DbError::from(e).into())),
     };
+    // Join on created_by so CurrentUser always represents the actual human.
+    // user_id may be an org (for org-scoped keys) — we only use it for active_organization.
     let api_key_result = match sqlx::query!(
         r#"
-        SELECT ak.user_id, ak.purpose, u.username, u.email, u.is_admin, u.display_name, u.avatar_url, u.payment_provider_id
+        SELECT ak.id AS api_key_id, ak.user_id, ak.created_by, ak.purpose,
+               u.username, u.email, u.is_admin, u.display_name, u.avatar_url,
+               u.payment_provider_id, u.last_login
         FROM api_keys ak
-        INNER JOIN users u ON ak.user_id = u.id
+        INNER JOIN users u ON ak.created_by = u.id
         WHERE ak.secret = $1 AND ak.is_deleted = false
         "#,
         api_key
@@ -316,12 +412,21 @@ async fn try_api_key_auth(parts: &axum::http::request::Parts, db: &PgPool) -> Op
 
     // Validate purpose for the endpoint
     debug!(path, purpose = purpose_str.as_str(), "API key purpose check");
-    let is_valid = if path.starts_with("/admin/api/") {
-        // Platform endpoints require platform keys
+    let is_valid = if matches!(path, "/admin/openapi.json" | "/admin/docs" | "/ai/openapi.json" | "/ai/docs") {
+        // OpenAPI spec / docs routes accept any key purpose so platform-key
+        // holders can read the AI spec and inference-key holders can be
+        // properly rejected (with a permission error from the handler's
+        // RequiresPermission gate) when they probe the Admin spec. The
+        // admin routes are additionally gated to admin/PlatformManager in
+        // the handler itself.
+        true
+    } else if path.starts_with("/admin/") {
+        // All other /admin/* endpoints (management API + future admin
+        // routes) require platform keys.
         purpose_str == "platform"
     } else if path.starts_with("/ai/") {
         // AI inference endpoints accept any inference-type key
-        matches!(purpose_str.as_str(), "realtime" | "batch" | "playground")
+        crate::db::models::api_keys::is_inference_purpose(purpose_str)
     } else {
         // For other paths, allow any purpose
         true
@@ -335,14 +440,14 @@ async fn try_api_key_auth(parts: &axum::http::request::Parts, db: &PgPool) -> Op
         }));
     }
 
-    // Get user roles
+    // Get the creator's roles (not the org's)
     let roles = match sqlx::query_scalar!(
         r#"
         SELECT role as "role!: Role"
         FROM user_roles
         WHERE user_id = $1
         "#,
-        api_key_data.user_id
+        api_key_data.created_by
     )
     .fetch_all(&mut *conn)
     .await
@@ -351,18 +456,33 @@ async fn try_api_key_auth(parts: &axum::http::request::Parts, db: &PgPool) -> Op
         Err(e) => return Some(Err(DbError::from(e).into())),
     };
 
-    Some(Ok(CurrentUser {
-        id: api_key_data.user_id,
-        username: api_key_data.username,
-        email: api_key_data.email,
-        is_admin: api_key_data.is_admin,
-        roles,
-        display_name: api_key_data.display_name,
-        avatar_url: api_key_data.avatar_url,
-        payment_provider_id: api_key_data.payment_provider_id,
-        organizations: vec![],
-        active_organization: None,
-    }))
+    // For org-scoped keys (created_by != user_id), user_id is the org.
+    // For personal keys, created_by == user_id so no org context.
+    let active_organization = if api_key_data.created_by != api_key_data.user_id {
+        Some(api_key_data.user_id)
+    } else {
+        None
+    };
+
+    Some(Ok((
+        CurrentUser {
+            id: api_key_data.created_by,
+            username: api_key_data.username,
+            email: api_key_data.email,
+            is_admin: api_key_data.is_admin,
+            roles,
+            display_name: api_key_data.display_name,
+            avatar_url: api_key_data.avatar_url,
+            payment_provider_id: api_key_data.payment_provider_id,
+            organizations: vec![],
+            active_organization,
+            api_key_id: Some(api_key_data.api_key_id),
+            // API-key-derived current users don't expose the opt-in
+            // flag — it's surfaced by the dashboard session path that
+            // hits Users::get_by_id (which carries the real value).
+        },
+        api_key_data.last_login,
+    )))
 }
 
 /// Extractor that checks if the request contains an API key in the Authorization header.
@@ -407,6 +527,16 @@ async fn populate_org_context(user: &mut CurrentUser, parts: &Parts, db: &PgPool
 
     let mut org_repo = crate::db::handlers::Organizations::new(&mut conn);
 
+    // One query for the additive 'manage_keys' grants across all memberships;
+    // owners/admins hold the capability implicitly.
+    let manage_keys_orgs = match org_repo.user_manage_keys_org_ids(user.id).await {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to load manage_keys org roles");
+            return;
+        }
+    };
+
     // Get the user's organization memberships
     match org_repo.list_user_organizations(user.id).await {
         Ok(memberships) => {
@@ -414,6 +544,7 @@ async fn populate_org_context(user: &mut CurrentUser, parts: &Parts, db: &PgPool
                 .into_iter()
                 .map(|m| crate::api::models::users::UserOrganizationContext {
                     id: m.organization_id,
+                    can_manage_keys: matches!(m.role.as_str(), "owner" | "admin") || manage_keys_orgs.contains(&m.organization_id),
                     name: String::new(), // Will be populated below
                     role: m.role,
                 })
@@ -481,15 +612,34 @@ async fn populate_org_context(user: &mut CurrentUser, parts: &Parts, db: &PgPool
     }
 }
 
+/// Spawn a background task to update `last_login` if it is null or older than 5 minutes.
+fn maybe_update_last_login(user_id: crate::types::UserId, last_login: Option<DateTime<Utc>>, db: &PgPool) {
+    let should_update = match last_login {
+        None => true,
+        Some(ts) => Utc::now() - ts > chrono::Duration::minutes(5),
+    };
+    if should_update {
+        let pool = db.clone();
+        tokio::spawn(async move {
+            if let Err(e) = sqlx::query!("UPDATE users SET last_login = NOW() WHERE id = $1", user_id)
+                .execute(&pool)
+                .await
+            {
+                tracing::warn!(user_id = %user_id, error = %e, "Failed to update last_login");
+            }
+        });
+    }
+}
+
 impl<P: sqlx_pool_router::PoolProvider + Clone + Send + Sync> FromRequestParts<crate::AppState<P>> for CurrentUser {
     type Rejection = Error;
 
     #[instrument(skip(parts, state))]
     async fn from_request_parts(parts: &mut Parts, state: &crate::AppState<P>) -> Result<Self> {
         // Try all authentication methods and accumulate results
-        // Each method returns Option<Result<CurrentUser>>:
+        // Each method returns Option<Result<AuthSuccess>>:
         // - None means the auth method is not applicable (no credentials present)
-        // - Some(Ok(user)) means successful authentication
+        // - Some(Ok((user, last_login))) means successful authentication
         // - Some(Err(error)) means auth credentials were present but invalid
         //
         // Strategy: Try ALL methods and return the first successful one.
@@ -501,10 +651,11 @@ impl<P: sqlx_pool_router::PoolProvider + Clone + Send + Sync> FromRequestParts<c
 
         // Try API key authentication first (most specific)
         match try_api_key_auth(parts, state.db.read()).await {
-            Some(Ok(mut user)) => {
+            Some(Ok((mut user, last_login))) => {
                 debug!("Authentication successful via API key");
                 trace!("Authenticated user: {}", user.id);
                 populate_org_context(&mut user, parts, state.db.read()).await;
+                maybe_update_last_login(user.id, last_login, state.db.write());
                 return Ok(user);
             }
             Some(Err(e)) => {
@@ -518,12 +669,14 @@ impl<P: sqlx_pool_router::PoolProvider + Clone + Send + Sync> FromRequestParts<c
         }
 
         // Native authentication (JWT sessions)
-        if state.config.auth.native.enabled {
-            match try_jwt_session_auth(parts, &state.config, state.db.read()).await {
-                Some(Ok(mut user)) => {
+        let config = state.current_config();
+        if config.auth.native.enabled {
+            match try_jwt_session_auth(parts, &config, state.db.read()).await {
+                Some(Ok((mut user, last_login))) => {
                     debug!("Authentication successful via JWT session");
                     trace!("Authenticated user: {}", user.id);
                     populate_org_context(&mut user, parts, state.db.read()).await;
+                    maybe_update_last_login(user.id, last_login, state.db.write());
                     return Ok(user);
                 }
                 Some(Err(e)) => {
@@ -538,12 +691,13 @@ impl<P: sqlx_pool_router::PoolProvider + Clone + Send + Sync> FromRequestParts<c
         }
 
         // Fall back to proxy header authentication
-        if state.config.auth.proxy_header.enabled {
+        if config.auth.proxy_header.enabled {
             match try_proxy_header_auth(parts, state).await {
-                Some(Ok(mut user)) => {
+                Some(Ok((mut user, last_login))) => {
                     debug!("Authentication successful via proxy header");
                     trace!("Authenticated user: {}", user.id);
                     populate_org_context(&mut user, parts, state.db.read()).await;
+                    maybe_update_last_login(user.id, last_login, state.db.write());
                     return Ok(user);
                 }
                 Some(Err(e)) => {
@@ -577,7 +731,7 @@ mod tests {
             transactions::TransactionFilters,
             users::{CurrentUser, Role},
         },
-        db::handlers::{Users, repository::Repository},
+        db::handlers::{Organizations, Users, repository::Repository},
         errors::Error,
         test::utils::create_test_config,
         test::utils::require_admin,
@@ -641,23 +795,15 @@ mod tests {
         assert_eq!(current_user.email, new_email);
         assert_eq!(current_user.username, new_external_id); // Username is set to external_user_id for uniqueness
         assert!(current_user.roles.contains(&Role::StandardUser));
-        assert!(current_user.display_name.is_some(), "Display name should be auto-generated");
+        // Display name defaults to the email prefix (the part before @)
+        assert_eq!(current_user.display_name.as_deref(), Some("newuser"));
 
         // Verify user was actually created in database with display name
         let created_user = users_repo.get_user_by_email(new_email).await.unwrap();
         assert!(created_user.is_some());
         let db_user = created_user.unwrap();
         assert_eq!(db_user.auth_source, "proxy-header");
-        assert!(db_user.display_name.is_some(), "Database user should have display name");
-
-        // Verify display name format (should match pattern: "{adjective} {noun} {4-digit number}")
-        let display_name = db_user.display_name.unwrap();
-        let parts: Vec<&str> = display_name.split_whitespace().collect();
-        assert_eq!(parts.len(), 3, "Display name should have 3 parts");
-        assert!(
-            parts[2].len() == 4 && parts[2].parse::<u32>().is_ok(),
-            "Third part should be a 4-digit number"
-        );
+        assert_eq!(db_user.display_name.as_deref(), Some("newuser"));
     }
 
     #[sqlx::test]
@@ -1115,6 +1261,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         };
 
         let result = require_admin(admin_user);
@@ -1132,6 +1279,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         };
 
         let result = require_admin(regular_user);
@@ -1162,6 +1310,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         };
         let jwt_token = session::create_session_token(&current_user, &config).unwrap();
 
@@ -1194,6 +1343,7 @@ mod tests {
             auto_topup_amount: None,
             auto_topup_threshold: None,
             auto_topup_monthly_limit: None,
+            zero_data_retention: None,
         };
         users_repo.update(user.id, &update).await.unwrap();
 
@@ -1233,6 +1383,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         };
         let jwt_token = session::create_session_token(&current_user, &config).unwrap();
 
@@ -1397,13 +1548,19 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "test-org-header".to_string(),
-                email: "org@example.com".to_string(),
-                display_name: Some("Test Org".to_string()),
-                avatar_url: None,
-                created_by: test_user.id,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "test-org-header".to_string(),
+                    email: "org@example.com".to_string(),
+                    display_name: Some("Test Org".to_string()),
+                    avatar_url: None,
+                    created_by: test_user.id,
+                },
+                &[
+                    crate::api::models::users::Role::StandardUser,
+                    crate::api::models::users::Role::BatchAPIUser,
+                ],
+            )
             .await
             .unwrap();
         drop(conn);
@@ -1468,13 +1625,19 @@ mod tests {
         // Create an org (user is a member)
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
-        orgs.create(&OrganizationCreateDBRequest {
-            name: "test-org-no-header".to_string(),
-            email: "org@example.com".to_string(),
-            display_name: None,
-            avatar_url: None,
-            created_by: test_user.id,
-        })
+        orgs.create(
+            &OrganizationCreateDBRequest {
+                name: "test-org-no-header".to_string(),
+                email: "org@example.com".to_string(),
+                display_name: None,
+                avatar_url: None,
+                created_by: test_user.id,
+            },
+            &[
+                crate::api::models::users::Role::StandardUser,
+                crate::api::models::users::Role::BatchAPIUser,
+            ],
+        )
         .await
         .unwrap();
         drop(conn);
@@ -1522,5 +1685,292 @@ mod tests {
         let current_user = result.unwrap();
         // Should silently ignore the malformed header
         assert_eq!(current_user.active_organization, None);
+    }
+
+    #[sqlx::test]
+    async fn test_last_login_updated_on_first_auth(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.proxy_header.enabled = true;
+        config.auth.proxy_header.auto_create_users = true;
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool.clone(), config).await;
+
+        let email = "new-last-login@example.com";
+        let external_id = "auth0|lastlogin123";
+
+        // First auth creates the user — last_login should be null initially
+        let mut parts = create_test_parts_with_auth(external_id, email);
+        let user = CurrentUser::from_request_parts(&mut parts, &state).await.unwrap();
+
+        // Verify last_login was null at creation
+        let row = sqlx::query!("SELECT last_login, created_at FROM users WHERE id = $1", user.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            row.last_login.is_none() || {
+                // Background task may have already completed — if so, it should
+                // be within a few seconds of created_at
+                let ll = row.last_login.unwrap();
+                (ll - row.created_at).num_seconds().abs() < 10
+            },
+            "On first auth, last_login should be null or just set by background task"
+        );
+
+        // Poll until the background task updates last_login
+        let mut last_login = None;
+        for _ in 0..50 {
+            let row = sqlx::query!("SELECT last_login FROM users WHERE id = $1", user.id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+            if row.last_login.is_some() {
+                last_login = row.last_login;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(last_login.is_some(), "Background task should have set last_login");
+    }
+
+    #[sqlx::test]
+    async fn test_last_login_not_updated_when_recent(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.proxy_header.enabled = true;
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool.clone(), config).await;
+
+        let test_user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        let external_user_id = test_user.external_user_id.as_ref().unwrap();
+
+        // Set last_login to 1 minute ago (within the 5-minute threshold)
+        let recent = chrono::Utc::now() - chrono::Duration::minutes(1);
+        sqlx::query!("UPDATE users SET last_login = $1 WHERE id = $2", recent, test_user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // Authenticate — should NOT update last_login since it's recent
+        let mut parts = create_test_parts_with_auth(external_user_id, &test_user.email);
+        let _ = CurrentUser::from_request_parts(&mut parts, &state).await.unwrap();
+
+        // Give the background task a chance to run (it shouldn't)
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let row = sqlx::query!("SELECT last_login FROM users WHERE id = $1", test_user.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let actual = row.last_login.unwrap();
+        let diff = (actual - recent).num_seconds().abs();
+        assert!(diff < 2, "last_login should not have been updated (diff: {diff}s)");
+    }
+
+    // ── Auto-org on SSO signup ──────────────────────────────────────────
+
+    /// Signing up no longer conjures an organization.
+    ///
+    /// It used to create one named after the email domain, which made whoever
+    /// tried the product first its owner by accident - typically an engineer
+    /// evaluating it, not whoever should hold the billing account. The user
+    /// now starts in Personal context and claims the domain deliberately, by
+    /// creating a workspace.
+    #[sqlx::test]
+    async fn test_proxy_header_signup_does_not_create_an_org(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.proxy_header.enabled = true;
+        config.auth.proxy_header.auto_create_users = true;
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool.clone(), config).await;
+
+        let mut parts = create_test_parts_with_auth("auth0|alice-acme", "alice@acme.com");
+        let current_user = CurrentUser::from_request_parts(&mut parts, &state).await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut org_repo = Organizations::new(&mut conn);
+        assert!(
+            org_repo.find_by_domain("acme.com").await.unwrap().is_none(),
+            "signup must not claim the domain on the user's behalf"
+        );
+        assert!(
+            org_repo.list_user_organizations(current_user.id).await.unwrap().is_empty(),
+            "the user starts in personal context"
+        );
+    }
+
+    /// Claim a domain the way creating a workspace does: an organization whose
+    /// username is the domain, owned by `owner`.
+    async fn claim_domain(pool: &PgPool, domain: &str, owner: crate::types::UserId) -> crate::types::UserId {
+        let mut conn = pool.acquire().await.unwrap();
+        let org = Organizations::new(&mut conn)
+            .create(
+                &crate::db::models::organizations::OrganizationCreateDBRequest {
+                    name: domain.to_string(),
+                    email: format!("billing@{domain}"),
+                    display_name: Some(domain.to_string()),
+                    avatar_url: None,
+                    created_by: owner,
+                },
+                &[crate::api::models::users::Role::StandardUser],
+            )
+            .await
+            .unwrap();
+        org.id
+    }
+
+    #[sqlx::test]
+    /// Sharing an email domain gets you nothing at all, by default.
+    ///
+    /// This has now been wrong in two different directions. It used to add the
+    /// second user straight in as a member: anyone who could receive mail at a
+    /// company's domain landed inside the organization that owns its billing
+    /// account, with nobody asked and nobody told. #1430 replaced that with an
+    /// automatic join request, which stopped the silent membership but still
+    /// acted for the user — a request they never made, on a queue they could
+    /// not read.
+    ///
+    /// The default is now to do nothing and let them decide. The absence of
+    /// the request is the assertion that matters here; offering the choice is
+    /// the onboarding-context endpoint's job.
+    async fn test_proxy_header_signup_leaves_domain_match_to_the_user(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.proxy_header.enabled = true;
+        config.auth.proxy_header.auto_create_users = true;
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool.clone(), config).await;
+
+        // Someone has already claimed the domain by creating a workspace.
+        let mut parts1 = create_test_parts_with_auth("auth0|first", "first@widgets.io");
+        let first = CurrentUser::from_request_parts(&mut parts1, &state).await.unwrap();
+        claim_domain(&pool, "widgets.io", first.id).await;
+
+        let mut parts2 = create_test_parts_with_auth("auth0|second", "second@widgets.io");
+        let second = CurrentUser::from_request_parts(&mut parts2, &state).await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut org_repo = Organizations::new(&mut conn);
+        let org = org_repo.find_by_domain("widgets.io").await.unwrap().unwrap();
+
+        assert_eq!(
+            org_repo.get_user_org_role(first.id, org.id).await.unwrap(),
+            Some("owner".to_string())
+        );
+
+        // Not a member - `get_user_org_role` only counts active memberships.
+        assert_eq!(
+            org_repo.get_user_org_role(second.id, org.id).await.unwrap(),
+            None,
+            "sharing a domain must not grant membership"
+        );
+
+        // And not queued either: nothing was filed on their behalf.
+        assert!(
+            org_repo.list_join_requests(org.id).await.unwrap().is_empty(),
+            "signup must not ask to join for the user"
+        );
+        assert!(
+            org_repo.list_user_join_requests(second.id).await.unwrap().is_empty(),
+            "the user has asked for nothing"
+        );
+
+        let members = org_repo.list_members(org.id).await.unwrap();
+        assert_eq!(members.len(), 1, "only the owner is a member");
+        assert_eq!(members[0].user_id, Some(first.id));
+    }
+
+    #[sqlx::test]
+    /// With auto-join on, the same signup lands inside the organization.
+    ///
+    /// The old behaviour, back as a choice the organization makes for itself
+    /// rather than a rule imposed on everyone. The pairing with the test above
+    /// is the point: identical signup, opposite outcome, and the only
+    /// difference is the setting.
+    async fn test_proxy_header_signup_auto_joins_when_organization_opted_in(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.proxy_header.enabled = true;
+        config.auth.proxy_header.auto_create_users = true;
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool.clone(), config).await;
+
+        let mut parts1 = create_test_parts_with_auth("auth0|first", "first@widgets.io");
+        let first = CurrentUser::from_request_parts(&mut parts1, &state).await.unwrap();
+        let org_id = claim_domain(&pool, "widgets.io", first.id).await;
+
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            let mut org_repo = Organizations::new(&mut conn);
+            assert!(
+                !org_repo.auto_join_enabled(org_id).await.unwrap(),
+                "a new workspace must not admit its domain until asked to"
+            );
+            assert!(org_repo.set_auto_join_enabled(org_id, true).await.unwrap());
+        }
+
+        let mut parts2 = create_test_parts_with_auth("auth0|second", "second@widgets.io");
+        let second = CurrentUser::from_request_parts(&mut parts2, &state).await.unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut org_repo = Organizations::new(&mut conn);
+        assert_eq!(
+            org_repo.get_user_org_role(second.id, org_id).await.unwrap(),
+            Some("member".to_string()),
+            "auto-join admits as a plain member, never an admin"
+        );
+        assert!(
+            org_repo.list_join_requests(org_id).await.unwrap().is_empty(),
+            "there is nobody left to ask once the org has said yes in advance"
+        );
+    }
+
+    /// Logging in repeatedly must not pile up duplicate memberships.
+    ///
+    /// Only the first login runs the domain match at all, but the unique
+    /// constraint is what makes that safe to get wrong, so pin the outcome.
+    #[sqlx::test]
+    async fn test_proxy_header_repeat_login_does_not_duplicate_auto_join(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.proxy_header.enabled = true;
+        config.auth.proxy_header.auto_create_users = true;
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool.clone(), config).await;
+
+        let mut owner_parts = create_test_parts_with_auth("auth0|owner", "owner@widgets.io");
+        let owner = CurrentUser::from_request_parts(&mut owner_parts, &state).await.unwrap();
+        let org_id = claim_domain(&pool, "widgets.io", owner.id).await;
+        {
+            let mut conn = pool.acquire().await.unwrap();
+            Organizations::new(&mut conn).set_auto_join_enabled(org_id, true).await.unwrap();
+        }
+
+        for i in 0..3 {
+            let mut parts = create_test_parts_with_auth("auth0|joiner", "joiner@widgets.io");
+            CurrentUser::from_request_parts(&mut parts, &state)
+                .await
+                .unwrap_or_else(|_| panic!("login {i} should succeed"));
+        }
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut org_repo = Organizations::new(&mut conn);
+        let members = org_repo.list_members(org_id).await.unwrap();
+        assert_eq!(members.len(), 2, "the owner and the joiner, once each");
+    }
+
+    #[sqlx::test]
+    async fn test_proxy_header_signup_skips_personal_email(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.proxy_header.enabled = true;
+        config.auth.proxy_header.auto_create_users = true;
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool.clone(), config).await;
+
+        let mut parts = create_test_parts_with_auth("auth0|gmail-user", "someone@gmail.com");
+        let result = CurrentUser::from_request_parts(&mut parts, &state).await;
+        assert!(result.is_ok());
+
+        // No org should have been created for gmail.com
+        let mut conn = pool.acquire().await.unwrap();
+        let mut org_repo = Organizations::new(&mut conn);
+        let org = org_repo.find_by_domain("gmail.com").await.unwrap();
+        assert!(org.is_none(), "Should not create org for personal email domain");
     }
 }

@@ -5,9 +5,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { Batches } from "./Batches";
 import * as hooks from "../../../../api/control-layer/hooks";
+import { useOrganizationContext } from "../../../../contexts/organization/useOrganizationContext";
 
 // Mock the hooks
 vi.mock("../../../../api/control-layer/hooks", () => ({
+  useConfig: vi.fn(),
   useFiles: vi.fn(),
   useBatches: vi.fn(),
   useDeleteFile: vi.fn(),
@@ -26,6 +28,14 @@ vi.mock("../../../../api/control-layer/hooks", () => ({
     data: { roles: ["PlatformManager"] },
     isLoading: false,
   })),
+  useOrganizationMembers: vi.fn(() => ({
+    data: [],
+    isLoading: false,
+  })),
+  useUsers: vi.fn(() => ({
+    data: { data: [], total_count: 0 },
+    isLoading: false,
+  })),
 }));
 
 // Mock authorization hook
@@ -36,6 +46,16 @@ vi.mock("../../../../utils/authorization", () => ({
     hasPermission: () => true,
     canAccessRoute: () => true,
     getFirstAccessibleRoute: () => "/batches",
+  })),
+}));
+
+// Mock organization context
+vi.mock("../../../../contexts/organization/useOrganizationContext", () => ({
+  useOrganizationContext: vi.fn(() => ({
+    activeOrganizationId: null,
+    activeOrganization: null,
+    isOrgContext: false,
+    setActiveOrganization: vi.fn(),
   })),
 }));
 
@@ -73,6 +93,10 @@ vi.mock("../../../modals/DownloadFileModal", () => ({
     isOpen ? (
       <div data-testid="download-file-modal">Download File Modal</div>
     ) : null,
+}));
+
+vi.mock("../../../modals", () => ({
+  ApiExamples: () => null,
 }));
 
 // Mock sonner toast
@@ -189,6 +213,16 @@ describe("Batches", () => {
     vi.clearAllMocks();
 
     // Default mock implementations
+    vi.mocked(hooks.useConfig).mockReturnValue({
+      data: {
+        batches: {
+          allowed_completion_windows: ["24h", "1h"],
+          async_requests: { enabled: true, completion_window: "1h" },
+        },
+      },
+      isLoading: false,
+    } as any);
+
     // Mock useFiles to handle multiple calls with different parameters
     vi.mocked(hooks.useFiles).mockImplementation((params?: any) => {
       // All files query (no limit, for batch file lookups)
@@ -242,8 +276,10 @@ describe("Batches", () => {
         wrapper: createWrapper(),
       });
 
-      // On batches tab by default, title should be "Batch Requests"
-      expect(within(container).getByText("Batch Requests")).toBeInTheDocument();
+      // On batches tab by default, title should be "Batches"
+      expect(
+        within(container).getByRole("heading", { level: 1, name: "Batches" }),
+      ).toBeInTheDocument();
       expect(
         within(container).getByText("Create and manage batch requests"),
       ).toBeInTheDocument();
@@ -297,6 +333,7 @@ describe("Batches", () => {
       expect(useBatchesSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           include: "analytics",
+          completion_window: "24h,background",
         }),
       );
     });
@@ -550,6 +587,24 @@ describe("Batches", () => {
       // Check for in_progress status
       expect(within(container).getByText(/in progress/i)).toBeInTheDocument();
     });
+
+    it("should hide the Completion Window column by default", async () => {
+      const user = userEvent.setup();
+      const { container } = render(<Batches {...defaultProps} />, {
+        wrapper: createWrapper(),
+      });
+
+      await user.click(
+        within(container).getByRole("tab", { name: /batches/i }),
+      );
+
+      // No column header with that label should be rendered
+      expect(
+        within(container).queryByRole("columnheader", {
+          name: /completion window/i,
+        }),
+      ).not.toBeInTheDocument();
+    });
   });
 
   describe("Tab Switching", () => {
@@ -654,6 +709,141 @@ describe("Batches", () => {
       expect(
         within(container).getByRole("button", { name: /create batch/i }),
       ).toBeEnabled();
+    });
+  });
+
+  describe("Filter persistence", () => {
+    it("seeds the batch search input from localStorage on mount", () => {
+      localStorage.setItem(
+        "filters:batches",
+        JSON.stringify({ batchSearch: "saved-query" }),
+      );
+
+      const { container } = render(<Batches {...defaultProps} />, {
+        wrapper: createWrapper(),
+      });
+
+      const batchSearch =
+        within(container).getByPlaceholderText(/search batches/i);
+      expect(batchSearch).toHaveValue("saved-query");
+    });
+
+    it("writes the batch search query to localStorage when the user types", async () => {
+      const user = userEvent.setup();
+      const { container } = render(<Batches {...defaultProps} />, {
+        wrapper: createWrapper(),
+      });
+
+      const batchSearch =
+        within(container).getByPlaceholderText(/search batches/i);
+      await user.type(batchSearch, "abc");
+
+      const stored = JSON.parse(
+        localStorage.getItem("filters:batches") || "{}",
+      );
+      expect(stored.batchSearch).toBe("abc");
+    });
+
+    it("removes a key from localStorage once the value matches the default", async () => {
+      const user = userEvent.setup();
+      const { container } = render(<Batches {...defaultProps} />, {
+        wrapper: createWrapper(),
+      });
+
+      const batchSearch =
+        within(container).getByPlaceholderText(/search batches/i);
+      await user.type(batchSearch, "x");
+      expect(
+        JSON.parse(localStorage.getItem("filters:batches") || "{}")
+          .batchSearch,
+      ).toBe("x");
+
+      await user.clear(batchSearch);
+      expect(localStorage.getItem("filters:batches")).toBeNull();
+    });
+
+    it("seeds a persisted member id and forwards it as member_id when the member resolves in memberList", () => {
+      vi.mocked(useOrganizationContext).mockReturnValue({
+        activeOrganizationId: "org-1",
+        activeOrganization: { id: "org-1", name: "Acme" } as any,
+        isOrgContext: true,
+        setActiveOrganization: vi.fn(),
+      });
+      vi.mocked(hooks.useOrganizationMembers).mockReturnValue({
+        data: [
+          {
+            status: "active",
+            user: { id: "user-1", email: "alice@acme.test" },
+          },
+        ],
+        isLoading: false,
+      } as any);
+
+      localStorage.setItem(
+        "filters:batches",
+        JSON.stringify({ member: "user-1" }),
+      );
+
+      render(<Batches {...defaultProps} />, { wrapper: createWrapper() });
+
+      const lastCall = vi.mocked(hooks.useBatches).mock.calls.at(-1)?.[0];
+      expect(lastCall?.member_id).toBe("user-1");
+    });
+
+    it("drops a persisted member_id when the id is not in the org's memberList (e.g. after switching orgs)", () => {
+      vi.mocked(useOrganizationContext).mockReturnValue({
+        activeOrganizationId: "org-2",
+        activeOrganization: { id: "org-2", name: "Other" } as any,
+        isOrgContext: true,
+        setActiveOrganization: vi.fn(),
+      });
+      // Memberlist for org-2 doesn't contain "user-1" (member of org-1).
+      vi.mocked(hooks.useOrganizationMembers).mockReturnValue({
+        data: [
+          {
+            status: "active",
+            user: { id: "user-9", email: "carol@other.test" },
+          },
+        ],
+        isLoading: false,
+      } as any);
+
+      localStorage.setItem(
+        "filters:batches",
+        JSON.stringify({ member: "user-1" }),
+      );
+
+      render(<Batches {...defaultProps} />, { wrapper: createWrapper() });
+
+      const lastCall = vi.mocked(hooks.useBatches).mock.calls.at(-1)?.[0];
+      expect(lastCall?.member_id).toBeUndefined();
+    });
+  });
+
+  describe("error state", () => {
+    it("renders a query failure as an error, not as 'No batches found'", async () => {
+      vi.mocked(hooks.useBatches).mockReturnValue({
+        data: undefined,
+        isLoading: false,
+        error: new Error(
+          "completion_window=background is only available to platform managers",
+        ),
+        refetch: vi.fn(),
+      } as any);
+
+      const { container } = render(<Batches {...defaultProps} />, {
+        wrapper: createWrapper(),
+      });
+
+      expect(
+        await within(container).findByText("Couldn't load batches"),
+      ).toBeInTheDocument();
+      expect(
+        within(container).getByText(/only available to platform managers/),
+      ).toBeInTheDocument();
+      expect(
+        within(container).queryByText("No batches found"),
+      ).not.toBeInTheDocument();
     });
   });
 });

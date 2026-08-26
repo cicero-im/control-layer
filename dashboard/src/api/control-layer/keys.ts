@@ -3,7 +3,7 @@ export const queryKeys = {
   // Users
   users: {
     all: ["users"] as const,
-    query: (options?: { include?: string; skip?: number; limit?: number }) =>
+    query: (options?: { include?: string; skip?: number; limit?: number; search?: string }) =>
       ["users", "query", options] as const,
     byId: (id: string, include?: string) =>
       ["users", "byId", id, include] as const,
@@ -16,15 +16,21 @@ export const queryKeys = {
       skip?: number;
       limit?: number;
       endpoint?: string;
+      group?: string;
       include?: string;
       accessible?: boolean;
       search?: string;
+      is_composite?: boolean;
+      sort?: string;
+      sort_direction?: string;
     }) => ["models", "query", options] as const,
     byId: (id: string, include?: string) =>
       ["models", "byId", id, include] as const,
     // Composite model components
     components: (modelId: string) =>
       ["models", "byId", modelId, "components"] as const,
+    cachePricing: (modelId: string) =>
+      ["models", "byId", modelId, "cachePricing"] as const,
     // Separate metrics query for lazy loading
     metrics: (options?: {
       skip?: number;
@@ -34,7 +40,16 @@ export const queryKeys = {
       search?: string;
       is_composite?: boolean;
       group?: string;
+      sort?: string;
+      sort_direction?: string;
     }) => ["models", "metrics", options] as const,
+  },
+
+  providerDisplayConfigs: {
+    all: ["providerDisplayConfigs"] as const,
+    query: () => ["providerDisplayConfigs", "query"] as const,
+    byKey: (providerKey: string) =>
+      ["providerDisplayConfigs", "byKey", providerKey] as const,
   },
 
   // Groups
@@ -87,7 +102,8 @@ export const queryKeys = {
   // Monitoring
   monitoring: {
     all: ["monitoring"] as const,
-    pendingRequestCounts: () => ["monitoring", "pendingRequestCounts"] as const,
+    pendingRequestCounts: (serviceTiers?: string) =>
+      ["monitoring", "pendingRequestCounts", serviceTiers ?? null] as const,
   },
 
   // Files
@@ -151,5 +167,18 @@ export const queryKeys = {
     byId: (id: string) => ["organizations", "byId", id] as const,
     members: (orgId: string) =>
       ["organizations", "members", orgId] as const,
+  },
+
+  // Connections
+  connections: {
+    all: ["connections"] as const,
+    list: (kind?: string) => ["connections", "list", kind] as const,
+    byId: (id: string) => ["connections", "byId", id] as const,
+    syncs: (connectionId: string) => ["connections", connectionId, "syncs"] as const,
+    sync: (connectionId: string, syncId: string) => ["connections", connectionId, "syncs", syncId] as const,
+    syncEntries: (connectionId: string, syncId: string) =>
+      ["connections", connectionId, "syncs", syncId, "entries"] as const,
+    files: (connectionId: string, options?: { search?: string; cursor?: string; limit?: number }) =>
+      ["connections", connectionId, "files", options] as const,
   },
 } as const;

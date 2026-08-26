@@ -4,19 +4,23 @@
 //!
 //! Repository methods are delegated to the fusillade/ crate.
 
+use crate::metrics::errors::component::BATCH_POPULATE;
 use sqlx_pool_router::PoolProvider;
 
-use super::sla_capacity::{check_sla_capacity, parse_window_to_seconds};
 use crate::AppState;
 use crate::api::models::batches::{
     BatchAnalytics, BatchErrors, BatchListResponse, BatchObjectType, BatchResponse, BatchResultsQuery, CreateBatchRequest,
     ListBatchesQuery, ListObjectType, RequestCounts, RetryRequestsRequest,
 };
-use crate::api::models::users::CurrentUser;
-use crate::auth::permissions::{RequiresPermission, can_read_all_resources, has_permission, operation, resource};
-use crate::db::handlers::{Credits, Users, repository::Repository};
+use crate::api::models::users::{CurrentUser, Role};
+use crate::auth::permissions::{
+    RequiresPermission, can_read_all_resources, can_run_background_inference, has_permission, operation, resolve_key_capabilities, resource,
+};
+use crate::db::handlers::deployments::BatchModelInfo;
+use crate::db::handlers::{BatchTemplates, Connections, Credits, Deployments, Users, api_keys::ApiKeys, repository::Repository};
+use crate::db::models::api_keys::ApiKeyPurpose;
 use crate::errors::{Error, Result};
-use crate::types::{Operation, Resource};
+use crate::types::{Operation, Permission, Resource};
 use axum::{
     Json,
     body::Body,
@@ -24,27 +28,261 @@ use axum::{
     http::StatusCode,
 };
 use bytes::Bytes;
-use chrono::{Duration, Utc};
 use fusillade::Storage;
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::pin::Pin;
 use uuid::Uuid;
 
-/// Check if the current user "owns" a batch, considering org context.
-/// Returns true if the batch creator matches the user's ID or their active organization.
-fn is_batch_owner(current_user: &CurrentUser, created_by: Option<&str>) -> bool {
-    let user_id = current_user.id.to_string();
-    if created_by == Some(user_id.as_str()) {
-        return true;
-    }
-    if let Some(org_id) = current_user.active_organization {
-        let org_id_str = org_id.to_string();
-        if created_by == Some(org_id_str.as_str()) {
-            return true;
+// ---------------------------------------------------------------------------
+// Background task: batch population
+// ---------------------------------------------------------------------------
+
+/// Input for the batch population background job.
+///
+/// After the handler creates a batch record and returns it to the client,
+/// this job copies templates into requests in the background.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CreateBatchInput {
+    pub batch_id: Uuid,
+    pub file_id: Uuid,
+}
+
+/// Build the underway job for batch population.
+pub async fn build_create_batch_job<P: sqlx_pool_router::PoolProvider + Clone + Send + Sync + 'static>(
+    pool: sqlx::PgPool,
+    state: crate::tasks::TaskState<P>,
+) -> anyhow::Result<underway::Job<CreateBatchInput, crate::tasks::TaskState<P>>> {
+    use underway::Job;
+    use underway::job::To;
+    use underway::task::Error as TaskError;
+
+    Job::<CreateBatchInput, _>::builder()
+        .state(state)
+        .step(|cx, input: CreateBatchInput| async move {
+            let batch_id = fusillade::BatchId(input.batch_id);
+
+            if let Err(e) = cx
+                .state
+                .request_manager
+                .populate_batch(batch_id, fusillade::FileId(input.file_id))
+                .await
+            {
+                return match &e {
+                    fusillade::FusilladeError::ValidationError(_) => {
+                        // Terminal populate failure (no-templates / file-deleted). Should be
+                        // impossible to reach - a validation gap - so it pages.
+                        crate::background_error!(
+                            BATCH_POPULATE, "populate_failed", Critical,
+                            batch_id = %input.batch_id,
+                            error = %e,
+                            "Failed to populate batch"
+                        );
+                        if let Err(mark_err) = cx.state.request_manager.mark_batch_failed(batch_id, &e.to_string()).await {
+                            tracing::error!(
+                                batch_id = %input.batch_id,
+                                error = %mark_err,
+                                "Failed to mark batch as failed after validation error"
+                            );
+                            Err(TaskError::Retryable(mark_err.to_string()))
+                        } else {
+                            Err(TaskError::Fatal(e.to_string()))
+                        }
+                    }
+                    _ => {
+                        // Transient DB/other error - the job retries; not a per-event page.
+                        crate::background_error!(
+                            BATCH_POPULATE, "db_error", Error,
+                            batch_id = %input.batch_id,
+                            error = %e,
+                            "Failed to populate batch, will retry"
+                        );
+                        Err(TaskError::Retryable(e.to_string()))
+                    }
+                };
+            }
+
+            tracing::info!(batch_id = %input.batch_id, "Batch populated");
+            To::done()
+        })
+        .name("create-batch")
+        .pool(pool)
+        .build()
+        .await
+        .map_err(Into::into)
+}
+
+// ---------------------------------------------------------------------------
+// Background task: cascade batch state to child requests
+// ---------------------------------------------------------------------------
+
+/// Target state for cascading to child requests. Local mirror of
+/// `fusillade::CascadeTargetState` with serde support for underway
+/// JSON serialization.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CascadeTarget {
+    Canceled,
+    Failed,
+}
+
+impl CascadeTarget {
+    fn to_fusillade(self) -> fusillade::CascadeTargetState {
+        match self {
+            CascadeTarget::Canceled => fusillade::CascadeTargetState::Canceled,
+            CascadeTarget::Failed => fusillade::CascadeTargetState::Failed,
         }
     }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            CascadeTarget::Canceled => "canceled",
+            CascadeTarget::Failed => "failed",
+        }
+    }
+}
+
+/// Input for the cascade-batch-state background job.
+///
+/// After a batch is cancelled (or otherwise terminates), this job updates
+/// child requests that are still in-flight (pending/claimed/processing) to
+/// the target state. This is done asynchronously so the cancel API stays
+/// O(1) while the child rows are cleaned up in the background.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CascadeBatchStateInput {
+    pub batch_id: Uuid,
+    pub target_state: CascadeTarget,
+}
+
+/// Build the underway job for cascading batch state to child requests.
+pub async fn build_cascade_batch_state_job<P: sqlx_pool_router::PoolProvider + Clone + Send + Sync + 'static>(
+    pool: sqlx::PgPool,
+    state: crate::tasks::TaskState<P>,
+) -> anyhow::Result<underway::Job<CascadeBatchStateInput, crate::tasks::TaskState<P>>> {
+    use underway::Job;
+    use underway::job::To;
+    use underway::task::Error as TaskError;
+
+    Job::<CascadeBatchStateInput, _>::builder()
+        .state(state)
+        .step(|cx, input: CascadeBatchStateInput| async move {
+            let batch_id = fusillade::BatchId(input.batch_id);
+
+            match cx
+                .state
+                .request_manager
+                .cascade_batch_state_to_requests(batch_id, input.target_state.to_fusillade())
+                .await
+            {
+                Ok(updated) => {
+                    if updated > 0 {
+                        tracing::info!(
+                            batch_id = %input.batch_id,
+                            target_state = input.target_state.as_str(),
+                            updated,
+                            "Cascaded batch state to child requests"
+                        );
+                    }
+                    To::done()
+                }
+                Err(e) => {
+                    tracing::error!(
+                        batch_id = %input.batch_id,
+                        target_state = input.target_state.as_str(),
+                        error = %e,
+                        "Failed to cascade batch state to child requests"
+                    );
+                    Err(TaskError::Retryable(e.to_string()))
+                }
+            }
+        })
+        .name("cascade-batch-state")
+        .pool(pool)
+        .build()
+        .await
+        .map_err(Into::into)
+}
+
+// ---------------------------------------------------------------------------
+
+fn parse_comma_separated_filter(raw: Option<&str>) -> Option<Vec<String>> {
+    let raw = raw?;
+    let values: Vec<String> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect();
+    if values.is_empty() { None } else { Some(values) }
+}
+
+/// Parse the comma-separated `completion_window` query param into the vec of
+/// values passed to fusillade. Returns `None` (no filter) when the param is
+/// missing or contains only whitespace. Values are forwarded as-is so callers
+/// can match any window string fusillade understands (e.g. `"24h"`, `"1h"`,
+/// `"0s"`, `"7d"`).
+fn parse_completion_window_filter(raw: Option<&str>) -> Option<Vec<String>> {
+    parse_comma_separated_filter(raw)
+}
+
+#[derive(Debug)]
+struct BatchClassFilter {
+    completion_windows: Option<Vec<String>>,
+    service_tiers: Option<Vec<String>>,
+}
+
+fn parse_batch_class_filter(raw: Option<&str>, is_platform_manager: bool) -> Result<BatchClassFilter> {
+    let Some(values) = parse_completion_window_filter(raw) else {
+        return Ok(BatchClassFilter {
+            completion_windows: None,
+            service_tiers: None,
+        });
+    };
+
+    let includes_background = values.iter().any(|value| value == "background");
+    if includes_background && !is_platform_manager {
+        return Err(Error::BadRequest {
+            message: "completion_window=background is only available to platform managers".to_string(),
+        });
+    }
+
+    let completion_windows: Vec<_> = values.into_iter().filter(|value| value != "background").collect();
+    Ok(BatchClassFilter {
+        completion_windows: (!completion_windows.is_empty()).then_some(completion_windows),
+        service_tiers: includes_background.then(|| vec!["background".to_string()]),
+    })
+}
+
+/// Check if the current user "owns" a batch, considering org context.
+/// Returns true if the batch creator matches the user's ID or their active organization.
+fn is_batch_owner(current_user: &CurrentUser, created_by: &str) -> bool {
+    let user_id = current_user.id.to_string();
+    if created_by == user_id {
+        return true;
+    }
+    if let Some(org_id) = current_user.active_organization
+        && created_by == org_id.to_string()
+    {
+        return true;
+    }
     false
+}
+
+/// Enqueue a background job to transition in-flight child requests to
+/// the given target state. Best-effort: logs a warning on failure so the
+/// caller (cancel/delete handler) can still return a success response.
+async fn enqueue_cascade_batch_state<P: PoolProvider>(state: &AppState<P>, batch_id: Uuid, target_state: CascadeTarget) {
+    let Some(ref job) = state.task_runner.cascade_batch_state_job else {
+        tracing::debug!(
+            batch_id = %batch_id,
+            "cascade-batch-state job not configured, skipping enqueue"
+        );
+        return;
+    };
+    if let Err(e) = job.enqueue(&CascadeBatchStateInput { batch_id, target_state }).await {
+        tracing::warn!(
+            batch_id = %batch_id,
+            target_state = target_state.as_str(),
+            error = %e,
+            "Failed to enqueue cascade-batch-state job (child requests will remain in old state)"
+        );
+    }
 }
 
 /// Helper function to convert fusillade Batch to OpenAI BatchResponse
@@ -52,20 +290,57 @@ fn is_batch_owner(current_user: &CurrentUser, created_by: Option<&str>) -> bool 
 /// If `creator_email` is provided, it will be injected into the metadata as `created_by_email`.
 /// This is used to populate the email without storing it in the batch metadata (PII concern).
 fn to_batch_response_with_email(batch: fusillade::Batch, creator_email: Option<&str>) -> BatchResponse {
-    // Convert metadata from serde_json::Value to HashMap<String, String>
-    let mut metadata: Option<HashMap<String, String>> = batch.metadata.and_then(|m| {
-        m.as_object().map(|obj| {
-            obj.iter()
-                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
-                .collect()
-        })
-    });
+    to_batch_response_enriched(batch, creator_email, None)
+}
 
-    // Inject created_by_email into metadata if we have it
+fn to_batch_response_enriched(batch: fusillade::Batch, creator_email: Option<&str>, source_name: Option<&str>) -> BatchResponse {
+    use crate::api::models::dwext::BatchDwExtResponse;
+
+    // Convert metadata from serde_json::Value to HashMap<String, String>
+    let raw_metadata: HashMap<String, String> = batch
+        .metadata
+        .and_then(|m| {
+            m.as_object().map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+
+    // Build dwext from dw_* metadata keys + optional source_name override
+    let request_source = raw_metadata.get("request_source").cloned();
+    let dwext = BatchDwExtResponse {
+        source: request_source.clone(),
+        source_id: raw_metadata.get("dw_source_id").cloned(),
+        // Prefer resolved name from DB (reflects renames) over stored metadata
+        source_name: source_name
+            .map(|s| s.to_string())
+            .or_else(|| raw_metadata.get("dw_source_name").cloned()),
+        source_file: raw_metadata.get("dw_external_key").cloned(),
+        sync_id: raw_metadata.get("dw_sync_id").cloned(),
+    };
+
+    // Build user-facing metadata: filter out internal dw_* keys.
+    // Keep request_source, created_by_email, context_name, context_type for backwards compat.
+    let internal_keys = [
+        "dw_source_id",
+        "dw_source_name",
+        "dw_sync_id",
+        "dw_external_key",
+        "created_by",
+        // Recorded for analytics, not for the caller: echoing a client's own User-Agent
+        // back at it tells it nothing it didn't just send us.
+        "dw_user_agent",
+    ];
+    let mut metadata: HashMap<String, String> = raw_metadata
+        .into_iter()
+        .filter(|(k, _)| !internal_keys.contains(&k.as_str()))
+        .collect();
+
+    // Inject created_by_email into metadata for backwards compatibility
     if let Some(email) = creator_email {
-        metadata
-            .get_or_insert_with(HashMap::new)
-            .insert("created_by_email".to_string(), email.to_string());
+        metadata.insert("created_by_email".to_string(), email.to_string());
     }
 
     // Determine OpenAI status from request counts
@@ -81,7 +356,12 @@ fn to_batch_response_with_email(batch: fusillade::Batch, creator_email: Option<&
             // Still cancelling
             "cancelling"
         }
-    } else if batch.total_requests == 0 {
+    } else if batch.failed_at.is_some() && !has_started {
+        // Batch failed before population (e.g. empty file, validation error)
+        "failed"
+    } else if !has_started {
+        // Batch hasn't been populated yet — total_requests may already be set
+        // from the template count at creation time, but no request rows exist yet.
         "validating"
     } else if is_finished && batch.failed_requests == batch.total_requests {
         // All requests failed (batch.failed_requests already filtered by SLA status)
@@ -129,12 +409,34 @@ fn to_batch_response_with_email(batch: fusillade::Batch, creator_email: Option<&
     // Convert batch-level errors (validation errors, system errors, etc.)
     let errors = batch.errors.and_then(|e| serde_json::from_value::<BatchErrors>(e).ok());
 
-    // Check if batch has expired
-    let expired_at = if chrono::Utc::now() > batch.expires_at {
-        Some(batch.expires_at.timestamp())
+    // The OpenAI-shaped response predates no-SLA batches. Preserve the SLA
+    // window for ordinary batches and use the explicit tier name for
+    // background batches so callers never receive a fabricated deadline.
+    let is_background = batch.service_tier.as_deref() == Some("background");
+    let completion_window = if is_background {
+        "background".to_string()
     } else {
-        None
+        batch
+            .completion_window
+            .clone()
+            .expect("non-background batch must have a completion window")
     };
+    let expires_at = if is_background {
+        None
+    } else {
+        Some(
+            batch
+                .expires_at
+                .as_ref()
+                .expect("non-background batch must have an expiry")
+                .timestamp(),
+        )
+    };
+    let expired_at = batch
+        .expires_at
+        .as_ref()
+        .filter(|expires_at| !is_background && chrono::Utc::now() > **expires_at)
+        .map(|expires_at| expires_at.timestamp());
 
     BatchResponse {
         id: batch.id.0.to_string(),
@@ -142,14 +444,14 @@ fn to_batch_response_with_email(batch: fusillade::Batch, creator_email: Option<&
         endpoint: batch.endpoint.clone(),
         errors,
         input_file_id: batch.file_id.map(|id| id.0.to_string()).unwrap_or_default(),
-        completion_window: batch.completion_window.clone(),
+        completion_window,
         status: openai_status.to_string(),
         output_file_id: batch.output_file_id.map(|id| id.0.to_string()),
         // Always show error_file_id if it exists - the file content itself is filtered by fusillade
         error_file_id: batch.error_file_id.map(|id| id.0.to_string()),
         created_at: batch.created_at.timestamp(),
         in_progress_at,
-        expires_at: Some(batch.expires_at.timestamp()),
+        expires_at,
         finalizing_at,
         completed_at,
         failed_at,
@@ -161,18 +463,42 @@ fn to_batch_response_with_email(batch: fusillade::Batch, creator_email: Option<&
             completed: batch.completed_requests,
             failed: batch.failed_requests,
         },
-        metadata,
+        metadata: if metadata.is_empty() { None } else { Some(metadata) },
         analytics: None,
+        dwext: if dwext.is_empty() { None } else { Some(dwext) },
     }
 }
 
 /// Helper to fetch creator email for a batch from the database.
 ///
 async fn fetch_creator_email(db: &sqlx::PgPool, batch: &fusillade::Batch) -> Option<String> {
-    let created_by = batch.created_by.as_ref()?;
-    let user_id = Uuid::parse_str(created_by).ok()?;
+    if batch.created_by.is_empty() {
+        return None;
+    }
+    let user_id = Uuid::parse_str(&batch.created_by).ok()?;
     let mut conn = db.acquire().await.ok()?;
     Users::new(&mut conn).get_by_id(user_id).await.ok().flatten().map(|u| u.email)
+}
+
+/// Metadata keys the server owns. A caller-supplied value for any of these is dropped at
+/// creation rather than merged: they are either injected server-side during response
+/// enrichment, or they are provenance, which is worth nothing if the caller can set it.
+const RESERVED_METADATA_KEYS: [&str; 6] = [
+    "created_by_email",
+    "context_name",
+    "context_type",
+    "request_source",
+    "created_by",
+    "dw_user_agent",
+];
+
+/// Whether a caller-supplied metadata key collides with a reserved one, comparing the
+/// normalised form so `dw-user-agent` and `DW_USER_AGENT` are caught with `dw_user_agent`.
+/// `-` and `_` are the same character by the time fusillade has built a header name out of
+/// the key, so they are treated as the same key here.
+fn is_reserved_metadata_key(key: &str) -> bool {
+    let normalised = key.to_ascii_lowercase().replace('-', "_");
+    RESERVED_METADATA_KEYS.contains(&normalised.as_str())
 }
 
 #[utoipa::path(
@@ -189,6 +515,7 @@ The batch will begin processing immediately. Use `GET /batches/{batch_id}` to mo
         (status = 400, description = "Invalid request — check that the endpoint and completion_window are valid."),
         (status = 402, description = "Insufficient credits — account balance is below zero."),
         (status = 404, description = "Input file not found or you don't have access to it."),
+        (status = 422, description = "A reasoning effort maps to an absolute token budget but the request does not provide a sufficient output-token limit."),
         (status = 500, description = "An unexpected error occurred. Retry the request or contact support if the issue persists.")
     )
 )]
@@ -197,11 +524,26 @@ pub async fn create_batch<P: PoolProvider>(
     State(state): State<AppState<P>>,
     current_user: RequiresPermission<resource::Batches, operation::CreateOwn>,
     has_api_key: crate::auth::current_user::HasApiKey,
+    // Before `Json`, which consumes the body and so must come last.
+    headers: axum::http::HeaderMap,
     Json(req): Json<CreateBatchRequest>,
 ) -> Result<(StatusCode, Json<BatchResponse>)> {
-    // Validate completion_window against configured allowed values
-    if !state.config.batches.allowed_completion_windows.contains(&req.completion_window) {
-        let allowed: Vec<&str> = state.config.batches.allowed_completion_windows.iter().map(|w| w.as_str()).collect();
+    let config = state.current_config();
+    let is_background = req.completion_window == "background";
+    if is_background && !can_run_background_inference(&current_user) {
+        return Err(Error::InsufficientPermissions {
+            required: Permission::Allow(Resource::Batches, Operation::CreateOwn),
+            action: Operation::CreateOwn,
+            resource: "background inference; assign the BackgroundInferenceUser role to submit this completion_window".to_string(),
+        });
+    }
+
+    // Users with Batches::CreateAll (PlatformManager, admins) can use any
+    // completion window that humantime can parse. Everyone else is restricted
+    // to the configured allowed values.
+    let can_use_any_window = has_permission(&current_user, Resource::Batches, Operation::CreateAll);
+    if !is_background && !can_use_any_window && !config.batches.allowed_completion_windows.contains(&req.completion_window) {
+        let allowed: Vec<&str> = config.batches.allowed_completion_windows.iter().map(|w| w.as_str()).collect();
 
         return Err(Error::BadRequest {
             message: format!("Unsupported completion_window. Allowed values: {}", allowed.join(", ")),
@@ -209,7 +551,7 @@ pub async fn create_batch<P: PoolProvider>(
     }
 
     // Validate endpoint
-    let supported_endpoints = &state.config.batches.allowed_url_paths;
+    let supported_endpoints = &config.batches.allowed_url_paths;
     if !supported_endpoints.iter().any(|endpoint| endpoint == &req.endpoint) {
         return Err(Error::BadRequest {
             message: format!(
@@ -225,13 +567,15 @@ pub async fn create_batch<P: PoolProvider>(
         message: "Invalid input_file_id format".to_string(),
     })?;
 
-    // Reject batches from users with negative credit balance
+    // Reject batches from users/orgs with negative credit balance.
+    // In org context, check the org's balance rather than the user's personal balance.
+    let balance_check_id = current_user.active_organization.unwrap_or(current_user.id);
     {
         let mut conn = state.db.write().acquire().await.map_err(|e| Error::Internal {
             operation: format!("get db connection for credit check: {}", e),
         })?;
         let balance = Credits::new(&mut conn)
-            .get_user_balance(current_user.id)
+            .get_user_balance(balance_check_id)
             .await
             .map_err(|e| Error::Internal {
                 operation: format!("check credit balance: {}", e),
@@ -259,8 +603,12 @@ pub async fn create_batch<P: PoolProvider>(
     // In org context, files owned by the active org are also considered "own"
     use crate::types::Resource;
     let has_read_all = can_read_all_resources(&current_user, Resource::Files);
-    if !has_read_all && !is_batch_owner(&current_user, file.uploaded_by.as_deref()) {
-        use crate::types::{Operation, Permission};
+    if !has_read_all
+        && !file
+            .uploaded_by
+            .as_deref()
+            .is_some_and(|owner| is_batch_owner(&current_user, owner))
+    {
         return Err(Error::InsufficientPermissions {
             required: Permission::Allow(Resource::Files, Operation::ReadAll),
             action: Operation::CreateOwn,
@@ -307,54 +655,34 @@ pub async fn create_batch<P: PoolProvider>(
         }
     }
 
-    // Get per-model request counts from the file
-    let file_stats = state
-        .request_manager
-        .get_file_template_stats(fusillade::FileId(file_id))
-        .await
-        .map_err(|e| Error::Internal {
-            operation: format!("get file template stats: {}", e),
-        })?;
-
-    let file_model_counts: HashMap<String, i64> = file_stats.iter().map(|s| (s.model.clone(), s.request_count)).collect();
+    // Read templates and model configuration from their respective primary
+    // pools. Besides avoiding upload-to-submit replica lag, this revalidates
+    // against any reasoning mapping or composite membership changes made
+    // since upload.
+    let (file_model_counts, batch_model_info) = load_and_validate_batch_models(&state, file_id).await?;
 
     let model_aliases: Vec<String> = file_model_counts.keys().cloned().collect();
 
-    // Get per-model batch info (throughputs + allowed windows) in one query
-    let batch_model_info = {
-        use crate::db::handlers::deployments::Deployments;
-        let mut conn = state.db.read().acquire().await.map_err(|e| Error::Internal {
-            operation: format!("get db connection: {}", e),
-        })?;
-        Deployments::new(&mut conn)
-            .get_batch_model_info(&model_aliases)
-            .await
-            .map_err(|e| Error::Internal {
-                operation: format!("get batch model info: {}", e),
-            })?
-    };
-
-    // Check per-model batch completion window restrictions
-    for (alias, allowed_windows) in &batch_model_info.allowed_windows {
-        if !allowed_windows.contains(&req.completion_window) {
-            if allowed_windows.is_empty() {
+    // Check per-model batch completion window restrictions (skipped for elevated users)
+    if !is_background && !can_use_any_window {
+        for (alias, allowed_windows) in &batch_model_info.allowed_windows {
+            if !allowed_windows.contains(&req.completion_window) {
+                if allowed_windows.is_empty() {
+                    return Err(Error::BadRequest {
+                        message: format!("Model '{}' does not support batch processing.", alias),
+                    });
+                }
                 return Err(Error::BadRequest {
-                    message: format!("Model '{}' does not support batch processing.", alias),
+                    message: format!(
+                        "Model '{}' does not support completion window '{}'. Allowed: {}",
+                        alias,
+                        req.completion_window,
+                        allowed_windows.join(", ")
+                    ),
                 });
             }
-            return Err(Error::BadRequest {
-                message: format!(
-                    "Model '{}' does not support completion window '{}'. Allowed: {}",
-                    alias,
-                    req.completion_window,
-                    allowed_windows.join(", ")
-                ),
-            });
         }
     }
-
-    let windows = vec![(req.completion_window.clone(), parse_window_to_seconds(&req.completion_window))];
-    let states = vec!["pending".to_string(), "claimed".to_string(), "processing".to_string()];
 
     let model_throughputs = batch_model_info.throughputs;
     let model_ids_by_alias = get_model_ids_by_aliases(&state, &model_aliases).await?;
@@ -364,68 +692,315 @@ pub async fn create_batch<P: PoolProvider>(
     // - No API key (cookie auth) -> "frontend"
     let request_source = if has_api_key.0 { "api" } else { "frontend" };
 
+    // The creating call's User-Agent, which is the only moment a batch's CLIENT is
+    // knowable. Every request the batch goes on to make is dispatched by the fusillade
+    // daemon minutes-to-hours later, over its own HTTP client, which sends no User-Agent at
+    // all - so `http_analytics.user_agent` is empty on 100% of batch rows and the client
+    // that submitted the work is unrecoverable from them. Stashing it here and replaying it
+    // on dispatch (see `request_logging::analytics_handler`) is what makes "which SDKs and
+    // CLIs submit batch work" answerable, the same question `request_source` answers only
+    // as far as "an API key of some kind".
+    //
+    // Truncated to 256 chars exactly as the analytics writer does, so a pathological client
+    // can't push kilobytes through batch metadata into every dispatched request's headers.
+    // Sliced on a char boundary, not a byte one, so a multi-byte UA can't be cut into
+    // invalid UTF-8.
+    let creator_user_agent = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|value| value.to_str().ok())
+        .map(|ua| ua.chars().take(256).collect::<String>())
+        .filter(|ua| !ua.is_empty());
+
     // When in org context, attribute batch ownership to the org
     let target_user_id = current_user.active_organization.unwrap_or(current_user.id);
 
-    // Convert metadata to HashMap and inject request_source and user info
-    // Note: created_by_email is NOT stored in metadata to avoid PII in denormalized storage.
-    // The email is fetched via user lookup when building API responses.
-    // metadata.created_by tracks the individual user for audit trail
+    // Explicit key selection (org dashboard flows): validate the chosen key
+    // before it drives execution and attribution below. Primary pool: the
+    // managed-mode requirement must see a just-flipped org mode — replica lag
+    // here would let a member bypass key selection.
+    let caps = {
+        let mut conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
+        resolve_key_capabilities(&current_user, target_user_id, &mut conn)
+            .await
+            .map_err(Error::Database)?
+    };
+    let selected_key = if let Some(selected_id) = req.api_key_id {
+        if current_user.active_organization.is_none() {
+            return Err(Error::BadRequest {
+                message: "api_key_id selection is only available in organization context".to_string(),
+            });
+        }
+        let mut conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
+        let key = ApiKeys::new(&mut conn)
+            .get_by_id(selected_id)
+            .await
+            .map_err(Error::Database)?
+            .filter(|key| key.user_id == target_user_id)
+            // Hidden/system keys are not selectable.
+            .filter(|key| !key.hidden)
+            .filter(|key| key.parent_api_key_id.is_none())
+            // Explicit billing selection is an inference-key choice: batches
+            // are inference, so only realtime keys are selectable (matching
+            // the dashboard picker). Implicit attribution needs no such
+            // check — the auth middleware already refuses non-inference
+            // keys on every /ai/* path, so an authenticating key here is
+            // inference-purpose by construction.
+            .filter(|key| matches!(key.purpose, ApiKeyPurpose::Realtime))
+            // Usable by the caller: their own key, or any org key for org managers.
+            .filter(|key| caps.is_org_manager || key.created_by == current_user.id)
+            .ok_or_else(|| Error::NotFound {
+                resource: "API key".to_string(),
+                id: selected_id.to_string(),
+            })?;
+        Some(key)
+    } else {
+        None
+    };
+    // Managed-keys orgs: members hold issued keys rather than owning an
+    // implicit one, so a dashboard submission must name the key that will
+    // carry the batch's spend.
+    if selected_key.is_none() && current_user.api_key_id.is_none() && caps.requires_batch_key_selection() {
+        return Err(Error::BadRequest {
+            message: "This organization manages API keys centrally: select one of your issued API keys (api_key_id) to create a batch."
+                .to_string(),
+        });
+    }
+    // Attribution follows the selected key's creator (not the submitter), so
+    // an org manager running a batch on a member's key attributes the usage to
+    // that member — matching how API-authenticated submissions behave.
+    let (attribution_user_id, authenticating_key_id) = match &selected_key {
+        Some(key) => (key.created_by, Some(key.id)),
+        None => (current_user.id, current_user.api_key_id),
+    };
+
+    // Get the hidden API key for batch execution and per-member attribution.
+    // The secret is stored on the batch so the daemon uses the batch creator's
+    // credentials, not the file uploader's key from request_templates.
+    // If the request was authenticated with a capped API key, this resolves to
+    // that key's cap-scope child instead of the shared member key, so the
+    // batch's spend counts against the authenticating key's spending cap.
+    let (batch_api_key, api_key_id, target_verified) = {
+        let mut conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
+        let (secret, key_id) = ApiKeys::new(&mut conn)
+            .resolve_batch_execution_key(target_user_id, attribution_user_id, authenticating_key_id)
+            .await
+            .map_err(Error::Database)?;
+        // Spending-cap pre-flight, beside the balance gate above: if the
+        // execution key's cap scope is already exhausted, reject up front
+        // instead of accepting a batch whose every request would be refused
+        // request-by-request at the proxy.
+        if ApiKeys::new(&mut conn).is_scope_exhausted(key_id).await.map_err(Error::Database)? {
+            return Err(Error::SpendCapExceeded {
+                message: "The API key used for this batch has reached its spending cap. Raise or remove the cap, or wait for the cap window to reset, then resubmit.".to_string(),
+            });
+        }
+        // Resolve the creditor's verified flag on the same connection (the org in
+        // org context, else the user) for the volume cap below — no extra acquire.
+        let verified = Users::new(&mut conn).is_verified(target_user_id).await?;
+        (secret, key_id, verified)
+    };
+
+    // Convert metadata to HashMap and inject request_source and user info.
+    // Strip reserved keys that are injected server-side during response enrichment
+    // to prevent user-supplied values from colliding with system fields.
+    // `dw_user_agent` is stripped for a sharper reason than collision: it is provenance,
+    // and provenance a caller can set is worthless. Only the value read off the wire above
+    // is ever stored.
+    //
+    // Matched on the NORMALISED key — lower-cased, `-` folded to `_` — so `dw-user-agent`
+    // and `DW_User_Agent` are stripped alongside `dw_user_agent`. Nothing honours those
+    // spellings today: fusillade looks each metadata key up by its exact configured name,
+    // so only `dw_user_agent` is ever read. But it turns `_` into `-` when it builds the
+    // header, meaning both spellings are one header on the wire, and a forwarding loop that
+    // walked the caller's keys instead of the configured ones would let their spelling win.
+    // Folding here costs nothing and makes the invariant hold by construction rather than
+    // by the current shape of a loop two crates away.
     let mut metadata_map = req.metadata.unwrap_or_default();
+    metadata_map.retain(|key, _| !is_reserved_metadata_key(key));
     metadata_map.insert("request_source".to_string(), request_source.to_string());
     metadata_map.insert("created_by".to_string(), current_user.id.to_string());
+    // `dw_` prefix: fusillade replays every metadata key onto dispatched requests as
+    // `x-fusillade-batch-<key>`, and `to_batch_response_with_email` filters `dw_*` out of
+    // the user-facing metadata. So the header arrives at analytics as
+    // `x-fusillade-batch-dw-user-agent` and the batch object doesn't echo it back.
+    if let Some(user_agent) = creator_user_agent {
+        metadata_map.insert("dw_user_agent".to_string(), user_agent);
+    }
     let metadata = serde_json::to_value(metadata_map).ok();
 
     // Create batch input — created_by uses org ID when in org context for ownership scoping
-    let batch_input = fusillade::BatchInput {
-        file_id: fusillade::FileId(file_id),
-        endpoint: req.endpoint.clone(),
-        completion_window: req.completion_window.clone(),
-        metadata,
-        created_by: Some(target_user_id.to_string()),
+    let total_requests: i64 = file_model_counts.values().sum();
+
+    // Batch record (fusillade DB) and job enqueue (dwctl DB) are on separate databases,
+    // so true atomicity isn't possible. Each is a single independent write.
+    let batch = if is_background {
+        state
+            .request_manager
+            .create_background_batch_record(fusillade::BackgroundBatchInput {
+                file_id: fusillade::FileId(file_id),
+                endpoint: req.endpoint.clone(),
+                metadata,
+                created_by: Some(target_user_id.to_string()),
+                api_key_id: Some(api_key_id),
+                api_key: Some(batch_api_key),
+                total_requests: Some(total_requests),
+            })
+            .await
+            .map_err(|e| Error::Internal {
+                operation: format!("create background batch record: {e}"),
+            })?
+    } else {
+        // Bound how much an unverified creditor can queue. Checked before
+        // reserving capacity / creating the batch so over-limit SLA submissions
+        // are rejected up front. No-op for verified creditors or a disabled cap.
+        crate::api::handlers::unverified_volume::enforce_unverified_volume_limit(
+            &*state.request_manager,
+            config.batches.unverified_requests_per_completion_hour,
+            target_user_id,
+            target_verified,
+            &req.completion_window,
+            total_requests,
+            crate::api::handlers::unverified_volume::SubmissionKind::Batch,
+        )
+        .await?;
+
+        let batch_input = fusillade::BatchInput {
+            file_id: fusillade::FileId(file_id),
+            endpoint: req.endpoint.clone(),
+            completion_window: req.completion_window.clone(),
+            metadata,
+            created_by: Some(target_user_id.to_string()),
+            api_key_id: Some(api_key_id),
+            api_key: Some(batch_api_key),
+            total_requests: Some(total_requests),
+        };
+
+        let reservation_ids = reserve_capacity_for_batch(
+            &state,
+            &req.completion_window,
+            &file_model_counts,
+            &model_throughputs,
+            &model_ids_by_alias,
+            config.batches.relaxation_factor(&req.completion_window),
+        )
+        .await?;
+
+        // RAII guard: releases reservations when this scope exits, whether by
+        // normal return, early return, or unwind panic. The TTL is the final
+        // safety net if the best-effort spawn cannot run.
+        let _release_guard = scopeguard::guard(reservation_ids.clone(), |ids| {
+            let state = state.clone();
+            tokio::runtime::Handle::current().spawn(async move {
+                if let Err(e) = release_capacity_reservations(&state, &ids).await {
+                    tracing::warn!(
+                        reservation_ids = ?ids,
+                        error = %e,
+                        "Failed to release capacity reservations — will expire via TTL"
+                    );
+                }
+            });
+        });
+
+        state
+            .request_manager
+            .create_batch_record(batch_input)
+            .await
+            .map_err(|e| Error::Internal {
+                operation: format!("create batch record: {e}"),
+            })?
     };
 
-    let reservation_ids = reserve_capacity_for_batch(
-        &state,
-        &req.completion_window,
-        &file_model_counts,
-        &model_throughputs,
-        &model_ids_by_alias,
-        &windows,
-        &states,
-        &model_aliases,
-        state.config.batches.relaxation_factor(&req.completion_window),
-    )
-    .await?;
-
-    // RAII guard: releases reservations when this scope exits, whether by normal
-    // return, early return (e.g. create_batch error), or unwind panic.
-    // The spawn is best-effort — the TTL is the true safety net if the runtime
-    // is unavailable at drop time.
-    let _release_guard = scopeguard::guard(reservation_ids.clone(), |ids| {
-        let state = state.clone();
-        tokio::runtime::Handle::current().spawn(async move {
-            if let Err(e) = release_capacity_reservations(&state, &ids).await {
-                tracing::warn!(
-                    reservation_ids = ?ids,
-                    error = %e,
-                    "Failed to release capacity reservations — will expire via TTL"
-                );
-            }
+    // Enqueue background job to populate requests from templates.
+    if let Err(e) = state
+        .task_runner
+        .create_batch_job
+        .enqueue(&CreateBatchInput {
+            batch_id: *batch.id,
+            file_id,
+        })
+        .await
+    {
+        let _ = state
+            .request_manager
+            .mark_batch_failed(batch.id, &format!("Failed to enqueue population: {e}"))
+            .await;
+        return Err(Error::Internal {
+            operation: format!("enqueue batch population: {}", e),
         });
-    });
+    }
 
-    let batch = state.request_manager.create_batch(batch_input).await.map_err(|e| Error::Internal {
-        operation: format!("create batch: {}", e),
-    })?;
+    tracing::debug!("Batch {} created, population enqueued", batch.id);
 
-    tracing::debug!("Batch {} created successfully", batch.id);
+    // batch.created webhook deliveries are created by the notification poller
+    // which polls fusillade.batches for new records.
 
     // For create, we have the current user's email directly
     Ok((
         StatusCode::CREATED,
         Json(to_batch_response_with_email(batch, Some(&current_user.email))),
     ))
+}
+
+async fn load_and_validate_batch_models<P: PoolProvider>(
+    state: &AppState<P>,
+    file_id: Uuid,
+) -> Result<(HashMap<String, i64>, BatchModelInfo)> {
+    let file_model_counts = {
+        let mut templates_conn = state.request_manager.pool().acquire().await.map_err(|e| Error::Internal {
+            operation: format!("get primary Fusillade connection for batch model counts: {e}"),
+        })?;
+        BatchTemplates::new(&mut templates_conn)
+            .get_model_counts(file_id)
+            .await
+            .map_err(Error::Database)?
+    };
+    let model_aliases = file_model_counts.keys().cloned().collect::<Vec<_>>();
+
+    let (batch_model_info, reasoning_policies) = {
+        let mut control_conn = state.db.write().acquire().await.map_err(|e| Error::Internal {
+            operation: format!("get primary control database connection for batch validation: {e}"),
+        })?;
+        let batch_model_info = Deployments::new(&mut control_conn)
+            .get_batch_model_info(&model_aliases)
+            .await
+            .map_err(Error::Database)?;
+        let reasoning_policies = Deployments::new(&mut control_conn)
+            .get_reasoning_policies(&model_aliases)
+            .await
+            .map_err(Error::Database)?;
+        (batch_model_info, reasoning_policies)
+    };
+
+    let mut templates_conn = state.request_manager.pool().acquire().await.map_err(|e| Error::Internal {
+        operation: format!("get primary Fusillade connection for batch request validation: {e}"),
+    })?;
+    let mut templates = BatchTemplates::new(&mut templates_conn);
+    let mut stream = templates.stream_reasoning_requests(file_id);
+    while let Some(template) = stream.next().await {
+        let template = template.map_err(Error::Database)?;
+        let line = i64::from(template.line_number) + 1;
+        let context = match template.custom_id.as_deref() {
+            Some(custom_id) => format!("Line {line} (custom_id '{custom_id}')"),
+            None => format!("Line {line}"),
+        };
+        let body: serde_json::Value = serde_json::from_str(&template.body).map_err(|error| Error::BadRequest {
+            message: format!("{context}: stored request body is not valid JSON: {error}"),
+        })?;
+        let validation = reasoning_policies
+            .get(&template.model)
+            .cloned()
+            .unwrap_or_default()
+            .validate_request(&template.path, &body);
+        if let Err(error) = validation {
+            let message = format!("{context}: {}", error.message());
+            return Err(match error.status_code() {
+                422 => Error::UnprocessableEntity { message },
+                _ => Error::BadRequest { message },
+            });
+        }
+    }
+
+    Ok((file_model_counts, batch_model_info))
 }
 
 async fn get_model_ids_by_aliases<P: PoolProvider>(state: &AppState<P>, model_aliases: &[String]) -> Result<HashMap<String, Uuid>> {
@@ -516,145 +1091,47 @@ async fn get_model_ids_by_aliases<P: PoolProvider>(state: &AppState<P>, model_al
 ///
 /// In short: the race is an inherent consequence of reading across two independent
 /// connections, but the read order ensures it always errs on the side of caution.
-#[allow(clippy::too_many_arguments)]
+/// Thin wrapper around the shared `reserve_capacity` for the API handler context.
+/// Converts `CapacityError` to the API's `Error` type.
 async fn reserve_capacity_for_batch<P: PoolProvider>(
     state: &AppState<P>,
     completion_window: &str,
     file_model_counts: &HashMap<String, i64>,
     model_throughputs: &HashMap<String, f32>,
     model_ids_by_alias: &HashMap<String, Uuid>,
-    windows: &[(String, i64)],
-    states: &[String],
-    model_filter: &[String],
     relaxation_factor: f32,
 ) -> Result<Vec<Uuid>> {
-    use crate::db::handlers::BatchCapacityReservations;
+    use super::sla_capacity::{CapacityError, CapacityReservationInput, reserve_capacity};
 
-    let mut tx = state.db.write().begin().await.map_err(|e| Error::Internal {
-        operation: format!("begin reservation transaction: {}", e),
-    })?;
-
-    // Lock per model+window in deterministic order
-    let mut model_pairs: Vec<(String, Uuid)> = model_ids_by_alias.iter().map(|(a, id)| (a.clone(), *id)).collect();
-    model_pairs.sort_by_key(|(_, id)| *id);
-
-    for (alias, model_id) in &model_pairs {
-        sqlx::query!(
-            "SELECT pg_advisory_xact_lock(hashtext($1::text), hashtext($2::text))",
-            model_id.to_string(),
-            completion_window
-        )
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| Error::Internal {
-            operation: format!("lock reservation for {}: {}", alias, e),
-        })?;
-    }
-
-    // Sum active reservations and add to pending_counts
-    let model_ids: Vec<Uuid> = model_pairs.iter().map(|(_, id)| *id).collect();
-    let id_to_alias: HashMap<Uuid, String> = model_pairs.iter().map(|(a, id)| (*id, a.clone())).collect();
-    let mut reservations = BatchCapacityReservations::new(&mut tx);
-
-    let reserved_rows = reservations
-        .sum_active_by_model_window(&model_ids, completion_window)
-        .await
-        .map_err(|e| Error::Internal {
-            operation: format!("sum active reservations: {}", e),
-        })?;
-
-    // Fetch pending counts AFTER locks to avoid stale snapshots
-    let pending_counts = state
-        .request_manager
-        .get_pending_request_counts_by_model_and_completion_window(windows, states, model_filter, true)
-        .await
-        .map_err(|e| Error::Internal {
-            operation: format!("get pending counts: {}", e),
-        })?;
-
-    let mut pending_with_reservations = pending_counts.clone();
-    for (model_id, reserved) in reserved_rows {
-        if let Some(alias) = id_to_alias.get(&model_id) {
-            let windows = pending_with_reservations.entry(alias.clone()).or_default();
-            let entry = windows.entry(completion_window.to_string()).or_insert(0);
-            *entry += reserved;
-        }
-    }
-
-    let capacity_result = check_sla_capacity(
-        file_model_counts,
-        &pending_with_reservations,
-        model_throughputs,
-        state.config.batches.default_throughput,
+    let config = state.current_config();
+    let input = CapacityReservationInput {
         completion_window,
+        file_model_counts,
+        model_throughputs,
+        model_ids_by_alias,
+        default_throughput: config.batches.default_throughput,
         relaxation_factor,
-    );
+        reservation_ttl_secs: config.batches.reservation_ttl_secs,
+        include_pending_counts: config.batches.pending_capacity_counts_enabled,
+    };
 
-    if !capacity_result.has_capacity {
-        tx.rollback().await.ok();
-
-        let overloaded_details: Vec<String> = capacity_result
-            .overloaded_models
-            .iter()
-            .map(|(model, deficit)| format!("{} (needs {} more capacity)", model, deficit))
-            .collect();
-        tracing::warn!(
-            completion_window = %completion_window,
-            overloaded_models = %overloaded_details.join(", "),
-            "Batch rejected due to insufficient capacity"
-        );
-
-        let model_names: Vec<&str> = capacity_result.overloaded_models.keys().map(|model| model.as_str()).collect();
-
-        return Err(Error::TooManyRequests {
+    // Use the write pool for the reservation transaction
+    let pool = state.db.write();
+    reserve_capacity(pool, &*state.request_manager, &input).await.map_err(|e| match e {
+        CapacityError::InsufficientCapacity { completion_window, models } => Error::TooManyRequests {
             message: format!(
                 "Insufficient capacity for {} completion window. The following models are currently at capacity: {}. Try again later or use a longer completion window.",
-                completion_window,
-                model_names.join(", ")
+                completion_window, models
             ),
-        });
-    }
-
-    let expires_at = Utc::now() + Duration::seconds(state.config.batches.reservation_ttl_secs);
-
-    let mut rows = Vec::new();
-    for (alias, model_id) in &model_pairs {
-        if let Some(&count) = file_model_counts.get(alias)
-            && count > 0
-        {
-            rows.push((*model_id, completion_window, count, expires_at));
-        }
-    }
-
-    let reservation_ids = reservations.insert_reservations(&rows).await.map_err(|e| Error::Internal {
-        operation: format!("insert reservations: {}", e),
-    })?;
-
-    tx.commit().await.map_err(|e| Error::Internal {
-        operation: format!("commit reservation transaction: {}", e),
-    })?;
-
-    Ok(reservation_ids)
+        },
+        CapacityError::Internal(msg) => Error::Internal { operation: msg },
+    })
 }
 
 async fn release_capacity_reservations<P: PoolProvider>(state: &AppState<P>, reservation_ids: &[Uuid]) -> Result<()> {
-    use crate::db::handlers::BatchCapacityReservations;
-
-    if reservation_ids.is_empty() {
-        return Ok(());
-    }
-
-    let mut conn = state.db.write().acquire().await.map_err(|e| Error::Internal {
-        operation: format!("get db connection: {}", e),
-    })?;
-
-    let mut reservations = BatchCapacityReservations::new(&mut conn);
-    reservations
-        .release_reservations(reservation_ids)
+    super::sla_capacity::release_reservations(state.db.write(), reservation_ids)
         .await
-        .map_err(|e| Error::Internal {
-            operation: format!("release reservations: {}", e),
-        })
+        .map_err(|msg| Error::Internal { operation: msg })
 }
 
 #[utoipa::path(
@@ -695,16 +1172,122 @@ pub async fn get_batch<P: PoolProvider>(
 
     // Check ownership: users without ReadAll permission can only see their own batches (or org batches)
     let can_read_all = can_read_all_resources(&current_user, Resource::Batches);
-    if !can_read_all && !is_batch_owner(&current_user, batch.created_by.as_deref()) {
+    if !can_read_all && !is_batch_owner(&current_user, &batch.created_by) {
         return Err(Error::NotFound {
             resource: "Batch".to_string(),
             id: batch_id_str,
         });
     }
 
-    // Fetch creator email for the response
-    let creator_email = fetch_creator_email(state.db.read(), &batch).await;
-    Ok(Json(to_batch_response_with_email(batch, creator_email.as_deref())))
+    // Enrich with creator/context metadata (same as list_batches)
+    let mut read_conn = state.db.read().acquire().await.map_err(|e| Error::Database(e.into()))?;
+
+    // Resolve individual creator email via api_key_id
+    let created_by_email = if let Some(api_key_id) = batch.api_key_id {
+        let creator_map = ApiKeys::new(&mut read_conn)
+            .get_creators_by_key_ids(vec![api_key_id])
+            .await
+            .map_err(Error::Database)?;
+        if let Some(&creator_id) = creator_map.get(&api_key_id) {
+            Users::new(&mut read_conn)
+                .get_bulk(vec![creator_id])
+                .await
+                .map_err(|e| Error::Internal {
+                    operation: format!("fetch creator user: {}", e),
+                })?
+                .get(&creator_id)
+                .map(|u| u.email.clone())
+        } else {
+            None
+        }
+    } else {
+        // Fall back to owner email (legacy batches without api_key_id)
+        if let Ok(user_id) = Uuid::parse_str(&batch.created_by) {
+            Users::new(&mut read_conn)
+                .get_bulk(vec![user_id])
+                .await
+                .map_err(|e| Error::Internal {
+                    operation: format!("fetch owner user: {}", e),
+                })?
+                .get(&user_id)
+                .map(|u| u.email.clone())
+        } else {
+            None
+        }
+    };
+
+    // Resolve context from batch owner (created_by field)
+    let (context_name, context_type) = if let Ok(owner_id) = Uuid::parse_str(&batch.created_by) {
+        let user_map = Users::new(&mut read_conn)
+            .get_bulk(vec![owner_id])
+            .await
+            .map_err(|e| Error::Internal {
+                operation: format!("fetch owner user: {}", e),
+            })?;
+        match user_map.get(&owner_id) {
+            Some(u) if u.user_type == "organization" => {
+                let name = u.display_name.clone().unwrap_or_else(|| u.email.clone());
+                (Some(name), Some("organization".to_string()))
+            }
+            Some(_) => (Some("Personal".to_string()), Some("personal".to_string())),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    // Resolve source connection name — only for sync-created batches, scoped to batch owner
+    let is_sync = batch
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("request_source"))
+        .and_then(|v| v.as_str())
+        == Some("sync");
+    let source_name = if is_sync {
+        if let Some(conn_id) = batch
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("dw_source_id"))
+            .and_then(|v| v.as_str())
+            .and_then(|s| Uuid::parse_str(s).ok())
+        {
+            match Connections::new(&mut read_conn).get_by_id(conn_id).await {
+                Ok(Some(conn)) if Uuid::parse_str(&batch.created_by).is_ok_and(|owner| conn.user_id == owner) => Some(conn.name),
+                Ok(_) => None, // Connection not found or not owned by batch owner
+                Err(e) => {
+                    tracing::warn!(error = %e, connection_id = %conn_id, "Failed to look up connection name");
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut response = to_batch_response_enriched(batch, None, source_name.as_deref());
+
+    if let Some(email) = created_by_email {
+        response
+            .metadata
+            .get_or_insert_with(HashMap::new)
+            .insert("created_by_email".to_string(), email);
+    }
+    if let Some(name) = context_name {
+        response
+            .metadata
+            .get_or_insert_with(HashMap::new)
+            .insert("context_name".to_string(), name);
+    }
+    if let Some(ctype) = context_type {
+        response
+            .metadata
+            .get_or_insert_with(HashMap::new)
+            .insert("context_type".to_string(), ctype);
+    }
+
+    Ok(Json(response))
 }
 
 #[utoipa::path(
@@ -745,19 +1328,25 @@ pub async fn get_batch_analytics<P: PoolProvider>(
 
     // Check ownership: users without ReadAll permission can only see their own batches (or org batches)
     let can_read_all = can_read_all_resources(&current_user, Resource::Batches);
-    if !can_read_all && !is_batch_owner(&current_user, batch.created_by.as_deref()) {
+    if !can_read_all && !is_batch_owner(&current_user, &batch.created_by) {
         return Err(Error::NotFound {
             resource: "Batch".to_string(),
             id: batch_id_str.clone(),
         });
     }
 
-    // Fetch aggregated analytics metrics for this batch
+    // Read this batch's aggregated metrics from the batch_aggregates read model. That model is
+    // durable — it replaces raw http_analytics, which COR-509 prunes — so a batch that has been
+    // folded keeps its metrics indefinitely. A missing row therefore means the batch simply
+    // hasn't been folded yet (brand new / no completed requests), not that data aged out, so
+    // return a zero-valued payload rather than 404. Ownership/existence is already enforced
+    // above, and platform managers expect to see metrics for any batch they can access.
     let analytics = crate::db::handlers::analytics::get_batch_analytics(state.db.read(), &batch_id)
         .await
         .map_err(|e| Error::Internal {
             operation: format!("fetch batch analytics: {}", e),
-        })?;
+        })?
+        .unwrap_or_default();
 
     Ok(Json(analytics))
 }
@@ -805,7 +1394,7 @@ pub async fn get_batch_results<P: PoolProvider>(
 
     // Check ownership: users without ReadAll permission can only see their own batches (or org batches)
     let can_read_all = can_read_all_resources(&current_user, Resource::Batches);
-    if !can_read_all && !is_batch_owner(&current_user, batch.created_by.as_deref()) {
+    if !can_read_all && !is_batch_owner(&current_user, &batch.created_by) {
         return Err(Error::NotFound {
             resource: "Batch".to_string(),
             id: batch_id_str.clone(),
@@ -961,7 +1550,7 @@ pub async fn cancel_batch<P: PoolProvider>(
 
     // Check ownership: users without UpdateAll permission can only cancel their own batches (or org batches)
     let can_update_all = has_permission(&current_user, Resource::Batches, Operation::UpdateAll);
-    if !can_update_all && !is_batch_owner(&current_user, batch.created_by.as_deref()) {
+    if !can_update_all && !is_batch_owner(&current_user, &batch.created_by) {
         return Err(Error::NotFound {
             resource: "Batch".to_string(),
             id: batch_id_str.clone(),
@@ -976,6 +1565,9 @@ pub async fn cancel_batch<P: PoolProvider>(
         .map_err(|e| Error::Internal {
             operation: format!("cancel batch: {}", e),
         })?;
+
+    // Enqueue background cleanup of child request states
+    enqueue_cascade_batch_state(&state, batch_id, CascadeTarget::Canceled).await;
 
     // Fetch updated batch to get latest status
     let batch = state
@@ -1034,14 +1626,14 @@ pub async fn delete_batch<P: PoolProvider>(
 
     // Check ownership: users without DeleteAll permission can only delete their own batches (or org batches)
     let can_delete_all = has_permission(&current_user, Resource::Batches, Operation::DeleteAll);
-    if !can_delete_all && !is_batch_owner(&current_user, batch.created_by.as_deref()) {
+    if !can_delete_all && !is_batch_owner(&current_user, &batch.created_by) {
         return Err(Error::NotFound {
             resource: "Batch".to_string(),
             id: batch_id_str.clone(),
         });
     }
 
-    // Delete the batch
+    // Delete the batch (also sets cancelling_at/cancelled_at if not already terminal)
     state
         .request_manager
         .delete_batch(fusillade::BatchId(batch_id))
@@ -1049,6 +1641,9 @@ pub async fn delete_batch<P: PoolProvider>(
         .map_err(|e| Error::Internal {
             operation: format!("delete batch: {}", e),
         })?;
+
+    // Enqueue background cleanup of child request states
+    enqueue_cascade_batch_state(&state, batch_id, CascadeTarget::Canceled).await;
 
     tracing::debug!("Batch {} deleted", batch_id);
 
@@ -1059,13 +1654,11 @@ pub async fn delete_batch<P: PoolProvider>(
     post,
     path = "/batches/{batch_id}/retry",
     tag = "batches",
-    summary = "Retry failed requests",
-    description = "Retry all failed requests in a batch.
-
-Failed requests are reset to pending and will be processed again. Use this after fixing transient issues or increasing rate limits.",
+    summary = "Retry failed and canceled requests",
+    description = "Retry a batch: failed AND canceled requests are reset to pending and will be processed again; completed work is never redone. Retrying a cancelled batch overturns the cancellation (cancel-then-retry acts as pause/resume), so this also succeeds on a just-cancelled batch whose requests had not yet settled. Use it after fixing transient issues, increasing rate limits, or to resume a cancelled batch.",
     responses(
-        (status = 200, description = "Failed requests queued for retry.", body = BatchResponse),
-        (status = 400, description = "No failed requests to retry in this batch."),
+        (status = 200, description = "Requests queued for retry (or a cancellation was overturned and the batch resumed).", body = BatchResponse),
+        (status = 400, description = "Nothing to retry: no failed or canceled requests, and the batch was not cancelled."),
         (status = 404, description = "Batch not found or you don't have access to it."),
         (status = 500, description = "An unexpected error occurred. Retry the request or contact support if the issue persists.")
     ),
@@ -1095,7 +1688,7 @@ pub async fn retry_failed_batch_requests<P: PoolProvider>(
 
     // Check ownership: users without UpdateAll permission can only retry their own batches (or org batches)
     let can_update_all = has_permission(&current_user, Resource::Batches, Operation::UpdateAll);
-    if !can_update_all && !is_batch_owner(&current_user, batch.created_by.as_deref()) {
+    if !can_update_all && !is_batch_owner(&current_user, &batch.created_by) {
         return Err(Error::NotFound {
             resource: "Batch".to_string(),
             id: batch_id_str.clone(),
@@ -1111,9 +1704,17 @@ pub async fn retry_failed_batch_requests<P: PoolProvider>(
             operation: format!("retry failed requests: {}", e),
         })?;
 
-    if retried_count == 0 {
+    // retried_count == 0 is still SUCCESS when the retry overturned a
+    // cancellation: the fast-resume flow (cancel + near-instant retry)
+    // re-pends nothing — no rows had settled to failed/canceled yet — but
+    // fusillade's batch reset fires on `count > 0 OR cancelling_at IS NOT
+    // NULL`, un-cancelling the batch so its rows become claimable again.
+    // Returning 400 here used to tell resuming users their successful
+    // resume had failed. Only a retry that neither re-pended rows nor
+    // overturned a cancellation is a true no-op.
+    if retried_count == 0 && batch.cancelling_at.is_none() {
         return Err(Error::BadRequest {
-            message: "No failed requests to retry in this batch".to_string(),
+            message: "Nothing to retry: no failed or canceled requests, and the batch is not cancelled".to_string(),
         });
     }
 
@@ -1180,7 +1781,7 @@ pub async fn retry_specific_requests<P: PoolProvider>(
 
     // Check ownership: users without UpdateAll permission can only retry their own batches (or org batches)
     let can_update_all = has_permission(&current_user, Resource::Batches, Operation::UpdateAll);
-    if !can_update_all && !is_batch_owner(&current_user, batch.created_by.as_deref()) {
+    if !can_update_all && !is_batch_owner(&current_user, &batch.created_by) {
         return Err(Error::NotFound {
             resource: "Batch".to_string(),
             id: batch_id_str.clone(),
@@ -1283,23 +1884,93 @@ pub async fn list_batches<P: PoolProvider>(
         .as_ref()
         .and_then(|after_str| Uuid::parse_str(after_str).ok().map(fusillade::BatchId));
 
-    // Determine if user can read all batches or just their own
-    // In org context, show batches owned by the org instead of the individual user
+    // Determine ownership scoping:
+    // - Org context: always scope to org (unified view for both PMs and standard users)
+    // - Personal context + PM: no filter (sees all batches across all users)
+    // - Personal context + standard user: scope to own batches only
     let can_read_all = can_read_all_resources(&current_user, Resource::Batches);
-    let created_by = if can_read_all {
+    let created_by = if let Some(org_id) = current_user.active_organization {
+        Some(org_id.to_string())
+    } else if can_read_all {
         None
     } else {
-        let target_user_id = current_user.active_organization.unwrap_or(current_user.id);
-        Some(target_user_id.to_string())
+        Some(current_user.id.to_string())
     };
+
+    // Translate member_id to api_key_ids for fusillade filtering.
+    // Uses a short-lived connection so we don't hold it across the fusillade call.
+    //
+    // Note: this only matches batches created after hidden key attribution was deployed.
+    // Legacy batches with api_key_id = NULL won't match the filter.
+    let api_key_ids_filter = if let Some(member_id) = query.member_id {
+        let mut read_conn = state.db.read().acquire().await.map_err(|e| Error::Database(e.into()))?;
+        let key_ids = match current_user.active_organization {
+            Some(org_id) => {
+                // Org context: the member's hidden keys in this org (shared +
+                // any cap-scope children, all of which their batches may be
+                // attributed to)
+                ApiKeys::new(&mut read_conn)
+                    .find_hidden_key_ids(org_id, ApiKeyPurpose::Batch, member_id)
+                    .await
+                    .map_err(Error::Database)?
+            }
+            None if can_read_all => {
+                // PM personal context: find ALL hidden keys created by this member
+                ApiKeys::new(&mut read_conn)
+                    .find_all_hidden_key_ids_by_creator(ApiKeyPurpose::Batch, member_id)
+                    .await
+                    .map_err(Error::Database)?
+            }
+            None => {
+                return Err(Error::BadRequest {
+                    message: "member_id filter is only available in organization context or for platform managers".to_string(),
+                });
+            }
+        };
+        if key_ids.is_empty() {
+            return Ok(Json(BatchListResponse {
+                object_type: ListObjectType::List,
+                data: vec![],
+                first_id: None,
+                last_id: None,
+                has_more: false,
+            }));
+        }
+        Some(key_ids)
+    } else {
+        None
+    };
+
+    // Parse the comma-separated `completion_window` filter into the list
+    // passed to fusillade. An empty/whitespace-only param is treated as "no
+    // filter" so callers can send `completion_window=` to disable the default.
+    let is_platform_manager = current_user.roles.contains(&Role::PlatformManager);
+    let batch_class_filter = parse_batch_class_filter(query.completion_window.as_deref(), is_platform_manager)?;
 
     // Fetch batches with ownership filtering, search, and cursor-based pagination
     let batches = state
         .request_manager
-        .list_batches(created_by, query.search.clone(), after, limit + 1) // Fetch one extra to determine has_more
+        .list_batches(fusillade::ListBatchesFilter {
+            created_by,
+            search: query.search.clone(),
+            after,
+            limit: Some(limit + 1),
+            api_key_ids: api_key_ids_filter,
+            status: query.status.clone(),
+            created_after: query.created_after,
+            created_before: query.created_before,
+            active_first: query.active_first,
+            completion_windows: batch_class_filter.completion_windows,
+            service_tiers: batch_class_filter.service_tiers,
+        })
         .await
-        .map_err(|e| Error::Internal {
-            operation: format!("list batches: {}", e),
+        .map_err(|e| match &e {
+            // Invalid client-supplied filter (e.g. an unsupported ?status= value) is a bad
+            // request, not a server fault - map to 400 so it does not page as a 5xx.
+            fusillade::FusilladeError::ValidationError(msg) => Error::BadRequest { message: msg.clone() },
+            _ => Error::Internal {
+                operation: format!("list batches: {}", e),
+            },
         })?;
 
     // Check if there are more results
@@ -1310,24 +1981,50 @@ pub async fn list_batches<P: PoolProvider>(
     let first_id = batches.first().map(|b| b.id.0.to_string());
     let last_id = batches.last().map(|b| b.id.0.to_string());
 
-    // Collect unique created_by user IDs from batches
-    let user_ids: Vec<Uuid> = batches
+    // Resolve creator/context metadata for all returned batches.
+    // Uses a fresh connection (not held across the fusillade call above).
+    use crate::db::models::users::UserDBResponse;
+    let mut read_conn = state.db.read().acquire().await.map_err(|e| Error::Database(e.into()))?;
+
+    // Resolve individual creators via api_key_id → api_keys.created_by
+    let api_key_ids: Vec<Uuid> = batches
         .iter()
-        .filter_map(|b| b.created_by.as_ref())
-        .filter_map(|id| Uuid::parse_str(id).ok())
+        .filter_map(|b| b.api_key_id)
         .collect::<std::collections::HashSet<_>>()
         .into_iter()
         .collect();
+    let api_key_creator_map: HashMap<Uuid, Uuid> = if !api_key_ids.is_empty() {
+        ApiKeys::new(&mut read_conn)
+            .get_creators_by_key_ids(api_key_ids)
+            .await
+            .map_err(Error::Database)?
+    } else {
+        HashMap::new()
+    };
 
-    // Bulk fetch user emails
-    let email_map: HashMap<String, String> = if !user_ids.is_empty() {
-        let mut conn = state.db.read().acquire().await.map_err(|e| Error::Internal {
-            operation: format!("acquire db connection: {}", e),
-        })?;
-        let users = Users::new(&mut conn).get_bulk(user_ids).await.map_err(|e| Error::Internal {
-            operation: format!("fetch users: {}", e),
-        })?;
-        users.into_iter().map(|(id, user)| (id.to_string(), user.email)).collect()
+    // Collect all unique user IDs we need to resolve:
+    // - Owner IDs from batch.created_by (could be org or personal user)
+    // - Individual creator IDs from api_key resolution
+    let mut all_user_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    for batch in &batches {
+        if let Ok(owner_id) = Uuid::parse_str(&batch.created_by) {
+            all_user_ids.insert(owner_id);
+        }
+        if let Some(api_key_id) = batch.api_key_id
+            && let Some(&creator_id) = api_key_creator_map.get(&api_key_id)
+        {
+            all_user_ids.insert(creator_id);
+        }
+    }
+
+    // Bulk fetch all users (emails, user_type, display_name)
+    let user_map: HashMap<Uuid, UserDBResponse> = if !all_user_ids.is_empty() {
+        Users::new(&mut read_conn)
+            .get_bulk(all_user_ids.into_iter().collect())
+            .await
+            .map_err(|e| Error::Internal {
+                operation: format!("fetch users: {}", e),
+            })?
     } else {
         HashMap::new()
     };
@@ -1343,6 +2040,30 @@ pub async fn list_batches<P: PoolProvider>(
     // Collect batch IDs for bulk operations
     let batch_ids: Vec<Uuid> = batches.iter().map(|b| b.id.0).collect();
 
+    // Bulk fetch connection names for sync-created batches only, scoped to batch owners.
+    // Only consider batches where request_source == "sync" to prevent metadata injection.
+    let source_conn_ids: Vec<Uuid> = batches
+        .iter()
+        .filter(|b| b.metadata.as_ref().and_then(|m| m.get("request_source")).and_then(|v| v.as_str()) == Some("sync"))
+        .filter_map(|b| {
+            b.metadata
+                .as_ref()
+                .and_then(|m| m.get("dw_source_id"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| Uuid::parse_str(s).ok())
+        })
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let connection_info: HashMap<Uuid, (String, Uuid)> = if !source_conn_ids.is_empty() {
+        Connections::new(&mut read_conn)
+            .get_names_by_ids(&source_conn_ids)
+            .await
+            .map_err(Error::Database)?
+    } else {
+        HashMap::new()
+    };
+
     // Fetch analytics in bulk if requested
     let analytics_map: HashMap<Uuid, BatchAnalytics> = if include_analytics && !batches.is_empty() {
         crate::db::handlers::analytics::get_batches_analytics_bulk(state.db.read(), &batch_ids)
@@ -1354,13 +2075,88 @@ pub async fn list_batches<P: PoolProvider>(
         HashMap::new()
     };
 
-    // Convert batches to responses with email injection and optional analytics
+    // Convert batches to responses with enriched creator/context metadata
     let data: Vec<_> = batches
         .into_iter()
         .map(|batch| {
-            let batch_id = batch.id; // Capture UUID before the move
-            let email = batch.created_by.as_ref().and_then(|id| email_map.get(id)).map(|s| s.as_str());
-            let mut response = to_batch_response_with_email(batch, email);
+            let batch_id = batch.id;
+
+            // Resolve individual creator email via api_key_id, with fallback
+            // to batch owner for legacy batches without api_key_id
+            let individual_creator_id = batch.api_key_id.and_then(|key_id| api_key_creator_map.get(&key_id).copied());
+            let created_by_email = individual_creator_id
+                .and_then(|uid| user_map.get(&uid))
+                .map(|u| u.email.clone())
+                .or_else(|| {
+                    // Legacy fallback: use batch owner (created_by) when api_key_id is NULL
+                    if batch.api_key_id.is_none() {
+                        Uuid::parse_str(&batch.created_by)
+                            .ok()
+                            .and_then(|uid| user_map.get(&uid))
+                            .map(|u| u.email.clone())
+                    } else {
+                        None
+                    }
+                });
+
+            // Resolve context from batch owner (created_by field)
+            let owner_id = Uuid::parse_str(&batch.created_by).ok();
+            let owner = owner_id.and_then(|id| user_map.get(&id));
+            let (context_name, context_type) = match owner {
+                Some(u) if u.user_type == "organization" => {
+                    let name = u.display_name.clone().unwrap_or_else(|| u.email.clone());
+                    (Some(name), Some("organization".to_string()))
+                }
+                Some(_) => (Some("Personal".to_string()), Some("personal".to_string())),
+                None => (None, None),
+            };
+
+            // Resolve source connection name — only for sync-created batches
+            let is_sync = batch
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("request_source"))
+                .and_then(|v| v.as_str())
+                == Some("sync");
+            let source_name: Option<&str> = if is_sync {
+                batch
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.get("dw_source_id"))
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| Uuid::parse_str(s).ok())
+                    .and_then(|conn_id| {
+                        // Verify connection is owned by the batch creator
+                        let batch_owner = Uuid::parse_str(&batch.created_by).ok()?;
+                        let (name, owner) = connection_info.get(&conn_id)?;
+                        if *owner == batch_owner { Some(name.as_str()) } else { None }
+                    })
+            } else {
+                None
+            };
+
+            let mut response = to_batch_response_enriched(batch, None, source_name);
+
+            // Inject enriched creator/context info into metadata
+            if let Some(email) = created_by_email {
+                response
+                    .metadata
+                    .get_or_insert_with(HashMap::new)
+                    .insert("created_by_email".to_string(), email);
+            }
+            if let Some(name) = context_name {
+                response
+                    .metadata
+                    .get_or_insert_with(HashMap::new)
+                    .insert("context_name".to_string(), name);
+            }
+            if let Some(ctype) = context_type {
+                response
+                    .metadata
+                    .get_or_insert_with(HashMap::new)
+                    .insert("context_type".to_string(), ctype);
+            }
+
             if include_analytics {
                 response.analytics = analytics_map.get(&batch_id).cloned();
             }
@@ -1379,6 +2175,10 @@ pub async fn list_batches<P: PoolProvider>(
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        is_reserved_metadata_key, load_and_validate_batch_models, parse_batch_class_filter, parse_completion_window_filter,
+        to_batch_response_with_email,
+    };
     use crate::api::models::batches::CreateBatchRequest;
     use crate::api::models::users::Role;
     use crate::db::handlers::Credits;
@@ -1386,10 +2186,272 @@ mod tests {
     use crate::errors::Error;
     use crate::test::utils::*;
     use axum::http::StatusCode;
+    use fusillade::Storage;
     use rust_decimal::Decimal;
     use sqlx::PgPool;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx_pool_router::{PoolProvider, TestDbPools};
     use std::collections::HashMap;
+    use std::time::Duration;
     use uuid::Uuid;
+
+    fn background_batch() -> fusillade::Batch {
+        let now = chrono::Utc::now();
+        fusillade::Batch {
+            id: fusillade::BatchId(Uuid::new_v4()),
+            file_id: Some(fusillade::FileId(Uuid::new_v4())),
+            created_at: now,
+            metadata: None,
+            service_tier: Some("background".to_string()),
+            completion_window: None,
+            endpoint: "/v1/chat/completions".to_string(),
+            output_file_id: None,
+            error_file_id: None,
+            created_by: Uuid::new_v4().to_string(),
+            expires_at: None,
+            cancelling_at: None,
+            errors: None,
+            total_requests: 1,
+            pending_requests: 1,
+            in_progress_requests: 0,
+            completed_requests: 0,
+            failed_requests: 0,
+            canceled_requests: 0,
+            requests_started_at: Some(now),
+            finalizing_at: None,
+            completed_at: None,
+            failed_at: None,
+            cancelled_at: None,
+            deleted_at: None,
+            notification_sent_at: None,
+            api_key_id: None,
+        }
+    }
+
+    #[test]
+    fn background_batch_response_has_a_tier_label_and_no_expiry() {
+        let response = to_batch_response_with_email(background_batch(), None);
+
+        assert_eq!(response.completion_window, "background");
+        assert!(response.expires_at.is_none());
+        assert!(response.expired_at.is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "non-background batch must have a completion window")]
+    fn sla_batch_response_requires_a_completion_window() {
+        let mut batch = background_batch();
+        batch.service_tier = None;
+
+        let _ = to_batch_response_with_email(batch, None);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-background batch must have an expiry")]
+    fn sla_batch_response_requires_an_expiry() {
+        let mut batch = background_batch();
+        batch.service_tier = None;
+        batch.completion_window = Some("24h".to_string());
+
+        let _ = to_batch_response_with_email(batch, None);
+    }
+
+    // -------------------------------------------------------------------------
+    // parse_completion_window_filter — pure parsing, no DB needed.
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn parse_completion_window_filter_returns_none_when_param_missing() {
+        assert_eq!(parse_completion_window_filter(None), None);
+    }
+
+    #[test]
+    fn parse_completion_window_filter_returns_none_when_param_empty() {
+        assert_eq!(parse_completion_window_filter(Some("")), None);
+    }
+
+    #[test]
+    fn parse_completion_window_filter_returns_none_when_param_whitespace_only() {
+        assert_eq!(parse_completion_window_filter(Some("   \t  ")), None);
+    }
+
+    #[test]
+    fn parse_completion_window_filter_parses_single_value() {
+        assert_eq!(parse_completion_window_filter(Some("24h")), Some(vec!["24h".to_string()]));
+    }
+
+    #[test]
+    fn parse_completion_window_filter_parses_comma_separated_values() {
+        assert_eq!(
+            parse_completion_window_filter(Some("24h,1h")),
+            Some(vec!["24h".to_string(), "1h".to_string()])
+        );
+    }
+
+    #[test]
+    fn parse_completion_window_filter_trims_and_drops_empty_entries() {
+        assert_eq!(
+            parse_completion_window_filter(Some(" 24h , , 1h ,   ")),
+            Some(vec!["24h".to_string(), "1h".to_string()])
+        );
+    }
+
+    #[test]
+    fn platform_manager_background_filter_maps_to_internal_service_tier() {
+        let filter = parse_batch_class_filter(Some("24h,background"), true).expect("platform manager filter should be valid");
+
+        assert_eq!(filter.completion_windows, Some(vec!["24h".to_string()]));
+        assert_eq!(filter.service_tiers, Some(vec!["background".to_string()]));
+    }
+
+    #[test]
+    fn non_platform_manager_background_filter_is_bad_request() {
+        let error = parse_batch_class_filter(Some("background"), false).expect_err("background filter should be restricted");
+
+        assert!(matches!(
+            error,
+            Error::BadRequest { message }
+                if message == "completion_window=background is only available to platform managers"
+        ));
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn batch_validation_releases_fusillade_before_waiting_for_control(pool: PgPool) {
+        let migrated_fusillade_pool = setup_fusillade_pool(&pool).await;
+        migrated_fusillade_pool.close().await;
+
+        let base_options: PgConnectOptions = pool.connect_options().as_ref().clone();
+        let control_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(0)
+            .connect_with(base_options.clone())
+            .await
+            .unwrap();
+        let fusillade_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(0)
+            .connect_with(base_options.options([("search_path", "fusillade")]))
+            .await
+            .unwrap();
+        let state = create_test_app_state_with_database_pools(control_pool.clone(), fusillade_pool.clone(), create_test_config()).await;
+
+        let held_control = state.db.write().acquire().await.unwrap();
+        let held_fusillade = fusillade_pool.acquire().await.unwrap();
+        let validation_state = state.clone();
+        let validation = tokio::spawn(async move { load_and_validate_batch_models(&validation_state, Uuid::new_v4()).await });
+
+        // Let validation queue first for the only Fusillade connection, then
+        // release it. A second acquisition can complete only if validation
+        // releases Fusillade before it waits for the held control connection.
+        tokio::task::yield_now().await;
+        drop(held_fusillade);
+        let fusillade_is_available = tokio::time::timeout(Duration::from_millis(250), fusillade_pool.acquire()).await;
+        let released_before_control_wait = fusillade_is_available.is_ok();
+
+        drop(fusillade_is_available);
+        drop(held_control);
+        let validation_result = tokio::time::timeout(Duration::from_secs(1), validation)
+            .await
+            .expect("batch validation should finish after the control connection is released")
+            .expect("batch validation task should not panic");
+        validation_result.expect("empty batch validation should succeed");
+
+        assert!(
+            released_before_control_wait,
+            "batch validation held the Fusillade connection while waiting for the control pool"
+        );
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn revalidates_reasoning_against_current_mapping_before_batch_creation(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+        let deployment = create_test_deployment(&pool, user.id, "reasoning-model", "reasoning-model").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        let configure_effort = |effort: &'static str| {
+            let pool = pool.clone();
+            async move {
+                let all_efforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+                let unsupported = all_efforts.into_iter().filter(|candidate| *candidate != effort).collect::<Vec<_>>();
+                let values = serde_json::Map::from_iter([(effort.to_string(), serde_json::json!(effort))]);
+                sqlx::query(
+                    r#"
+                    UPDATE deployed_models
+                    SET reasoning_translation_overrides = $1
+                    WHERE id = $2
+                    "#,
+                )
+                .bind(serde_json::json!({
+                    "chat_completions": {
+                        "mode": "override",
+                        "translation": {
+                            "unsupported_efforts": unsupported,
+                            "writes": [{
+                                "target_path": "/reasoning_effort",
+                                "values": values
+                            }]
+                        }
+                    },
+                    "responses": {"mode": "disabled"}
+                }))
+                .bind(deployment.id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+        };
+
+        configure_effort("high").await;
+        let jsonl = r#"{"custom_id":"reasoning-request","method":"POST","url":"/v1/chat/completions","body":{"model":"reasoning-model","messages":[],"reasoning_effort":"high"}}"#;
+        let upload = app
+            .post("/ai/v1/files")
+            .multipart(
+                axum_test::multipart::MultipartForm::new()
+                    .add_part(
+                        "file",
+                        axum_test::multipart::Part::bytes(jsonl.as_bytes()).file_name("reasoning-batch.jsonl"),
+                    )
+                    .add_part("purpose", axum_test::multipart::Part::text("batch")),
+            )
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        upload.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload.json();
+
+        configure_effort("medium").await;
+        let response = app
+            .post("/ai/v1/batches")
+            .json(&CreateBatchRequest {
+                input_file_id: file["id"].as_str().unwrap().to_string(),
+                endpoint: "/v1/chat/completions".to_string(),
+                completion_window: "24h".to_string(),
+                metadata: None,
+                api_key_id: None,
+            })
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+
+        response.assert_status(StatusCode::BAD_REQUEST);
+        let body = response.text();
+        assert!(
+            body.contains("Line 1 (custom_id 'reasoning-request')"),
+            "unexpected response: {body}"
+        );
+        assert!(body.contains("not supported by this provider"), "unexpected response: {body}");
+
+        let batch_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM fusillade.batches")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(batch_count, 0, "validation must happen before creating a batch record");
+    }
 
     #[sqlx::test]
     #[test_log::test]
@@ -1425,6 +2487,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -1477,6 +2540,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -1523,6 +2587,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "1h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -1534,6 +2599,115 @@ mod tests {
         resp.assert_status(StatusCode::BAD_REQUEST);
         let error_text = resp.text();
         assert!(error_text.contains("Unsupported completion_window"));
+    }
+
+    /// The batch's requests are dispatched by the fusillade daemon hours later, over an
+    /// HTTP client that sends no User-Agent — so creation time is the only moment the
+    /// client is knowable, and the batch metadata is how it reaches the dispatched rows.
+    ///
+    /// Also covers the spoof: provenance a caller can set is worthless, so a
+    /// `dw_user_agent` in the submitted metadata must be dropped rather than merged.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn batch_creation_stores_the_submitters_user_agent_and_drops_a_supplied_one(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+        let deployment = create_test_deployment(&pool, user.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        let jsonl_content = r#"{"custom_id":"request-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part(
+                "file",
+                axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("test-batch.jsonl"),
+            )
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        upload_resp.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload_resp.json();
+        let file_id = file["id"].as_str().unwrap().to_string();
+
+        let create_req = CreateBatchRequest {
+            input_file_id: file_id,
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: "24h".to_string(),
+            metadata: Some(HashMap::from([
+                ("dw_user_agent".to_string(), "spoofed/9.9.9".to_string()),
+                // Same key once fusillade has folded `_` to `-` building the header name,
+                // so it has to be stripped by the same rule rather than by exact match.
+                ("dw-user-agent".to_string(), "spoofed-hyphenated/9.9.9".to_string()),
+                ("DW_USER_AGENT".to_string(), "spoofed-shouty/9.9.9".to_string()),
+                ("team".to_string(), "research".to_string()),
+            ])),
+            api_key_id: None,
+        };
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&create_req)
+            .add_header("user-agent", "claude-cli/1.2.3")
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let batch: crate::api::models::batches::BatchResponse = resp.json();
+
+        // Internal provenance, not part of the caller's own metadata: echoing a client's
+        // User-Agent back at it tells it nothing, and the caller's own keys must survive.
+        let returned = batch.metadata.clone().unwrap_or_default();
+        assert!(!returned.contains_key("dw_user_agent"), "dw_user_agent leaked into the response");
+        assert_eq!(returned.get("team").map(String::as_str), Some("research"));
+
+        let base_options: PgConnectOptions = pool.connect_options().as_ref().clone();
+        let fusillade_pool = PgPoolOptions::new()
+            .max_connections(1)
+            .min_connections(0)
+            .connect_with(base_options.options([("search_path", "fusillade")]))
+            .await
+            .unwrap();
+        let metadata: serde_json::Value = sqlx::query_scalar("SELECT metadata FROM batches WHERE id = $1")
+            .bind(Uuid::parse_str(&batch.id).unwrap())
+            .fetch_one(&fusillade_pool)
+            .await
+            .expect("the batch should be stored with its metadata");
+        fusillade_pool.close().await;
+
+        assert_eq!(
+            metadata["dw_user_agent"], "claude-cli/1.2.3",
+            "the wire User-Agent should be stored for fusillade to replay on dispatch"
+        );
+        assert_eq!(metadata["team"], "research", "caller metadata should survive alongside it");
+        for spelling in ["dw-user-agent", "DW_USER_AGENT"] {
+            assert!(
+                metadata.get(spelling).is_none(),
+                "a reserved key must be stripped in every spelling that normalises to it, not just the exact one ({spelling} survived)"
+            );
+        }
+    }
+
+    /// The strip rule, on its own. `-` and `_` are the same character by the time fusillade
+    /// has built a header name out of the key, so they must be the same key here.
+    #[test]
+    fn reserved_metadata_keys_are_matched_on_their_normalised_form() {
+        for reserved in [
+            "dw_user_agent",
+            "dw-user-agent",
+            "DW_USER_AGENT",
+            "Dw-User-Agent",
+            "request_source",
+            "created_by",
+        ] {
+            assert!(is_reserved_metadata_key(reserved), "{reserved} should be reserved");
+        }
+        for allowed in ["team", "dw_user_agent_note", "user_agent", "dwuseragent"] {
+            assert!(!is_reserved_metadata_key(allowed), "{allowed} is the caller's to set");
+        }
     }
 
     #[sqlx::test]
@@ -1574,6 +2748,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "1h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -1607,6 +2782,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "48h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp2 = app
@@ -1652,6 +2828,7 @@ mod tests {
             endpoint: "/v1/responses".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -1700,6 +2877,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -1774,6 +2952,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "1h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -1841,6 +3020,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let create_resp = app
@@ -1917,6 +3097,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -2342,23 +3523,10 @@ mod tests {
         let model_throughputs = HashMap::from([(alias.clone(), 1000.0_f32)]);
         let model_ids_by_alias = HashMap::from([(alias.clone(), model_id)]);
 
-        let windows = vec![("24h".to_string(), super::parse_window_to_seconds("24h"))];
-        let states = vec!["pending".to_string(), "claimed".to_string(), "processing".to_string()];
-        let model_filter = vec![alias.clone()];
-
-        let reservation_ids = super::reserve_capacity_for_batch(
-            &state,
-            "24h",
-            &file_model_counts,
-            &model_throughputs,
-            &model_ids_by_alias,
-            &windows,
-            &states,
-            &model_filter,
-            1.0,
-        )
-        .await
-        .unwrap();
+        let reservation_ids =
+            super::reserve_capacity_for_batch(&state, "24h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 1.0)
+                .await
+                .unwrap();
 
         assert_eq!(reservation_ids.len(), 1);
 
@@ -2404,23 +3572,9 @@ mod tests {
         let model_throughputs = HashMap::from([(alias.clone(), 0.0_f32)]);
         let model_ids_by_alias = HashMap::from([(alias.clone(), model_id)]);
 
-        let windows = vec![("1h".to_string(), super::parse_window_to_seconds("1h"))];
-        let states = vec!["pending".to_string(), "claimed".to_string(), "processing".to_string()];
-        let model_filter = vec![alias.clone()];
-
-        let err = super::reserve_capacity_for_batch(
-            &state,
-            "1h",
-            &file_model_counts,
-            &model_throughputs,
-            &model_ids_by_alias,
-            &windows,
-            &states,
-            &model_filter,
-            1.0,
-        )
-        .await
-        .unwrap_err();
+        let err = super::reserve_capacity_for_batch(&state, "1h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 1.0)
+            .await
+            .unwrap_err();
 
         match err {
             Error::TooManyRequests { .. } => {}
@@ -2437,6 +3591,130 @@ mod tests {
         .unwrap();
 
         assert_eq!(count.unwrap_or(0), 0);
+    }
+
+    async fn seed_pending_capacity_batch(state: &crate::AppState<TestDbPools>, alias: &str, completion_window: &str) {
+        let pending_templates = (0..3)
+            .map(|idx| fusillade::RequestTemplateInput {
+                custom_id: Some(format!("pending-{idx}")),
+                endpoint: "https://api.example.com".to_string(),
+                method: "POST".to_string(),
+                path: "/v1/chat/completions".to_string(),
+                body: format!(r#"{{"model":"{alias}","messages":[{{"role":"user","content":"hello"}}]}}"#),
+                model: alias.to_string(),
+                api_key: "key".to_string(),
+            })
+            .collect();
+
+        let file_id = state
+            .request_manager
+            .create_file("pending-capacity-test".to_string(), None, pending_templates)
+            .await
+            .expect("create pending file");
+        let pending_batch = state
+            .request_manager
+            .create_batch(fusillade::BatchInput {
+                file_id,
+                endpoint: "/v1/chat/completions".to_string(),
+                completion_window: completion_window.to_string(),
+                metadata: None,
+                created_by: None,
+                api_key_id: None,
+                api_key: None,
+                total_requests: None,
+            })
+            .await
+            .expect("create pending batch");
+
+        sqlx::query("UPDATE batches SET expires_at = NOW() + interval '30 minutes' WHERE id = $1")
+            .bind(pending_batch.id.0)
+            .execute(state.request_manager.pool())
+            .await
+            .expect("pin pending batch deadline");
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_reserve_capacity_for_batch_ignores_pending_counts_when_disabled(pool: PgPool) {
+        let mut config = create_test_config();
+        config.batches.pending_capacity_counts_enabled = false;
+        let state = create_test_app_state_with_fusillade(pool.clone(), config).await;
+
+        let user = create_test_user(&pool, Role::StandardUser).await;
+        let endpoint_id = create_test_endpoint(&pool, &format!("test-{}", Uuid::new_v4()), user.id).await;
+
+        let alias = format!("alias-{}", Uuid::new_v4());
+        let model_id = create_test_model(&pool, "model-a", &alias, endpoint_id, user.id).await;
+
+        seed_pending_capacity_batch(&state, &alias, "24h").await;
+
+        // Capacity is 3 requests for 1h; the 3 pending requests would reject this
+        // extra request if pending counts were included. With the flag disabled,
+        // reserve_capacity uses an empty pending map and only considers reservations.
+        let file_model_counts = HashMap::from([(alias.clone(), 1_i64)]);
+        let model_throughputs = HashMap::from([(alias.clone(), 0.001_f32)]);
+        let model_ids_by_alias = HashMap::from([(alias.clone(), model_id)]);
+
+        let reservation_ids =
+            super::reserve_capacity_for_batch(&state, "1h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 1.0)
+                .await
+                .expect("pending counts should be ignored when disabled");
+
+        assert_eq!(reservation_ids.len(), 1);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_reserve_capacity_for_batch_rejects_pending_counts_when_enabled(pool: PgPool) {
+        let mut config = create_test_config();
+        config.batches.pending_capacity_counts_enabled = true;
+        let state = create_test_app_state_with_fusillade(pool.clone(), config).await;
+
+        let user = create_test_user(&pool, Role::StandardUser).await;
+        let endpoint_id = create_test_endpoint(&pool, &format!("test-{}", Uuid::new_v4()), user.id).await;
+
+        let alias = format!("alias-{}", Uuid::new_v4());
+        let model_id = create_test_model(&pool, "model-a", &alias, endpoint_id, user.id).await;
+
+        seed_pending_capacity_batch(&state, &alias, "24h").await;
+
+        let file_model_counts = HashMap::from([(alias.clone(), 1_i64)]);
+        let model_throughputs = HashMap::from([(alias.clone(), 0.001_f32)]);
+        let model_ids_by_alias = HashMap::from([(alias.clone(), model_id)]);
+
+        let err = super::reserve_capacity_for_batch(&state, "1h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 1.0)
+            .await
+            .expect_err("pending counts should reject when enabled");
+
+        assert!(matches!(err, Error::TooManyRequests { .. }));
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_reserve_capacity_for_batch_ignores_flex_pending_counts_when_enabled(pool: PgPool) {
+        let mut config = create_test_config();
+        config.batches.pending_capacity_counts_enabled = true;
+        let state = create_test_app_state_with_fusillade(pool.clone(), config).await;
+
+        let user = create_test_user(&pool, Role::StandardUser).await;
+        let endpoint_id = create_test_endpoint(&pool, &format!("test-{}", Uuid::new_v4()), user.id).await;
+
+        let alias = format!("alias-{}", Uuid::new_v4());
+        let model_id = create_test_model(&pool, "model-a", &alias, endpoint_id, user.id).await;
+
+        // Fusillade maps a 1h completion window to service_tier = 'flex'.
+        seed_pending_capacity_batch(&state, &alias, "1h").await;
+
+        let file_model_counts = HashMap::from([(alias.clone(), 1_i64)]);
+        let model_throughputs = HashMap::from([(alias.clone(), 0.001_f32)]);
+        let model_ids_by_alias = HashMap::from([(alias.clone(), model_id)]);
+
+        let reservation_ids =
+            super::reserve_capacity_for_batch(&state, "1h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 1.0)
+                .await
+                .expect("flex pending counts should be ignored for batch capacity");
+
+        assert_eq!(reservation_ids.len(), 1);
     }
 
     /// Test that create_batch API accepts "high" priority name
@@ -2477,6 +3755,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "1h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -2526,6 +3805,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -2579,6 +3859,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "1h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -2628,6 +3909,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "invalid".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -2639,6 +3921,57 @@ mod tests {
         resp.assert_status(StatusCode::BAD_REQUEST);
         let error_text = resp.text();
         assert!(error_text.contains("Unsupported completion_window"));
+    }
+
+    /// Test that PlatformManager can use completion windows not in the allowed list
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_platform_manager_can_use_any_completion_window(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::PlatformManager]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+
+        let deployment = create_test_deployment(&pool, user.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        let jsonl_content = r#"{"custom_id":"request-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let file_part = axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("test-batch.jsonl");
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part("file", file_part)
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        upload_resp.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload_resp.json();
+        let file_id = file["id"].as_str().unwrap();
+
+        // "0s" is not in allowed_completion_windows but PlatformManager should bypass
+        let create_req = CreateBatchRequest {
+            input_file_id: file_id.to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: "0s".to_string(),
+            metadata: None,
+            api_key_id: None,
+        };
+
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&create_req)
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        // Should not get 400 for unsupported completion_window
+        assert_ne!(
+            resp.status_code(),
+            StatusCode::BAD_REQUEST,
+            "PlatformManager should be able to use arbitrary completion windows, got: {}",
+            resp.text()
+        );
     }
 
     /// Test that relaxation factor of 0.0 blocks all batches for that window
@@ -2677,6 +4010,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -2715,43 +4049,21 @@ mod tests {
         let file_model_counts = HashMap::from([(alias.clone(), 5_i64)]);
         let model_throughputs = HashMap::from([(alias.clone(), 0.001_f32)]);
         let model_ids_by_alias = HashMap::from([(alias.clone(), model_id)]);
-        let windows = vec![("1h".to_string(), super::parse_window_to_seconds("1h"))];
-        let states = vec!["pending".to_string(), "claimed".to_string(), "processing".to_string()];
-        let model_filter = vec![alias.clone()];
 
         // Without relaxation (strict): should be rejected
-        let strict_err = super::reserve_capacity_for_batch(
-            &state,
-            "1h",
-            &file_model_counts,
-            &model_throughputs,
-            &model_ids_by_alias,
-            &windows,
-            &states,
-            &model_filter,
-            1.0,
-        )
-        .await
-        .unwrap_err();
+        let strict_err = super::reserve_capacity_for_batch(&state, "1h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 1.0)
+            .await
+            .unwrap_err();
         assert!(
             matches!(strict_err, Error::TooManyRequests { .. }),
             "Should be rejected at strict capacity"
         );
 
         // With relaxation factor 2.0: should be accepted
-        let reservation_ids = super::reserve_capacity_for_batch(
-            &state,
-            "1h",
-            &file_model_counts,
-            &model_throughputs,
-            &model_ids_by_alias,
-            &windows,
-            &states,
-            &model_filter,
-            2.0,
-        )
-        .await
-        .expect("Should be accepted with 2× relaxation factor");
+        let reservation_ids =
+            super::reserve_capacity_for_batch(&state, "1h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 2.0)
+                .await
+                .expect("Should be accepted with 2× relaxation factor");
         assert_eq!(reservation_ids.len(), 1);
 
         super::release_capacity_reservations(&state, &reservation_ids).await.unwrap();
@@ -2778,41 +4090,18 @@ mod tests {
         let file_model_counts = HashMap::from([(alias.clone(), 5_i64)]);
         let model_throughputs = HashMap::from([(alias.clone(), 0.001_f32)]);
         let model_ids_by_alias = HashMap::from([(alias.clone(), model_id)]);
-        let states = vec!["pending".to_string(), "claimed".to_string(), "processing".to_string()];
-        let model_filter = vec![alias.clone()];
 
         // 1h window — strict (factor defaults to 1.0), 5 > 3.6, rejected
-        let windows_1h = vec![("1h".to_string(), super::parse_window_to_seconds("1h"))];
-        let err = super::reserve_capacity_for_batch(
-            &state,
-            "1h",
-            &file_model_counts,
-            &model_throughputs,
-            &model_ids_by_alias,
-            &windows_1h,
-            &states,
-            &model_filter,
-            1.0,
-        )
-        .await
-        .unwrap_err();
+        let err = super::reserve_capacity_for_batch(&state, "1h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 1.0)
+            .await
+            .unwrap_err();
         assert!(matches!(err, Error::TooManyRequests { .. }), "1h should be rejected — not relaxed");
 
         // 24h window — factor=10.0, effective capacity = 86400 * 0.001 * 10 = 864, accepted
-        let windows_24h = vec![("24h".to_string(), super::parse_window_to_seconds("24h"))];
-        let reservation_ids = super::reserve_capacity_for_batch(
-            &state,
-            "24h",
-            &file_model_counts,
-            &model_throughputs,
-            &model_ids_by_alias,
-            &windows_24h,
-            &states,
-            &model_filter,
-            10.0,
-        )
-        .await
-        .expect("24h should be accepted with 10× relaxation");
+        let reservation_ids =
+            super::reserve_capacity_for_batch(&state, "24h", &file_model_counts, &model_throughputs, &model_ids_by_alias, 10.0)
+                .await
+                .expect("24h should be accepted with 10× relaxation");
         assert_eq!(reservation_ids.len(), 1);
 
         super::release_capacity_reservations(&state, &reservation_ids).await.unwrap();
@@ -2857,6 +4146,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -2868,6 +4158,260 @@ mod tests {
 
         // Should be accepted because relaxation factor makes effective capacity > 0
         resp.assert_status(StatusCode::CREATED);
+    }
+
+    /// Set up an unverified user that can create batches: StandardUser +
+    /// BatchAPIUser, in a group with a deployment for the `gpt-4` alias.
+    async fn setup_batch_user(pool: &PgPool) -> crate::api::models::users::UserResponse {
+        let user = create_test_user_with_roles(pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let group = create_test_group(pool).await;
+        add_user_to_group(pool, user.id, group.id).await;
+        let deployment = create_test_deployment(pool, user.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(pool, deployment.id, group.id, user.id).await;
+        user
+    }
+
+    /// Upload a single-request JSONL file and create a batch from it, returning
+    /// the batch-creation response.
+    async fn submit_one_request_batch(
+        app: &axum_test::TestServer,
+        user: &crate::api::models::users::UserResponse,
+        completion_window: &str,
+    ) -> axum_test::TestResponse {
+        let jsonl = r#"{"custom_id":"r1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let file_part = axum_test::multipart::Part::bytes(jsonl.as_bytes()).file_name("test.jsonl");
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part("file", file_part)
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let auth = add_auth_headers(user);
+        let upload = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        upload.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload.json();
+        let file_id = file["id"].as_str().unwrap().to_string();
+
+        let create_req = CreateBatchRequest {
+            input_file_id: file_id,
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: completion_window.to_string(),
+            metadata: None,
+            api_key_id: None,
+        };
+        app.post("/ai/v1/batches")
+            .json(&create_req)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn background_batch_requires_background_inference_role(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = setup_batch_user(&pool).await;
+
+        let response = submit_one_request_batch(&app, &user, "background").await;
+
+        response.assert_status(StatusCode::FORBIDDEN);
+        let body = response.text();
+        assert!(body.contains("BackgroundInferenceUser"), "unexpected response: {body}");
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn background_batch_maps_completion_window_and_skips_sla_admission(pool: PgPool) {
+        let mut config = create_test_config();
+        config.batches.allowed_completion_windows = vec!["24h".to_string()];
+        config.batches.unverified_requests_per_completion_hour = 1;
+        config.batches.default_throughput = 0.0;
+        let (app, _bg_services) = create_test_app_with_config(pool.clone(), config, false).await;
+
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser, Role::BackgroundInferenceUser]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+        let deployment = create_test_deployment(&pool, user.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+        sqlx::query("UPDATE deployed_models SET throughput = 0, batch_capacity = 0 WHERE id = $1")
+            .bind(deployment.id)
+            .execute(&pool)
+            .await
+            .expect("remove SLA capacity");
+
+        let first = submit_one_request_batch(&app, &user, "background").await;
+        first.assert_status(StatusCode::CREATED);
+        let body: serde_json::Value = first.json();
+        assert_eq!(body["completion_window"], "background");
+
+        let batch_id = Uuid::parse_str(body["id"].as_str().expect("batch id")).expect("UUID batch id");
+        let stored: (Option<String>, Option<String>, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT service_tier, completion_window, expires_at FROM fusillade.batches WHERE id = $1")
+                .bind(batch_id)
+                .fetch_one(&pool)
+                .await
+                .expect("stored background batch");
+        assert_eq!(stored.0.as_deref(), Some("background"));
+        assert_eq!(stored.1, None);
+        assert_eq!(stored.2, None);
+
+        // A second request would exceed the configured unverified 1h SLA cap.
+        // Background has no SLA and must remain outside that admission path.
+        submit_one_request_batch(&app, &user, "background")
+            .await
+            .assert_status(StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_create_batch_unverified_volume_limit_rejects_over_cap(pool: PgPool) {
+        let mut config = create_test_config();
+        // Cap for a 1h window = 1 (per hour) * 1 (hour) = 1 request.
+        config.batches.unverified_requests_per_completion_hour = 1;
+        config.batches.allowed_completion_windows = vec!["1h".to_string(), "24h".to_string()];
+        config.batches.default_throughput = 100.0; // ample capacity so the cap is what bites
+
+        let (app, _bg_services) = create_test_app_with_config(pool.clone(), config, false).await;
+        let user = setup_batch_user(&pool).await; // unverified by default
+
+        // First single-request batch fits the cap of 1.
+        submit_one_request_batch(&app, &user, "1h").await.assert_status(StatusCode::CREATED);
+
+        // Second pushes the rolling total to 2 > 1 → rejected with guidance to verify.
+        let resp = submit_one_request_batch(&app, &user, "1h").await;
+        resp.assert_status(StatusCode::TOO_MANY_REQUESTS);
+        let body = resp.text();
+        assert!(
+            body.contains("Unverified") && body.to_lowercase().contains("verify"),
+            "expected an actionable verify message, got: {body}"
+        );
+    }
+
+    /// Spending-cap pre-flight: creating a batch with an API key whose cap
+    /// scope is exhausted is rejected up front with the explicit 402, instead
+    /// of accepting a batch whose every request the proxy would refuse.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_create_batch_rejected_when_spend_cap_exhausted(pool: PgPool) {
+        use crate::db::handlers::Repository as _;
+        use crate::db::handlers::api_keys::ApiKeys;
+        use crate::db::models::api_keys::{ApiKeyCreateDBRequest, ApiKeyPurpose};
+
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = setup_batch_user(&pool).await;
+
+        // A capped realtime key for the user, its cap scope provisioned as the
+        // cap-set path would (child + zeroed window), then exhausted.
+        let mut conn = pool.acquire().await.unwrap();
+        let mut repo = ApiKeys::new(&mut conn);
+        let key = repo
+            .create(&ApiKeyCreateDBRequest {
+                user_id: user.id,
+                name: "capped-batch-key".to_string(),
+                description: None,
+                purpose: ApiKeyPurpose::Realtime,
+                requests_per_second: None,
+                burst_size: None,
+                created_by: user.id,
+                spend_limit: Some(rust_decimal::Decimal::from(10)),
+                spend_limit_interval: None,
+            })
+            .await
+            .unwrap();
+        repo.get_or_create_child_hidden_key(key.id).await.unwrap();
+        repo.reset_spend_window(key.id).await.unwrap();
+        sqlx::query("UPDATE api_key_spend_checkpoints SET window_spend = 10, total_spend = 10 WHERE api_key_id = $1")
+            .bind(key.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        drop(conn);
+
+        // Upload the input file (session auth — uploads aren't the gated step).
+        let jsonl = r#"{"custom_id":"r1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let file_part = axum_test::multipart::Part::bytes(jsonl.as_bytes()).file_name("test.jsonl");
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part("file", file_part)
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let auth = add_auth_headers(&user);
+        let upload = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        upload.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload.json();
+        let file_id = file["id"].as_str().unwrap().to_string();
+
+        // Creating the batch WITH the capped key resolves the execution key to
+        // its exhausted cap scope → explicit 402 up front.
+        let create_req = CreateBatchRequest {
+            input_file_id: file_id.clone(),
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: "24h".to_string(),
+            metadata: None,
+            api_key_id: None,
+        };
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&create_req)
+            .add_header("authorization", &format!("Bearer {}", key.secret))
+            .await;
+        resp.assert_status(StatusCode::PAYMENT_REQUIRED);
+        let body = resp.text();
+        assert!(
+            body.to_lowercase().contains("spending cap"),
+            "expected an explicit cap message, got: {body}"
+        );
+
+        // Control: the same batch via session auth (uncapped shared hidden
+        // key) is admitted — caps scope to the key, not the user.
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&create_req)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_create_batch_verified_user_bypasses_volume_limit(pool: PgPool) {
+        let mut config = create_test_config();
+        config.batches.unverified_requests_per_completion_hour = 1; // cap 1 for a 1h window
+        config.batches.allowed_completion_windows = vec!["1h".to_string(), "24h".to_string()];
+        config.batches.default_throughput = 100.0;
+
+        let (app, _bg_services) = create_test_app_with_config(pool.clone(), config, false).await;
+        let user = setup_batch_user(&pool).await;
+        sqlx::query!("UPDATE users SET verified = true WHERE id = $1", user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // A verified creditor is never limited — both batches succeed despite cap 1.
+        submit_one_request_batch(&app, &user, "1h").await.assert_status(StatusCode::CREATED);
+        submit_one_request_batch(&app, &user, "1h").await.assert_status(StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_create_batch_unverified_limit_disabled_when_zero(pool: PgPool) {
+        let mut config = create_test_config();
+        config.batches.unverified_requests_per_completion_hour = 0; // disabled
+        config.batches.allowed_completion_windows = vec!["1h".to_string(), "24h".to_string()];
+        config.batches.default_throughput = 100.0;
+
+        let (app, _bg_services) = create_test_app_with_config(pool.clone(), config, false).await;
+        let user = setup_batch_user(&pool).await; // unverified
+
+        // With the cap disabled, an unverified user is unrestricted.
+        submit_one_request_batch(&app, &user, "1h").await.assert_status(StatusCode::CREATED);
+        submit_one_request_batch(&app, &user, "1h").await.assert_status(StatusCode::CREATED);
     }
 
     #[sqlx::test]
@@ -2903,7 +4447,6 @@ mod tests {
             })
             .await
             .unwrap();
-        drop(credits_repo);
         drop(conn);
 
         let create_req = CreateBatchRequest {
@@ -2911,6 +4454,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let auth = add_auth_headers(&user);
@@ -2961,6 +4505,7 @@ mod tests {
             endpoint: "/v1/chat/completions".to_string(),
             completion_window: "24h".to_string(),
             metadata: None,
+            api_key_id: None,
         };
 
         let resp = app
@@ -2972,5 +4517,1158 @@ mod tests {
 
         // Zero balance should be accepted (only negative is rejected)
         resp.assert_status(StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_create_batch_in_org_context_checks_org_balance_not_user(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+
+        // Create a user with negative personal balance
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let org = create_test_org(&pool, user.id).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut credits_repo = Credits::new(&mut conn);
+
+        // Give user negative balance
+        credits_repo
+            .create_transaction(&CreditTransactionCreateDBRequest {
+                user_id: user.id,
+                transaction_type: CreditTransactionType::Usage,
+                amount: Decimal::new(500, 2), // -$5.00
+                source_id: Uuid::new_v4().to_string(),
+                description: Some("Usage".to_string()),
+                fusillade_batch_id: None,
+                api_key_id: None,
+            })
+            .await
+            .unwrap();
+
+        // Give org positive balance
+        credits_repo
+            .create_transaction(&CreditTransactionCreateDBRequest {
+                user_id: org.id,
+                transaction_type: CreditTransactionType::AdminGrant,
+                amount: Decimal::new(1000, 2), // $10.00
+                source_id: Uuid::new_v4().to_string(),
+                description: Some("Org credits".to_string()),
+                fusillade_batch_id: None,
+                api_key_id: None,
+            })
+            .await
+            .unwrap();
+        drop(conn);
+
+        // Give org access to a model
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, org.id, group.id).await;
+        let deployment = create_test_deployment(&pool, user.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        let auth = add_auth_headers(&user);
+        let org_cookie = format!("dw_active_org={}", org.id);
+
+        // Upload a file in org context
+        let jsonl_content = r#"{"custom_id":"request-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let file_part = axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("test-batch.jsonl");
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part("file", file_part)
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        upload_resp.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload_resp.json();
+        let file_id = file["id"].as_str().unwrap();
+
+        // Create batch in org context — should succeed despite user's negative balance
+        // because the org has positive balance
+        let create_req = CreateBatchRequest {
+            input_file_id: file_id.to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: "24h".to_string(),
+            metadata: None,
+            api_key_id: None,
+        };
+
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&create_req)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+
+        resp.assert_status(StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_list_batches_member_id_rejected_outside_org_context(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let auth = add_auth_headers(&user);
+
+        // Attempt member_id filter without org context → should return 400
+        let resp = app
+            .get(&format!("/ai/v1/batches?member_id={}", Uuid::new_v4()))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+        let body = resp.text();
+        assert!(
+            body.contains("organization context"),
+            "Expected error about org context, got: {}",
+            body
+        );
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_list_batches_member_id_no_key_returns_empty(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let org = create_test_org(&pool, user.id).await;
+        let auth = add_auth_headers(&user);
+        let org_cookie = format!("dw_active_org={}", org.id);
+
+        // Filter by a member who has never created batches (no hidden key) → empty list
+        let unknown_member = Uuid::new_v4();
+        let resp = app
+            .get(&format!("/ai/v1/batches?member_id={}", unknown_member))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        resp.assert_status_ok();
+        let body: serde_json::Value = resp.json();
+        assert_eq!(body["data"].as_array().unwrap().len(), 0);
+        assert_eq!(body["has_more"], false);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_list_batches_enrichment_in_org_context(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let org = create_test_org(&pool, user.id).await;
+
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, org.id, group.id).await;
+        // Also add user directly so they have model access in personal context too
+        add_user_to_group(&pool, user.id, group.id).await;
+        let deployment = create_test_deployment(&pool, user.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        let auth = add_auth_headers(&user);
+        let org_cookie = format!("dw_active_org={}", org.id);
+
+        // Upload file and create batch in org context
+        let jsonl_content = r#"{"custom_id":"req-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let file_part = axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("enrich-test.jsonl");
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part("file", file_part)
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        upload_resp.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload_resp.json();
+        let file_id = file["id"].as_str().unwrap();
+
+        let create_req = CreateBatchRequest {
+            input_file_id: file_id.to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: "24h".to_string(),
+            metadata: None,
+            api_key_id: None,
+        };
+        let create_resp = app
+            .post("/ai/v1/batches")
+            .json(&create_req)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+
+        // List in org context → should have enriched metadata
+        let list_resp = app
+            .get("/ai/v1/batches")
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        list_resp.assert_status_ok();
+        let list_body: serde_json::Value = list_resp.json();
+        let batch = &list_body["data"][0];
+        let metadata = &batch["metadata"];
+        // Org context should see enriched fields
+        assert!(
+            metadata["created_by_email"].is_string(),
+            "Expected enriched created_by_email in org context"
+        );
+        assert!(
+            metadata["context_name"].is_string(),
+            "Expected enriched context_name in org context"
+        );
+
+        // Create a personal batch (no org context) so we can verify scrubbing
+        let personal_file_part = axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("personal-test.jsonl");
+        let personal_multipart = axum_test::multipart::MultipartForm::new()
+            .add_part("file", personal_file_part)
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let personal_upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(personal_multipart)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        personal_upload_resp.assert_status(StatusCode::CREATED);
+        let personal_file: serde_json::Value = personal_upload_resp.json();
+        let personal_file_id = personal_file["id"].as_str().unwrap();
+
+        let personal_batch_req = CreateBatchRequest {
+            input_file_id: personal_file_id.to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: "24h".to_string(),
+            metadata: None,
+            api_key_id: None,
+        };
+        let personal_create_resp = app
+            .post("/ai/v1/batches")
+            .json(&personal_batch_req)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        personal_create_resp.assert_status(StatusCode::CREATED);
+
+        // List outside org context → personal batch should also have enrichment
+        // (enrichment is always applied since authorization already controls visibility)
+        let list_resp_personal = app
+            .get("/ai/v1/batches")
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        list_resp_personal.assert_status_ok();
+        let list_body_personal: serde_json::Value = list_resp_personal.json();
+        let personal_batches = list_body_personal["data"].as_array().unwrap();
+        assert!(!personal_batches.is_empty(), "Expected at least one personal batch");
+        for batch in personal_batches {
+            let meta = batch["metadata"].as_object().expect("metadata should exist");
+            assert!(
+                meta.contains_key("created_by_email"),
+                "created_by_email should be present even in personal context"
+            );
+            assert!(
+                meta.contains_key("context_name"),
+                "context_name should be present even in personal context"
+            );
+            assert_eq!(
+                meta.get("context_type").and_then(|v| v.as_str()),
+                Some("personal"),
+                "personal batch should have context_type=personal"
+            );
+        }
+    }
+
+    /// Test that batch results correctly include reasoning tokens in response bodies
+    /// when the upstream model returns thinking/reasoning token usage.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_batch_results_with_reasoning_tokens(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+
+        let deployment = create_test_deployment(&pool, user.id, "thinking-model-endpoint", "thinking-model").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        let file_id = Uuid::new_v4();
+        let batch_id = Uuid::new_v4();
+
+        sqlx::query(
+            "INSERT INTO fusillade.files (id, name, status, created_at, updated_at) VALUES ($1, 'thinking-test.jsonl', 'processed', NOW(), NOW())",
+        )
+        .bind(file_id)
+        .execute(&pool)
+        .await
+        .expect("Failed to create file");
+
+        sqlx::query(
+            "INSERT INTO fusillade.batches (id, created_by, file_id, endpoint, completion_window, expires_at, created_at, total_requests) VALUES ($1, $2, $3, '/v1/chat/completions', '24h', NOW() + interval '24 hours', NOW(), 3)",
+        )
+        .bind(batch_id)
+        .bind(user.id.to_string())
+        .bind(file_id)
+        .execute(&pool)
+        .await
+        .expect("Failed to create batch");
+
+        // Three requests with different reasoning token amounts
+        let thinking_responses = vec![
+            (
+                "req-think-1",
+                serde_json::json!({
+                    "id": "chatcmpl-think-1",
+                    "object": "chat.completion",
+                    "model": "thinking-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "The capital of France is Paris."}, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": 22,
+                        "completion_tokens": 891,
+                        "total_tokens": 913,
+                        "completion_tokens_details": {
+                            "reasoning_tokens": 733,
+                            "audio_tokens": 0,
+                            "image_tokens": 0
+                        },
+                        "prompt_tokens_details": {
+                            "audio_tokens": 0,
+                            "cached_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "video_tokens": 0
+                        }
+                    }
+                }),
+            ),
+            (
+                "req-think-2",
+                serde_json::json!({
+                    "id": "chatcmpl-think-2",
+                    "object": "chat.completion",
+                    "model": "thinking-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "Quantum entanglement is..."}, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": 20,
+                        "completion_tokens": 2101,
+                        "total_tokens": 2121,
+                        "completion_tokens_details": {
+                            "reasoning_tokens": 1412,
+                            "audio_tokens": 0,
+                            "image_tokens": 0
+                        },
+                        "prompt_tokens_details": {
+                            "audio_tokens": 0,
+                            "cached_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "video_tokens": 0
+                        }
+                    }
+                }),
+            ),
+            (
+                "req-think-3",
+                serde_json::json!({
+                    "id": "chatcmpl-think-3",
+                    "object": "chat.completion",
+                    "model": "thinking-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "The ocean is vast..."}, "finish_reason": "stop"}],
+                    "usage": {
+                        "prompt_tokens": 18,
+                        "completion_tokens": 1813,
+                        "total_tokens": 1831,
+                        "completion_tokens_details": {
+                            "reasoning_tokens": 1735,
+                            "audio_tokens": 0,
+                            "image_tokens": 0
+                        },
+                        "prompt_tokens_details": {
+                            "audio_tokens": 0,
+                            "cached_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "video_tokens": 0
+                        }
+                    }
+                }),
+            ),
+        ];
+
+        for (custom_id, response_body) in &thinking_responses {
+            let template_id = Uuid::new_v4();
+            let request_id = Uuid::new_v4();
+            let body = serde_json::json!({"model": "thinking-model", "messages": [{"role": "user", "content": "Test"}], "thinking": {"type": "enabled", "budget_tokens": 4096}});
+
+            sqlx::query(
+                "INSERT INTO fusillade.request_templates (id, file_id, model, api_key, endpoint, path, body, custom_id, method) VALUES ($1, $2, 'thinking-model', 'test-key', 'http://test', '/v1/chat/completions', $3, $4, 'POST')",
+            )
+            .bind(template_id)
+            .bind(file_id)
+            .bind(serde_json::to_string(&body).unwrap())
+            .bind(*custom_id)
+            .execute(&pool)
+            .await
+            .expect("Failed to create template");
+
+            sqlx::query(
+                "INSERT INTO fusillade.requests (id, batch_id, template_id, model, state, response_status, response_body, created_at, completed_at) VALUES ($1, $2, $3, 'thinking-model', 'completed', 200, $4, NOW(), NOW())",
+            )
+            .bind(request_id)
+            .bind(batch_id)
+            .bind(template_id)
+            .bind(serde_json::to_string(response_body).unwrap())
+            .execute(&pool)
+            .await
+            .expect("Failed to create completed request");
+        }
+
+        let auth = add_auth_headers(&user);
+
+        // Fetch results and verify reasoning tokens are preserved in response bodies
+        let response = app
+            .get(&format!("/ai/v1/batches/{}/results", batch_id))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+
+        response.assert_status(StatusCode::OK);
+        response.assert_header("content-type", "application/x-ndjson");
+        response.assert_header("X-Incomplete", "false");
+
+        let body = response.text();
+        let lines: Vec<&str> = body.trim().lines().collect();
+        assert_eq!(lines.len(), 3, "Should return all 3 thinking results");
+
+        let mut total_prompt = 0i64;
+        let mut total_completion = 0i64;
+        let mut total_reasoning = 0i64;
+        let mut total_tokens = 0i64;
+
+        for line in &lines {
+            let item: serde_json::Value = serde_json::from_str(line).expect("Each line should be valid JSON");
+            assert_eq!(item["status"].as_str().unwrap(), "completed");
+
+            let response_body = &item["response_body"];
+            let usage = &response_body["usage"];
+
+            // Verify usage fields exist
+            assert!(usage["prompt_tokens"].is_number(), "prompt_tokens should be present");
+            assert!(usage["completion_tokens"].is_number(), "completion_tokens should be present");
+            assert!(usage["total_tokens"].is_number(), "total_tokens should be present");
+
+            // Verify reasoning tokens in completion_tokens_details
+            let details = &usage["completion_tokens_details"];
+            assert!(
+                details["reasoning_tokens"].is_number(),
+                "reasoning_tokens should be present in completion_tokens_details"
+            );
+
+            let prompt = usage["prompt_tokens"].as_i64().unwrap();
+            let completion = usage["completion_tokens"].as_i64().unwrap();
+            let reasoning = details["reasoning_tokens"].as_i64().unwrap();
+            let total = usage["total_tokens"].as_i64().unwrap();
+
+            // Reasoning tokens should be a subset of completion tokens
+            assert!(
+                reasoning <= completion,
+                "reasoning_tokens ({}) should be <= completion_tokens ({})",
+                reasoning,
+                completion
+            );
+            // Total = prompt + completion (reasoning is subset, not additive)
+            assert_eq!(total, prompt + completion, "total_tokens should equal prompt + completion");
+
+            total_prompt += prompt;
+            total_completion += completion;
+            total_reasoning += reasoning;
+            total_tokens += total;
+        }
+
+        // Verify aggregate totals match expected values
+        assert_eq!(total_prompt, 60, "Total prompt tokens should be 60");
+        assert_eq!(total_completion, 4805, "Total completion tokens should be 4805");
+        assert_eq!(total_reasoning, 3880, "Total reasoning tokens should be 3880");
+        assert_eq!(total_tokens, 4865, "Total tokens should be 4865");
+    }
+
+    /// Test that batch analytics surfaces folded reasoning tokens from the batch_aggregates
+    /// read model (COR-524) — both on the direct endpoint and via include=analytics.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_batch_analytics_with_reasoning_tokens(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let group = create_test_group(&pool).await;
+        add_user_to_group(&pool, user.id, group.id).await;
+
+        let deployment = create_test_deployment(&pool, user.id, "thinking-analytics-endpoint", "thinking-model").await;
+        add_deployment_to_group(&pool, deployment.id, group.id, user.id).await;
+
+        // Upload a batch file
+        let jsonl_content = r#"{"custom_id":"request-1","method":"POST","url":"/v1/chat/completions","body":{"model":"thinking-model","messages":[{"role":"user","content":"Hello"}],"reasoning_effort":"high"}}"#;
+        let file_part = axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("thinking-test.jsonl");
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part("file", file_part)
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        upload_resp.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload_resp.json();
+        let file_id = file["id"].as_str().unwrap();
+
+        // Create batch
+        let create_req = CreateBatchRequest {
+            input_file_id: file_id.to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: "24h".to_string(),
+            metadata: None,
+            api_key_id: None,
+        };
+
+        let create_resp = app
+            .post("/ai/v1/batches")
+            .json(&create_req)
+            .add_header(&add_auth_headers(&user)[0].0, &add_auth_headers(&user)[0].1)
+            .add_header(&add_auth_headers(&user)[1].0, &add_auth_headers(&user)[1].1)
+            .await;
+        create_resp.assert_status(StatusCode::CREATED);
+        let batch: serde_json::Value = create_resp.json();
+        let batch_id = batch["id"].as_str().unwrap();
+        let batch_uuid = Uuid::parse_str(batch_id).unwrap();
+
+        // The analytics endpoint now reads the batch_aggregates read model (COR-524), not raw
+        // http_analytics — so seed it with the batch's folded per-batch totals the way the
+        // batcher would (prompt 22+20+18=60, completion 891+2101+1813=4805,
+        // reasoning 733+1412+1735=3880, total 913+2121+1831=4865 over 3 requests).
+        sqlx::query(
+            r#"
+            INSERT INTO batch_aggregates (
+                fusillade_batch_id, user_id, total_amount, transaction_count, max_seq,
+                created_at, updated_at, service_tier, total_requests,
+                total_prompt_tokens, total_completion_tokens, total_reasoning_tokens, total_tokens,
+                sum_duration_ms, count_duration_ms, sum_ttfb_ms, count_ttfb_ms, total_list_cost
+            ) VALUES ($1, $2, 0, 3, 0, NOW(), NOW(), 'batch', 3,
+                60, 4805, 3880, 4865, 300, 3, 0, 0, 0)
+            "#,
+        )
+        .bind(batch_uuid)
+        .bind(user.id)
+        .execute(&pool)
+        .await
+        .expect("Failed to seed batch_aggregates read model");
+
+        let auth = add_auth_headers(&user);
+
+        // Fetch analytics and verify reasoning tokens are aggregated correctly
+        let analytics_resp = app
+            .get(&format!("/ai/v1/batches/{}/analytics", batch_id))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        analytics_resp.assert_status(StatusCode::OK);
+        let analytics: serde_json::Value = analytics_resp.json();
+
+        assert_eq!(
+            analytics["total_prompt_tokens"].as_i64().unwrap(),
+            60,
+            "Aggregated prompt tokens should be 60"
+        );
+        assert_eq!(
+            analytics["total_completion_tokens"].as_i64().unwrap(),
+            4805,
+            "Aggregated completion tokens should be 4805"
+        );
+        assert_eq!(
+            analytics["total_reasoning_tokens"].as_i64().unwrap(),
+            3880,
+            "Aggregated reasoning tokens should be 3880"
+        );
+        assert_eq!(
+            analytics["total_tokens"].as_i64().unwrap(),
+            4865,
+            "Aggregated total tokens should be 4865"
+        );
+        assert_eq!(analytics["total_requests"].as_i64().unwrap(), 3, "Should have 3 analytics records");
+
+        // Also verify via include=analytics on the list endpoint
+        let list_resp = app
+            .get("/ai/v1/batches?include=analytics")
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        list_resp.assert_status_ok();
+        let list_body: serde_json::Value = list_resp.json();
+        let batches = list_body["data"].as_array().unwrap();
+        let our_batch = batches
+            .iter()
+            .find(|b| b["id"].as_str().unwrap() == batch_id)
+            .expect("Our batch should be in the list");
+
+        let list_analytics = &our_batch["analytics"];
+        assert!(list_analytics.is_object(), "analytics should be present with include=analytics");
+        assert_eq!(
+            list_analytics["total_reasoning_tokens"].as_i64().unwrap(),
+            3880,
+            "Reasoning tokens should match in list analytics"
+        );
+    }
+
+    /// A batch that exists in fusillade but has no `batch_aggregates` row (brand new / not yet
+    /// folded) returns 200 with a zero-valued payload from GET /batches/{id}/analytics. The read
+    /// model is durable, so a missing row means "nothing folded yet", not "aged out" (COR-524) —
+    /// platform managers still see (empty) metrics for any batch they can access.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_batch_analytics_missing_read_model_row_returns_zeros(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let auth = add_auth_headers(&user);
+
+        // Batch exists (fusillade) but nothing folded it into the batch_aggregates read model.
+        let (batch_id, _request_ids) = insert_batch_with_pending_requests(&pool, user.id, 3).await;
+
+        let resp = app
+            .get(&format!("/ai/v1/batches/{batch_id}/analytics"))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+
+        resp.assert_status(StatusCode::OK);
+        let body: serde_json::Value = resp.json();
+        assert_eq!(
+            body["total_requests"],
+            serde_json::json!(0),
+            "unfolded batch reports zero requests, not 404"
+        );
+    }
+
+    /// Helper: insert a batch with `n` pending requests directly into fusillade tables.
+    /// Returns (batch_id, request_ids).
+    async fn insert_batch_with_pending_requests(pool: &PgPool, user_id: Uuid, n: usize) -> (Uuid, Vec<Uuid>) {
+        let file_id = Uuid::new_v4();
+        let batch_id = Uuid::new_v4();
+
+        sqlx::query(
+            "INSERT INTO fusillade.files (id, name, status, created_at, updated_at) VALUES ($1, 'test.jsonl', 'processed', NOW(), NOW())",
+        )
+        .bind(file_id)
+        .execute(pool)
+        .await
+        .expect("insert file");
+
+        sqlx::query(
+            "INSERT INTO fusillade.batches (id, created_by, file_id, endpoint, completion_window, expires_at, created_at, total_requests) VALUES ($1, $2, $3, '/v1/chat/completions', '24h', NOW() + interval '24 hours', NOW(), $4)",
+        )
+        .bind(batch_id)
+        .bind(user_id.to_string())
+        .bind(file_id)
+        .bind(n as i32)
+        .execute(pool)
+        .await
+        .expect("insert batch");
+
+        let mut request_ids = Vec::new();
+        for i in 0..n {
+            let template_id = Uuid::new_v4();
+            let request_id = Uuid::new_v4();
+            let body = serde_json::json!({"model": "test-model", "messages": [{"role": "user", "content": format!("Test {}", i)}]});
+
+            sqlx::query(
+                "INSERT INTO fusillade.request_templates (id, file_id, model, api_key, endpoint, path, body, custom_id, method) VALUES ($1, $2, 'test-model', 'test-key', 'http://test', '/v1/chat/completions', $3, $4, 'POST')",
+            )
+            .bind(template_id)
+            .bind(file_id)
+            .bind(serde_json::to_string(&body).unwrap())
+            .bind(format!("req-{i}"))
+            .execute(pool)
+            .await
+            .expect("insert template");
+
+            sqlx::query(
+                "INSERT INTO fusillade.requests (id, batch_id, template_id, model, state, created_at) VALUES ($1, $2, $3, 'test-model', 'pending', NOW())",
+            )
+            .bind(request_id)
+            .bind(batch_id)
+            .bind(template_id)
+            .execute(pool)
+            .await
+            .expect("insert request");
+
+            request_ids.push(request_id);
+        }
+
+        (batch_id, request_ids)
+    }
+
+    /// Verify that cancel_batch + cascade_batch_state_to_requests transitions
+    /// pending child requests to canceled. We call the cascade function directly
+    /// rather than relying on the background worker — the enqueue wiring is
+    /// structural and visible in the handler code; testing the actual state
+    /// transition avoids the pool-contention issues that background workers
+    /// cause in CI's parallel test environment.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_cancel_batch_cascades_state_to_child_requests(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let auth = add_auth_headers(&user);
+
+        let (batch_id, request_ids) = insert_batch_with_pending_requests(&pool, user.id, 5).await;
+
+        // Verify all start as pending
+        let pending_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM fusillade.requests WHERE id = ANY($1) AND state = 'pending'")
+                .bind(&request_ids)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending_count, 5, "all requests should start as pending");
+
+        // Cancel the batch via the API (enqueues the cascade job)
+        let resp = app
+            .post(&format!("/ai/v1/batches/{batch_id}/cancel"))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        resp.assert_status_ok();
+
+        // Simulate what the background worker does: call cascade directly
+        let updated = _bg_services
+            .request_manager
+            .cascade_batch_state_to_requests(fusillade::BatchId(batch_id), fusillade::CascadeTargetState::Canceled)
+            .await
+            .expect("cascade should succeed");
+        assert_eq!(updated, 5, "all 5 pending requests should be transitioned");
+
+        // Verify final state
+        let canceled_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM fusillade.requests WHERE id = ANY($1) AND state = 'canceled'")
+                .bind(&request_ids)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(canceled_count, 5, "all requests should now be canceled");
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_delete_batch_cascades_state_to_child_requests(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser, Role::PlatformManager]).await;
+        let auth = add_auth_headers(&user);
+
+        let (batch_id, request_ids) = insert_batch_with_pending_requests(&pool, user.id, 5).await;
+
+        // Delete the batch via the API (enqueues the cascade job)
+        let resp = app
+            .delete(&format!("/ai/v1/batches/{batch_id}"))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        resp.assert_status(StatusCode::NO_CONTENT);
+
+        // Simulate what the background worker does
+        let updated = _bg_services
+            .request_manager
+            .cascade_batch_state_to_requests(fusillade::BatchId(batch_id), fusillade::CascadeTargetState::Canceled)
+            .await
+            .expect("cascade should succeed");
+        assert_eq!(updated, 5);
+
+        let canceled_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM fusillade.requests WHERE id = ANY($1) AND state = 'canceled'")
+                .bind(&request_ids)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(canceled_count, 5, "all requests should now be canceled");
+    }
+
+    /// Fast-resume regression test: cancel followed by an immediate retry must
+    /// succeed and un-cancel the batch. In this window the cancel has stamped
+    /// `cancelling_at` on the batch but the async cascade job has not yet
+    /// settled any requests to `canceled` (the cascade worker does not run in
+    /// tests — see `test_cancel_batch_cascades_state_to_child_requests`), so
+    /// the retry re-pends zero rows. Before the `cancelling_at` guard, that
+    /// zero count was treated as "nothing to retry" and returned 400 even
+    /// though the retry had overturned the cancellation.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_retry_immediately_after_cancel_resumes_batch(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let auth = add_auth_headers(&user);
+
+        let (batch_id, request_ids) = insert_batch_with_pending_requests(&pool, user.id, 3).await;
+
+        let resp = app
+            .post(&format!("/ai/v1/batches/{batch_id}/cancel"))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        resp.assert_status_ok();
+
+        // Confirm the fast-resume premise: batch is cancelling but no request
+        // has settled yet.
+        let cancelling_at: Option<chrono::DateTime<chrono::Utc>> =
+            sqlx::query_scalar("SELECT cancelling_at FROM fusillade.batches WHERE id = $1")
+                .bind(batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(cancelling_at.is_some(), "cancel should stamp cancelling_at");
+        let pending_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM fusillade.requests WHERE id = ANY($1) AND state = 'pending'")
+                .bind(&request_ids)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending_count, 3, "no requests should have settled to canceled yet");
+
+        // Immediate retry: re-pends zero rows but must still overturn the
+        // cancellation and return 200 (was 400 before the guard).
+        let resp = app
+            .post(&format!("/ai/v1/batches/{batch_id}/retry"))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        resp.assert_status_ok();
+        let batch: serde_json::Value = resp.json();
+        assert_ne!(batch["status"], "cancelling", "resumed batch must not report cancelling");
+        assert_ne!(batch["status"], "cancelled", "resumed batch must not report cancelled");
+
+        let (cancelling_at, cancelled_at): (Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT cancelling_at, cancelled_at FROM fusillade.batches WHERE id = $1")
+                .bind(batch_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(cancelling_at.is_none(), "retry should clear cancelling_at");
+        assert!(cancelled_at.is_none(), "retry should clear cancelled_at");
+
+        let pending_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*)::bigint FROM fusillade.requests WHERE id = ANY($1) AND state = 'pending'")
+                .bind(&request_ids)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending_count, 3, "requests should remain pending and claimable after resume");
+    }
+
+    /// The true no-op retry still fails: nothing failed, nothing canceled,
+    /// and the batch is not being cancelled — the `cancelling_at` guard must
+    /// not turn every zero-count retry into a success.
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_retry_with_nothing_to_retry_returns_400(pool: PgPool) {
+        let (app, _bg_services) = create_test_app(pool.clone(), false).await;
+        let user = create_test_user_with_roles(&pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let auth = add_auth_headers(&user);
+
+        let (batch_id, _request_ids) = insert_batch_with_pending_requests(&pool, user.id, 3).await;
+
+        let resp = app
+            .post(&format!("/ai/v1/batches/{batch_id}/retry"))
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+    }
+
+    // ── Explicit API key selection for dashboard batch creation ───────────
+
+    /// Shared setup: org with owner + member (both batch-capable), a
+    /// gpt-4 deployment the org can use, and an org-owned uploaded file.
+    /// Returns (app, bg_services, owner, member, org, file_id) — callers must
+    /// keep the BackgroundServices guard bound for the test's duration.
+    async fn setup_org_batch_env(
+        pool: &PgPool,
+    ) -> (
+        axum_test::TestServer,
+        crate::BackgroundServices,
+        crate::api::models::users::UserResponse,
+        crate::api::models::users::UserResponse,
+        crate::api::models::users::UserResponse,
+        String,
+    ) {
+        let (app, bg_services) = create_test_app(pool.clone(), false).await;
+
+        let owner = create_test_user_with_roles(pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let member = create_test_user_with_roles(pool, vec![Role::StandardUser, Role::BatchAPIUser]).await;
+        let org = create_test_org(pool, owner.id).await;
+        add_org_member(pool, org.id, member.id, "member").await;
+
+        let group = create_test_group(pool).await;
+        add_user_to_group(pool, org.id, group.id).await;
+        // The owner also gets personal model access so tests can exercise
+        // personal-context uploads alongside org-context ones.
+        add_user_to_group(pool, owner.id, group.id).await;
+        let deployment = create_test_deployment(pool, owner.id, "gpt-4-model", "gpt-4").await;
+        add_deployment_to_group(pool, deployment.id, group.id, owner.id).await;
+
+        let auth = add_auth_headers(&owner);
+        let org_cookie = format!("dw_active_org={}", org.id);
+        let jsonl_content = r#"{"custom_id":"request-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let multipart = axum_test::multipart::MultipartForm::new()
+            .add_part(
+                "file",
+                axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("test-batch.jsonl"),
+            )
+            .add_part("purpose", axum_test::multipart::Part::text("batch"));
+        let upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(multipart)
+            .add_header(&auth[0].0, &auth[0].1)
+            .add_header(&auth[1].0, &auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        upload_resp.assert_status(StatusCode::CREATED);
+        let file: serde_json::Value = upload_resp.json();
+        let file_id = file["id"].as_str().unwrap().to_string();
+
+        (app, bg_services, owner, member, org, file_id)
+    }
+
+    fn batch_req(file_id: &str, api_key_id: Option<crate::types::ApiKeyId>) -> CreateBatchRequest {
+        CreateBatchRequest {
+            input_file_id: file_id.to_string(),
+            endpoint: "/v1/chat/completions".to_string(),
+            completion_window: "24h".to_string(),
+            metadata: None,
+            api_key_id,
+        }
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_create_batch_with_selected_api_key(pool: PgPool) {
+        let (app, _bg_services, owner, member, org, file_id) = setup_org_batch_env(&pool).await;
+        let owner_auth = add_auth_headers(&owner);
+        let org_cookie = format!("dw_active_org={}", org.id);
+
+        // Owner creates a CAPPED visible org key.
+        let resp = app
+            .post(&format!("/admin/api/v1/users/{}/api-keys", org.id))
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .json(&serde_json::json!({"name": "Capped Org Key", "purpose": "realtime", "spend_limit": "10"}))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let key: serde_json::Value = resp.json();
+        let key_id: crate::types::ApiKeyId = key["id"].as_str().unwrap().parse().unwrap();
+
+        // Selecting a key in personal context is rejected. Needs a personally
+        // owned file — the org file would 403 on ownership before the
+        // selection check is reached.
+        let jsonl_content = r#"{"custom_id":"request-1","method":"POST","url":"/v1/chat/completions","body":{"model":"gpt-4","messages":[{"role":"user","content":"Hello"}]}}"#;
+        let upload_resp = app
+            .post("/ai/v1/files")
+            .multipart(
+                axum_test::multipart::MultipartForm::new()
+                    .add_part(
+                        "file",
+                        axum_test::multipart::Part::bytes(jsonl_content.as_bytes()).file_name("personal.jsonl"),
+                    )
+                    .add_part("purpose", axum_test::multipart::Part::text("batch")),
+            )
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .await;
+        upload_resp.assert_status(StatusCode::CREATED);
+        let personal_file: serde_json::Value = upload_resp.json();
+        let personal_file_id = personal_file["id"].as_str().unwrap().to_string();
+        app.post("/ai/v1/batches")
+            .json(&batch_req(&personal_file_id, Some(key_id)))
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .await
+            .assert_status(StatusCode::BAD_REQUEST);
+
+        // A plain member cannot select someone else's key.
+        let member_auth = add_auth_headers(&member);
+        app.post("/ai/v1/batches")
+            .json(&batch_req(&file_id, Some(key_id)))
+            .add_header(&member_auth[0].0, &member_auth[0].1)
+            .add_header(&member_auth[1].0, &member_auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+
+        // The key's creator selects it in org context → the batch executes on
+        // the key's cap-scope child, so its spend counts against the cap.
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&batch_req(&file_id, Some(key_id)))
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+
+        let batch_key_id: Option<Uuid> = sqlx::query_scalar("SELECT api_key_id FROM fusillade.batches ORDER BY created_at DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let child_id: Uuid = sqlx::query_scalar("SELECT id FROM api_keys WHERE parent_api_key_id = $1")
+            .bind(key_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(batch_key_id, Some(child_id), "capped selection must execute on the cap-scope child");
+
+        // Platform-purpose keys are not selectable for batch billing — the
+        // explicit api_key_id choice is inference-only (implicit attribution
+        // via an authenticating platform key remains allowed elsewhere).
+        let resp = app
+            .post(&format!("/admin/api/v1/users/{}/api-keys", org.id))
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .json(&serde_json::json!({"name": "Platform Org Key", "purpose": "platform"}))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let platform_key: serde_json::Value = resp.json();
+        let platform_key_id: crate::types::ApiKeyId = platform_key["id"].as_str().unwrap().parse().unwrap();
+        app.post("/ai/v1/batches")
+            .json(&batch_req(&file_id, Some(platform_key_id)))
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+
+        // Hidden root keys (e.g. the shared batch key minted by the create
+        // above: hidden = true, parent NULL) are not selectable even by their
+        // holder — the hidden filter, not just the parent filter, must hold.
+        let hidden_root_id: Uuid = sqlx::query_scalar(
+            "SELECT id FROM api_keys WHERE hidden = true AND parent_api_key_id IS NULL AND user_id = $1 AND created_by = $2 LIMIT 1",
+        )
+        .bind(org.id)
+        .bind(owner.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        app.post("/ai/v1/batches")
+            .json(&batch_req(&file_id, Some(hidden_root_id)))
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await
+            .assert_status(StatusCode::NOT_FOUND);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_batch_creation_rejects_platform_key_auth(pool: PgPool) {
+        let (app, _bg_services, owner, _member, org, file_id) = setup_org_batch_env(&pool).await;
+        let owner_auth = add_auth_headers(&owner);
+
+        // Owner mints one key of each purpose in the org.
+        let mut secrets = std::collections::HashMap::new();
+        for (name, purpose) in [("infer-key", "realtime"), ("mgmt-key", "platform")] {
+            let resp = app
+                .post(&format!("/admin/api/v1/users/{}/api-keys", org.id))
+                .add_header(&owner_auth[0].0, &owner_auth[0].1)
+                .add_header(&owner_auth[1].0, &owner_auth[1].1)
+                .json(&serde_json::json!({"name": name, "purpose": purpose}))
+                .await;
+            resp.assert_status(StatusCode::CREATED);
+            let key: serde_json::Value = resp.json();
+            secrets.insert(purpose, key["key"].as_str().unwrap().to_string());
+        }
+
+        // Platform keys cannot even AUTHENTICATE /ai/* paths — the auth
+        // middleware requires an inference-purpose key there, so implicit
+        // platform attribution is impossible by construction. Pin that wall.
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&batch_req(&file_id, None))
+            .add_header("authorization", format!("Bearer {}", secrets["platform"]))
+            .await;
+        resp.assert_status_unauthorized();
+
+        // Inference-key Bearer auth: same request succeeds.
+        app.post("/ai/v1/batches")
+            .json(&batch_req(&file_id, None))
+            .add_header("authorization", format!("Bearer {}", secrets["realtime"]))
+            .await
+            .assert_status(StatusCode::CREATED);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_member_without_manage_keys_must_select_batch_key(pool: PgPool) {
+        let (app, _bg_services, owner, member, org, file_id) = setup_org_batch_env(&pool).await;
+        // Revoke the member's additive 'manage_keys' grant: without it they
+        // have no implicit key to bill, so UI batches must name an issued key.
+        sqlx::query(
+            "DELETE FROM organization_member_roles omr USING user_organizations uo \
+             WHERE uo.id = omr.user_organization_id AND uo.organization_id = $1 AND uo.user_id = $2 AND omr.role = 'manage_keys'",
+        )
+        .bind(org.id)
+        .bind(member.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let owner_auth = add_auth_headers(&owner);
+        let member_auth = add_auth_headers(&member);
+        let org_cookie = format!("dw_active_org={}", org.id);
+
+        // Member submitting from the dashboard (cookie auth) with no key → 400.
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&batch_req(&file_id, None))
+            .add_header(&member_auth[0].0, &member_auth[0].1)
+            .add_header(&member_auth[1].0, &member_auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        resp.assert_status(StatusCode::BAD_REQUEST);
+        assert!(resp.text().contains("select"), "error should tell the member to select a key");
+
+        // Owner issues a key to the member…
+        let resp = app
+            .post(&format!("/admin/api/v1/users/{}/api-keys", org.id))
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .json(&serde_json::json!({"name": "Issued", "purpose": "realtime", "member_id": member.id}))
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let issued: serde_json::Value = resp.json();
+        let issued_id: crate::types::ApiKeyId = issued["id"].as_str().unwrap().parse().unwrap();
+
+        // …and the member can now create a batch with it, attributed to them.
+        let resp = app
+            .post("/ai/v1/batches")
+            .json(&batch_req(&file_id, Some(issued_id)))
+            .add_header(&member_auth[0].0, &member_auth[0].1)
+            .add_header(&member_auth[1].0, &member_auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await;
+        resp.assert_status(StatusCode::CREATED);
+        let batch_key_id: Uuid = sqlx::query_scalar("SELECT api_key_id FROM fusillade.batches ORDER BY created_at DESC LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let attributed_to: Uuid = sqlx::query_scalar("SELECT created_by FROM api_keys WHERE id = $1")
+            .bind(batch_key_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(attributed_to, member.id, "batch usage is attributed to the issued key's holder");
+
+        // Org managers are exempt from the selection requirement.
+        app.post("/ai/v1/batches")
+            .json(&batch_req(&file_id, None))
+            .add_header(&owner_auth[0].0, &owner_auth[0].1)
+            .add_header(&owner_auth[1].0, &owner_auth[1].1)
+            .add_header("cookie", &org_cookie)
+            .await
+            .assert_status(StatusCode::CREATED);
     }
 }

@@ -19,6 +19,9 @@ import {
   Activity,
   Building,
   Check,
+  Cable,
+  Plus,
+  Zap,
 } from "lucide-react";
 import {
   useUser,
@@ -26,11 +29,13 @@ import {
   useUserBalance,
   useTransactions,
 } from "../../../api/control-layer/hooks";
-import { UserAvatar } from "../../ui";
+import { UserAvatar, Tooltip, TooltipContent, TooltipTrigger } from "../../ui";
 import { useAuthorization } from "../../../utils";
 import { useAuth } from "../../../contexts/auth";
 import { useSettings, useOrganizationContext } from "../../../contexts";
 import { SupportRequestModal } from "../../modals";
+import { CreateOrganizationModal } from "../../features/organizations/CreateOrganizationModal";
+import { RouteErrorBoundary } from "../../common";
 import type { FeatureFlags } from "../../../contexts/settings/types";
 import onwardsLogo from "../../../assets/onwards-logo.svg";
 import {
@@ -87,10 +92,21 @@ export function AppSidebar() {
     useOrganizationContext();
   const { data: config } = useConfig();
   const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
+  const [isCreateOrgModalOpen, setIsCreateOrgModalOpen] = useState(false);
 
   const canManageModels = hasPermission("manage-models");
 
   const allNavItems: NavItem[] = [
+    { path: "/models", icon: Layers, label: "Models" },
+    {
+      path: "/responses",
+      icon: Zap,
+      label: "Responses",
+      demoOnly: false,
+      hidden:
+        config !== undefined &&
+        (!config.batches?.enabled || !config.batches?.async_requests?.enabled),
+    },
     {
       path: "/batches",
       icon: Box,
@@ -98,7 +114,6 @@ export function AppSidebar() {
       demoOnly: false,
       hidden: config !== undefined && !config.batches?.enabled,
     },
-    { path: "/models", icon: Layers, label: "Models" },
     {
       path: "/endpoints",
       icon: Server,
@@ -114,6 +129,7 @@ export function AppSidebar() {
       : []),
     { path: "/api-keys", icon: Key, label: "API Keys" },
     { path: "/usage", icon: Activity, label: "Usage" },
+    { path: "/connections", icon: Cable, label: "Connections" },
     { path: "/system", icon: Settings, label: "System" },
   ];
 
@@ -154,7 +170,11 @@ export function AppSidebar() {
                 // Platform managers get collapsible Models section with sub-items
                 if (item.path === "/models" && canManageModels) {
                   const isManageModelsActive =
-                    location.pathname.startsWith("/models/manage");
+                    location.pathname === "/models/manage" ||
+                    (location.pathname.startsWith("/models/manage/") &&
+                      location.pathname !== "/models/manage/providers");
+                  const isManageProvidersActive =
+                    location.pathname === "/models/manage/providers";
                   const isEndpointsActive =
                     location.pathname === "/endpoints";
                   return (
@@ -198,6 +218,21 @@ export function AppSidebar() {
                               >
                                 <NavLink to="/models/manage">
                                   Manage Models
+                                </NavLink>
+                              </SidebarMenuSubButton>
+                            </SidebarMenuSubItem>
+                            <SidebarMenuSubItem>
+                              <SidebarMenuSubButton
+                                asChild
+                                isActive={isManageProvidersActive}
+                                className={
+                                  isManageProvidersActive
+                                    ? "bg-sidebar-accent! text-sidebar-accent-foreground!"
+                                    : "hover:bg-sidebar-border/50 hover:text-sidebar-foreground"
+                                }
+                              >
+                                <NavLink to="/models/manage/providers">
+                                  Manage Providers
                                 </NavLink>
                               </SidebarMenuSubButton>
                             </SidebarMenuSubItem>
@@ -322,9 +357,13 @@ export function AppSidebar() {
                       )}
                     </DropdownMenuItem>
                   ))}
-                  <DropdownMenuSeparator />
                 </>
               )}
+            <DropdownMenuItem onClick={() => setIsCreateOrgModalOpen(true)}>
+              <Plus className="w-4 h-4 mr-2" />
+              New Organization
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem onClick={() => navigate("/profile")}>
               <User className="w-4 h-4 mr-2" />
               Profile
@@ -348,6 +387,11 @@ export function AppSidebar() {
       <SupportRequestModal
         isOpen={isSupportModalOpen}
         onClose={() => setIsSupportModalOpen(false)}
+      />
+      <CreateOrganizationModal
+        isOpen={isCreateOrgModalOpen}
+        onClose={() => setIsCreateOrgModalOpen(false)}
+        isPlatformManager={hasPermission("users-groups")}
       />
     </Sidebar>
   );
@@ -398,14 +442,46 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
                 <>
                   {config.region && (
                     <>
-                      <div className="hidden lg:flex items-center gap-2">
-                        <span className="text-muted-foreground/70">
-                          Region:
-                        </span>
-                        <span className="font-medium text-foreground">
-                          {config.region}
-                        </span>
-                      </div>
+                      {/* Explains what the region label means. A deployment
+                          split across regions keeps each region's data in
+                          that region, so this is not a preference the user
+                          can toggle — reaching another region means signing
+                          in against that region's URL. Distinct from moving
+                          an existing account's data between regions, which
+                          is an operator-run transfer, so the copy promises
+                          only the sign-in.
+
+                          SidebarProvider already mounts a TooltipProvider
+                          above this, so Radix works here without one being
+                          added. The aria-describedby wiring comes from the
+                          trigger/content pair itself, which is why no
+                          sr-only span is needed.
+
+                          tabIndex makes the trigger reachable: Radix opens
+                          the tooltip on focus as well as hover, but a plain
+                          div is not a tab stop, so without this the
+                          explanation would be mouse-only. */}
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <div
+                            tabIndex={0}
+                            className="hidden lg:flex items-center gap-2 cursor-help rounded-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                          >
+                            <span className="text-muted-foreground/70">
+                              Region:
+                            </span>
+                            <span className="font-medium text-foreground">
+                              {config.region}
+                            </span>
+                          </div>
+                        </TooltipTrigger>
+                        <TooltipContent className="max-w-xs">
+                          Your account and its data live in the{" "}
+                          {config.region} region. To use an account in a
+                          different region, sign out and sign in at that
+                          region's URL.
+                        </TooltipContent>
+                      </Tooltip>
                       <div className="hidden lg:block w-px h-4 bg-border"></div>
                     </>
                   )}
@@ -457,7 +533,9 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
               )}
             </div>
           </header>
-          <main className="flex-1">{children}</main>
+          <main className="flex-1">
+            <RouteErrorBoundary>{children}</RouteErrorBoundary>
+          </main>
         </SidebarInset>
       </div>
 

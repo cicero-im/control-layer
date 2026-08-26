@@ -68,6 +68,10 @@ pub struct AutoTopupUser {
     pub auto_topup_monthly_limit: Option<rust_decimal::Decimal>,
     /// Whether we already sent a "limit reached" email this month.
     pub auto_topup_limit_notification_sent: bool,
+    /// Consecutive soft card declines since the last successful auto top-up.
+    pub auto_topup_soft_failure_count: i32,
+    /// Bill this top-up onto the account's next invoice instead of charging a card.
+    pub invoicing_enabled: bool,
 }
 
 /// User with a low-balance threshold configured.
@@ -109,7 +113,24 @@ struct User {
     pub auto_topup_threshold: Option<f32>,
     pub auto_topup_monthly_limit: Option<f32>,
     pub auto_topup_limit_notification_sent: bool,
+    pub auto_topup_soft_failure_count: i32,
+    pub auto_topup_retry_after: Option<DateTime<Utc>>,
     pub user_type: String,
+    pub verified: bool,
+    pub zero_data_retention: bool,
+    pub invoicing_enabled: bool,
+    /// Organizations only: admit signups from the claimed domain without
+    /// review.
+    ///
+    /// Present solely because several queries below use `RETURNING *` and so
+    /// must mirror the table. **Do not read it from here** — the hand-built
+    /// `User` literals in this file leave it `false` regardless of the stored
+    /// value, because their queries don't project it. It is deliberately not
+    /// carried on `UserDBResponse` either: both real readers hold an
+    /// organization id and go through `Organizations::auto_join_enabled`,
+    /// which is always accurate.
+    #[allow(dead_code)]
+    pub auto_join_enabled: bool,
 }
 
 pub struct Users<'c> {
@@ -126,6 +147,7 @@ impl From<(Vec<Role>, User)> for UserDBResponse {
             avatar_url: user.avatar_url,
             created_at: user.created_at,
             updated_at: user.updated_at,
+            last_login: user.last_login,
             auth_source: user.auth_source,
             is_admin: user.is_admin,
             roles,
@@ -140,6 +162,9 @@ impl From<(Vec<Role>, User)> for UserDBResponse {
             auto_topup_threshold: user.auto_topup_threshold,
             auto_topup_monthly_limit: user.auto_topup_monthly_limit,
             user_type: user.user_type,
+            verified: user.verified,
+            zero_data_retention: user.zero_data_retention,
+            invoicing_enabled: user.invoicing_enabled,
         }
     }
 }
@@ -237,11 +262,14 @@ impl<'c> Repository for Users<'c> {
                 u.auto_topup_monthly_limit,
                 u.auto_topup_limit_notification_sent,
                 u.user_type,
+                u.verified,
+                u.invoicing_enabled,
+                u.zero_data_retention,
                 ARRAY_AGG(ur.role) FILTER (WHERE ur.role IS NOT NULL) as "roles: Vec<Role>"
             FROM users u
             LEFT JOIN user_roles ur ON ur.user_id = u.id
             WHERE u.id = $1 AND u.id != '00000000-0000-0000-0000-000000000000' AND u.is_deleted = false
-            GROUP BY u.id, u.username, u.email, u.display_name, u.avatar_url, u.auth_source, u.created_at, u.updated_at, u.last_login, u.is_admin, u.password_hash, u.external_user_id, u.payment_provider_id, u.is_deleted, u.is_internal, u.batch_notifications_enabled, u.first_batch_email_sent, u.low_balance_notification_sent, u.low_balance_threshold, u.auto_topup_amount, u.auto_topup_threshold, u.auto_topup_monthly_limit, u.auto_topup_limit_notification_sent, u.user_type
+            GROUP BY u.id, u.username, u.email, u.display_name, u.avatar_url, u.auth_source, u.created_at, u.updated_at, u.last_login, u.is_admin, u.password_hash, u.external_user_id, u.payment_provider_id, u.is_deleted, u.is_internal, u.batch_notifications_enabled, u.first_batch_email_sent, u.low_balance_notification_sent, u.low_balance_threshold, u.auto_topup_amount, u.auto_topup_threshold, u.auto_topup_monthly_limit, u.auto_topup_limit_notification_sent, u.user_type, u.verified, u.invoicing_enabled, u.zero_data_retention
             "#,
             id
         )
@@ -273,7 +301,14 @@ impl<'c> Repository for Users<'c> {
                 auto_topup_threshold: row.auto_topup_threshold,
                 auto_topup_monthly_limit: row.auto_topup_monthly_limit,
                 auto_topup_limit_notification_sent: row.auto_topup_limit_notification_sent,
+                auto_topup_soft_failure_count: 0,
+                auto_topup_retry_after: None,
                 user_type: row.user_type,
+                verified: row.verified,
+                invoicing_enabled: row.invoicing_enabled,
+                zero_data_retention: row.zero_data_retention,
+                // Not projected by this query; never read from `User`. See the field doc.
+                auto_join_enabled: false,
             };
 
             let roles = row.roles.unwrap_or_default();
@@ -318,11 +353,14 @@ impl<'c> Repository for Users<'c> {
                 u.auto_topup_monthly_limit,
                 u.auto_topup_limit_notification_sent,
                 u.user_type,
+                u.verified,
+                u.invoicing_enabled,
+                u.zero_data_retention,
                 ARRAY_AGG(ur.role) FILTER (WHERE ur.role IS NOT NULL) as "roles: Vec<Role>"
             FROM users u
             LEFT JOIN user_roles ur ON ur.user_id = u.id
             WHERE u.id = ANY($1) AND u.id != '00000000-0000-0000-0000-000000000000' AND u.is_deleted = false
-            GROUP BY u.id, u.username, u.email, u.display_name, u.avatar_url, u.auth_source, u.created_at, u.updated_at, u.last_login, u.is_admin, u.password_hash, u.external_user_id, u.payment_provider_id, u.is_deleted, u.is_internal, u.batch_notifications_enabled, u.first_batch_email_sent, u.low_balance_notification_sent, u.low_balance_threshold, u.auto_topup_amount, u.auto_topup_threshold, u.auto_topup_monthly_limit, u.auto_topup_limit_notification_sent, u.user_type
+            GROUP BY u.id, u.username, u.email, u.display_name, u.avatar_url, u.auth_source, u.created_at, u.updated_at, u.last_login, u.is_admin, u.password_hash, u.external_user_id, u.payment_provider_id, u.is_deleted, u.is_internal, u.batch_notifications_enabled, u.first_batch_email_sent, u.low_balance_notification_sent, u.low_balance_threshold, u.auto_topup_amount, u.auto_topup_threshold, u.auto_topup_monthly_limit, u.auto_topup_limit_notification_sent, u.user_type, u.verified, u.invoicing_enabled, u.zero_data_retention
             "#,
             ids.as_slice()
         )
@@ -356,7 +394,14 @@ impl<'c> Repository for Users<'c> {
                 auto_topup_threshold: row.auto_topup_threshold,
                 auto_topup_monthly_limit: row.auto_topup_monthly_limit,
                 auto_topup_limit_notification_sent: row.auto_topup_limit_notification_sent,
+                auto_topup_soft_failure_count: 0,
+                auto_topup_retry_after: None,
                 user_type: row.user_type,
+                verified: row.verified,
+                invoicing_enabled: row.invoicing_enabled,
+                zero_data_retention: row.zero_data_retention,
+                // Not projected by this query; never read from `User`. See the field doc.
+                auto_join_enabled: false,
             };
 
             let roles = row.roles.unwrap_or_default();
@@ -418,6 +463,10 @@ impl<'c> Repository for Users<'c> {
         let scrubbed_email = format!("deleted-{}@deleted.local", id);
         let scrubbed_username = format!("deleted-{}", id);
 
+        // Scrub the user row and hard-delete their API keys atomically so a
+        // "deleted" account can never keep authenticating.
+        let mut tx = self.db.begin().await?;
+
         let result = sqlx::query!(
             r#"
             UPDATE users
@@ -437,8 +486,21 @@ impl<'c> Repository for Users<'c> {
             scrubbed_username,
             id
         )
-        .execute(&mut *self.db)
+        .execute(&mut *tx)
         .await?;
+
+        // Only when we actually transitioned the user to deleted (idempotent on
+        // repeat calls). Hard-delete keys owned by the user (user_id) — these
+        // authenticate as them. Keys they merely created for others (created_by)
+        // belong to those users and are left alone. The api_keys DELETE trigger
+        // emits NOTIFY, so the onwards proxy drops them from its cache at once.
+        if result.rows_affected() > 0 {
+            sqlx::query!(r#"DELETE FROM api_keys WHERE user_id = $1"#, id)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        tx.commit().await?;
 
         Ok(result.rows_affected() > 0)
     }
@@ -484,6 +546,15 @@ impl<'c> Repository for Users<'c> {
                     WHEN $12::boolean THEN false
                     ELSE auto_topup_limit_notification_sent
                 END,
+                auto_topup_soft_failure_count = CASE
+                    WHEN $8::boolean OR $10::boolean THEN 0
+                    ELSE auto_topup_soft_failure_count
+                END,
+                auto_topup_retry_after = CASE
+                    WHEN $8::boolean OR $10::boolean THEN NULL
+                    ELSE auto_topup_retry_after
+                END,
+                zero_data_retention = COALESCE($14, zero_data_retention),
                 updated_at = NOW()
             WHERE id = $1
             RETURNING *
@@ -501,6 +572,7 @@ impl<'c> Repository for Users<'c> {
                 request.auto_topup_threshold.flatten(),
                 request.auto_topup_monthly_limit.is_some() as bool,
                 request.auto_topup_monthly_limit.flatten(),
+                request.zero_data_retention,
             )
             .fetch_optional(&mut *tx)
             .await?
@@ -732,8 +804,8 @@ impl<'c> Users<'c> {
                 external_user_id,
                 email
             );
-            let display_name = crate::auth::utils::generate_random_display_name();
-            tracing::debug!("Generated display name: {}", display_name);
+            let display_name = crate::auth::utils::default_display_name(email);
+            tracing::trace!("Defaulted display name to email prefix");
 
             let create_request = UserCreateDBRequest {
                 username: external_user_id.to_string(),
@@ -895,7 +967,9 @@ impl<'c> Users<'c> {
                    u.auto_topup_amount::decimal(20, 9) as "auto_topup_amount!",
                    c.balance as "checkpoint_balance?",
                    u.auto_topup_monthly_limit::decimal(20, 9) as "auto_topup_monthly_limit?",
-                   u.auto_topup_limit_notification_sent
+                   u.auto_topup_limit_notification_sent,
+                   u.auto_topup_soft_failure_count,
+                   u.invoicing_enabled
             FROM users u
             LEFT JOIN user_balance_checkpoints c ON c.user_id = u.id
             WHERE u.id != '00000000-0000-0000-0000-000000000000'
@@ -903,12 +977,130 @@ impl<'c> Users<'c> {
               AND u.auto_topup_threshold IS NOT NULL
               AND u.auto_topup_amount IS NOT NULL
               AND u.payment_provider_id IS NOT NULL
+              AND (u.auto_topup_retry_after IS NULL OR u.auto_topup_retry_after <= NOW())
             "#,
         )
         .fetch_all(&mut *self.db)
         .await?;
 
         Ok(rows)
+    }
+
+    /// Apply a soft auto-top-up decline if the caller's observed failure count
+    /// is still current. Returns false when another poller already applied the
+    /// same decline transition.
+    #[instrument(skip(self), fields(user_id = %abbrev_uuid(&user_id), expected_failure_count), err)]
+    pub async fn apply_auto_topup_soft_decline(&mut self, user_id: UserId, expected_failure_count: i32) -> Result<bool> {
+        let result = if expected_failure_count == 0 {
+            sqlx::query!(
+                r#"
+                UPDATE users
+                SET auto_topup_soft_failure_count = 1,
+                    auto_topup_retry_after = NOW() + INTERVAL '24 hours',
+                    updated_at = NOW()
+                WHERE id = $1
+                  AND auto_topup_soft_failure_count = $2
+                  AND auto_topup_amount IS NOT NULL
+                  AND auto_topup_threshold IS NOT NULL
+                "#,
+                user_id,
+                expected_failure_count,
+            )
+            .execute(&mut *self.db)
+            .await?
+        } else {
+            sqlx::query!(
+                r#"
+                UPDATE users
+                SET auto_topup_amount = NULL,
+                    auto_topup_threshold = NULL,
+                    auto_topup_monthly_limit = NULL,
+                    auto_topup_soft_failure_count = 0,
+                    auto_topup_retry_after = NULL,
+                    updated_at = NOW()
+                WHERE id = $1
+                  AND auto_topup_soft_failure_count = $2
+                  AND auto_topup_amount IS NOT NULL
+                  AND auto_topup_threshold IS NOT NULL
+                "#,
+                user_id,
+                expected_failure_count,
+            )
+            .execute(&mut *self.db)
+            .await?
+        };
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Pause auto top-up after a transient provider failure without counting
+    /// it as a card decline.
+    ///
+    /// Returns false when another poller already applied the pause.
+    #[instrument(skip(self), fields(user_id = %abbrev_uuid(&user_id)), err)]
+    pub async fn pause_auto_topup_after_provider_failure(&mut self, user_id: UserId) -> Result<bool> {
+        let result = sqlx::query!(
+            r#"
+            UPDATE users
+            SET auto_topup_retry_after = NOW() + INTERVAL '24 hours',
+                updated_at = NOW()
+            WHERE id = $1
+              AND auto_topup_amount IS NOT NULL
+              AND auto_topup_threshold IS NOT NULL
+              AND (auto_topup_retry_after IS NULL OR auto_topup_retry_after <= NOW())
+            "#,
+            user_id,
+        )
+        .execute(&mut *self.db)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Disable auto top-up after a hard card decline.
+    ///
+    /// Returns false when auto top-up was already disabled by another poller.
+    #[instrument(skip(self), fields(user_id = %abbrev_uuid(&user_id)), err)]
+    pub async fn disable_auto_topup_after_hard_decline(&mut self, user_id: UserId) -> Result<bool> {
+        let result = sqlx::query!(
+            r#"
+            UPDATE users
+            SET auto_topup_amount = NULL,
+                auto_topup_threshold = NULL,
+                auto_topup_monthly_limit = NULL,
+                auto_topup_soft_failure_count = 0,
+                auto_topup_retry_after = NULL,
+                updated_at = NOW()
+            WHERE id = $1
+              AND auto_topup_amount IS NOT NULL
+              AND auto_topup_threshold IS NOT NULL
+            "#,
+            user_id,
+        )
+        .execute(&mut *self.db)
+        .await?;
+
+        Ok(result.rows_affected() == 1)
+    }
+
+    /// Clear decline backoff state after a successful charge.
+    #[instrument(skip(self), fields(user_id = %abbrev_uuid(&user_id)), err)]
+    pub async fn reset_auto_topup_failure_state(&mut self, user_id: UserId) -> Result<()> {
+        sqlx::query!(
+            r#"
+            UPDATE users
+            SET auto_topup_soft_failure_count = 0,
+                auto_topup_retry_after = NULL,
+                updated_at = NOW()
+            WHERE id = $1
+              AND (auto_topup_soft_failure_count != 0 OR auto_topup_retry_after IS NOT NULL)
+            "#,
+            user_id,
+        )
+        .execute(&mut *self.db)
+        .await?;
+
+        Ok(())
     }
 
     /// Set the payment provider ID for a user if it's not already set
@@ -925,6 +1117,33 @@ impl<'c> Users<'c> {
         .rows_affected();
 
         Ok(rows_affected > 0)
+    }
+
+    /// Mark a user as verified. Called from the Stripe payment-success paths once
+    /// real money has moved (completed checkout, successful auto-topup charge).
+    /// The onwards sync uses this flag to pick between the verified and unverified
+    /// rate-limit tiers.
+    #[instrument(skip(self), err)]
+    pub async fn set_verified(&mut self, user_id: UserId) -> Result<bool> {
+        let rows_affected = sqlx::query!("UPDATE users SET verified = true WHERE id = $1 AND verified = false", user_id)
+            .execute(&mut *self.db)
+            .await?
+            .rows_affected();
+
+        Ok(rows_affected > 0)
+    }
+
+    /// Whether a user (or organization) is verified. A single-row primary-key
+    /// lookup used on the submission path to gate the unverified upload-volume
+    /// cap. A missing row counts as unverified.
+    #[instrument(skip(self), err)]
+    pub async fn is_verified(&mut self, user_id: UserId) -> Result<bool> {
+        let verified = sqlx::query_scalar!("SELECT verified FROM users WHERE id = $1", user_id)
+            .fetch_optional(&mut *self.db)
+            .await?
+            .unwrap_or(false);
+
+        Ok(verified)
     }
 }
 
@@ -961,6 +1180,77 @@ mod tests {
         assert_eq!(user.email, "test@example.com");
         assert_eq!(user.display_name, Some("Test User".to_string()));
         assert_eq!(user.roles, vec![Role::StandardUser]);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_delete_user_hard_deletes_api_keys(pool: PgPool) {
+        use crate::db::models::api_keys::ApiKeyCreateDBRequest;
+        let mut conn = pool.acquire().await.unwrap();
+
+        let user = {
+            let mut repo = Users::new(&mut conn);
+            repo.create(&UserCreateDBRequest::from(UserCreate {
+                username: "doomed".to_string(),
+                email: "doomed@example.com".to_string(),
+                display_name: Some("Doomed".to_string()),
+                avatar_url: None,
+                roles: vec![Role::StandardUser],
+            }))
+            .await
+            .unwrap()
+        };
+
+        {
+            let mut keys = ApiKeys::new(&mut conn);
+            keys.create(&ApiKeyCreateDBRequest {
+                user_id: user.id,
+                name: "doomed-key".to_string(),
+                description: None,
+                purpose: ApiKeyPurpose::Realtime,
+                requests_per_second: None,
+                burst_size: None,
+                created_by: user.id,
+                spend_limit: None,
+                spend_limit_interval: None,
+            })
+            .await
+            .unwrap();
+        }
+
+        // create() also pre-provisions hidden Batch + Playground keys, so the
+        // user owns several keys here; the point is delete() removes them all.
+        let before: i64 = sqlx::query_scalar!(r#"SELECT COUNT(*) as "c!" FROM api_keys WHERE user_id = $1"#, user.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(before >= 1, "user should own at least the realtime key");
+
+        let deleted = {
+            let mut repo = Users::new(&mut conn);
+            repo.delete(user.id).await.unwrap()
+        };
+        assert!(deleted);
+
+        // Keys are hard-deleted and the user row is scrubbed/soft-deleted.
+        let after: i64 = sqlx::query_scalar!(r#"SELECT COUNT(*) as "c!" FROM api_keys WHERE user_id = $1"#, user.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(after, 0);
+        let row = sqlx::query!(r#"SELECT is_deleted, email FROM users WHERE id = $1"#, user.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(row.is_deleted);
+        assert!(row.email.starts_with("deleted-"));
+
+        // Idempotent: a second delete is a no-op, not an error.
+        let again = {
+            let mut repo = Users::new(&mut conn);
+            repo.delete(user.id).await.unwrap()
+        };
+        assert!(!again);
     }
 
     #[sqlx::test]
@@ -1030,6 +1320,7 @@ mod tests {
             auto_topup_amount: None,
             auto_topup_threshold: None,
             auto_topup_monthly_limit: None,
+            zero_data_retention: None,
         };
 
         let updated_user = repo.update(created_user.id, &update_request).await.unwrap();
@@ -1051,6 +1342,7 @@ mod tests {
             auto_topup_amount: None,
             auto_topup_threshold: None,
             auto_topup_monthly_limit: None,
+            zero_data_retention: None,
         };
 
         let updated_user = repo.update(created_user.id, &update_request).await.unwrap();
@@ -1086,6 +1378,7 @@ mod tests {
                 auto_topup_amount: None,
                 auto_topup_threshold: None,
                 auto_topup_monthly_limit: None,
+                zero_data_retention: None,
             };
             repo.update(user.id, &update).await.unwrap();
         }
@@ -1098,7 +1391,6 @@ mod tests {
             let mut credits = Credits::new(&mut conn);
             let grant = CreditTransactionCreateDBRequest::admin_grant(user.id, user.id, amount, None);
             credits.create_transaction(&grant).await.unwrap();
-            credits.refresh_checkpoint(user.id).await.unwrap();
         }
 
         user.id
@@ -1132,8 +1424,9 @@ mod tests {
 
     #[sqlx::test]
     #[test_log::test]
-    async fn test_users_with_threshold_returns_user_without_checkpoint(pool: PgPool) {
-        // Create user with threshold but no credits (so no checkpoint)
+    async fn test_users_with_threshold_returns_user_without_credits(pool: PgPool) {
+        // Create user with threshold but no credits: the read model is total,
+        // so even a zero-transaction user has a checkpoint row at balance 0.
         let user_id = create_user_with_balance(&pool, "0", Some(2.0)).await;
 
         let mut conn = pool.acquire().await.unwrap();
@@ -1141,7 +1434,7 @@ mod tests {
         let result = users.users_with_low_balance_threshold().await.unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, user_id);
-        assert!(result[0].checkpoint_balance.is_none());
+        assert_eq!(result[0].checkpoint_balance, Some(Decimal::ZERO));
     }
 
     #[sqlx::test]
@@ -1193,7 +1486,6 @@ mod tests {
         let mut credits = Credits::new(&mut conn);
         let grant = CreditTransactionCreateDBRequest::admin_grant(user_id, user_id, Decimal::from_str("10.00").unwrap(), None);
         credits.create_transaction(&grant).await.unwrap();
-        credits.refresh_checkpoint(user_id).await.unwrap();
         drop(conn);
 
         // Poll again: the clear_recovered CTE should reset the flag,
@@ -1233,7 +1525,6 @@ mod tests {
             api_key_id: None,
         };
         credits.create_transaction(&deduct).await.unwrap();
-        credits.refresh_checkpoint(user_id).await.unwrap();
         drop(conn);
 
         // 3. Poll: user should appear
@@ -1254,7 +1545,6 @@ mod tests {
         let mut credits = Credits::new(&mut conn);
         let grant = CreditTransactionCreateDBRequest::admin_grant(user_id, user_id, Decimal::from_str("50.00").unwrap(), None);
         credits.create_transaction(&grant).await.unwrap();
-        credits.refresh_checkpoint(user_id).await.unwrap();
         drop(conn);
 
         // 6. Poll: clear_recovered CTE resets the flag, user above threshold → not returned
@@ -1277,7 +1567,6 @@ mod tests {
             api_key_id: None,
         };
         credits.create_transaction(&deduct2).await.unwrap();
-        credits.refresh_checkpoint(user_id).await.unwrap();
         drop(conn);
 
         // 8. Poll: user should appear again (flag was cleared by step 6)
@@ -1307,7 +1596,6 @@ mod tests {
             api_key_id: None,
         };
         credits.create_transaction(&deduct).await.unwrap();
-        credits.refresh_checkpoint(user_id).await.unwrap();
         drop(conn);
 
         let mut conn = pool.acquire().await.unwrap();
@@ -1339,6 +1627,7 @@ mod tests {
             auto_topup_amount: None,
             auto_topup_threshold: None,
             auto_topup_monthly_limit: None,
+            zero_data_retention: None,
         };
         let updated = users.update(user_id, &update).await.unwrap();
         assert!(!updated.low_balance_notification_sent);
@@ -1390,6 +1679,42 @@ mod tests {
     }
 
     #[sqlx::test]
+    async fn test_set_verified_flips_flag_idempotently(pool: PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+
+        let user_id = {
+            let mut repo = Users::new(&mut conn);
+            let create = UserCreateDBRequest::from(UserCreate {
+                username: format!("verify_{}", Uuid::new_v4().simple()),
+                email: format!("verify_{}@example.com", Uuid::new_v4().simple()),
+                display_name: Some("Verify Me".to_string()),
+                avatar_url: None,
+                roles: vec![Role::StandardUser],
+            });
+            repo.create(&create).await.unwrap().id
+        };
+
+        let initial = sqlx::query_scalar!("SELECT verified FROM users WHERE id = $1", user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!initial, "users should start unverified");
+
+        let mut users = Users::new(&mut conn);
+        let changed = users.set_verified(user_id).await.unwrap();
+        assert!(changed, "first set_verified call should flip the flag");
+
+        let flipped = sqlx::query_scalar!("SELECT verified FROM users WHERE id = $1", user_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(flipped);
+
+        let changed_again = users.set_verified(user_id).await.unwrap();
+        assert!(!changed_again, "second call should be a no-op since user is already verified");
+    }
+
+    #[sqlx::test]
     async fn test_users_with_auto_topup_enabled_excludes_incomplete(pool: PgPool) {
         let mut conn = pool.acquire().await.unwrap();
 
@@ -1421,6 +1746,164 @@ mod tests {
         let result = users.users_with_auto_topup_enabled().await.unwrap();
 
         assert!(result.is_empty(), "Should not include user with missing payment_provider_id");
+    }
+
+    #[sqlx::test]
+    async fn test_auto_topup_decline_first_soft_failure_pauses_for_24_hours(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        sqlx::query!(
+            r#"
+            UPDATE users
+            SET auto_topup_amount = 25.0,
+                auto_topup_threshold = 10.0,
+                payment_provider_id = 'cus_soft_decline'
+            WHERE id = $1
+            "#,
+            user.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let started_at = Utc::now();
+        let mut conn = pool.acquire().await.unwrap();
+        let applied = Users::new(&mut conn).apply_auto_topup_soft_decline(user.id, 0).await.unwrap();
+
+        assert!(applied);
+        let row = sqlx::query!(
+            r#"
+            SELECT auto_topup_amount, auto_topup_threshold,
+                   auto_topup_soft_failure_count, auto_topup_retry_after
+            FROM users
+            WHERE id = $1
+            "#,
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(row.auto_topup_amount, Some(25.0));
+        assert_eq!(row.auto_topup_threshold, Some(10.0));
+        assert_eq!(row.auto_topup_soft_failure_count, 1);
+        let retry_after = row.auto_topup_retry_after.unwrap();
+        assert!(retry_after >= started_at + chrono::Duration::hours(23) + chrono::Duration::minutes(59));
+        assert!(retry_after <= Utc::now() + chrono::Duration::hours(24) + chrono::Duration::minutes(1));
+
+        let candidates = Users::new(&mut conn).users_with_auto_topup_enabled().await.unwrap();
+        assert!(candidates.iter().all(|candidate| candidate.id != user.id));
+    }
+
+    #[sqlx::test]
+    async fn test_auto_topup_decline_second_soft_failure_disables_with_compare_and_set(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        sqlx::query!(
+            r#"
+            UPDATE users
+            SET auto_topup_amount = 25.0,
+                auto_topup_threshold = 10.0,
+                auto_topup_monthly_limit = 100.0,
+                auto_topup_soft_failure_count = 1,
+                auto_topup_retry_after = NOW() - INTERVAL '1 minute',
+                payment_provider_id = 'cus_soft_decline'
+            WHERE id = $1
+            "#,
+            user.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(Users::new(&mut conn).apply_auto_topup_soft_decline(user.id, 1).await.unwrap());
+        assert!(
+            !Users::new(&mut conn).apply_auto_topup_soft_decline(user.id, 1).await.unwrap(),
+            "a stale duplicate transition must not apply twice"
+        );
+
+        let row = sqlx::query!(
+            r#"
+            SELECT auto_topup_amount, auto_topup_threshold,
+                   auto_topup_monthly_limit, auto_topup_soft_failure_count,
+                   auto_topup_retry_after
+            FROM users
+            WHERE id = $1
+            "#,
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(row.auto_topup_amount, None);
+        assert_eq!(row.auto_topup_threshold, None);
+        assert_eq!(row.auto_topup_monthly_limit, None);
+        assert_eq!(row.auto_topup_soft_failure_count, 0);
+        assert_eq!(row.auto_topup_retry_after, None);
+    }
+
+    #[sqlx::test]
+    async fn test_auto_topup_decline_hard_failure_disables_immediately(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        sqlx::query!(
+            r#"
+            UPDATE users
+            SET auto_topup_amount = 25.0,
+                auto_topup_threshold = 10.0,
+                auto_topup_monthly_limit = 100.0,
+                payment_provider_id = 'cus_hard_decline'
+            WHERE id = $1
+            "#,
+            user.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        assert!(Users::new(&mut conn).disable_auto_topup_after_hard_decline(user.id).await.unwrap());
+        assert!(!Users::new(&mut conn).disable_auto_topup_after_hard_decline(user.id).await.unwrap());
+
+        let row = sqlx::query!(
+            "SELECT auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit FROM users WHERE id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.auto_topup_amount, None);
+        assert_eq!(row.auto_topup_threshold, None);
+        assert_eq!(row.auto_topup_monthly_limit, None);
+    }
+
+    #[sqlx::test]
+    async fn test_auto_topup_decline_reset_clears_failure_state(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        sqlx::query!(
+            r#"
+            UPDATE users
+            SET auto_topup_soft_failure_count = 1,
+                auto_topup_retry_after = NOW() + INTERVAL '24 hours'
+            WHERE id = $1
+            "#,
+            user.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        Users::new(&mut conn).reset_auto_topup_failure_state(user.id).await.unwrap();
+
+        let row = sqlx::query!(
+            "SELECT auto_topup_soft_failure_count, auto_topup_retry_after FROM users WHERE id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.auto_topup_soft_failure_count, 0);
+        assert_eq!(row.auto_topup_retry_after, None);
     }
 
     #[sqlx::test]

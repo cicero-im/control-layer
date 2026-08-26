@@ -43,9 +43,10 @@ use crate::{
 )]
 #[tracing::instrument(skip_all)]
 pub async fn get_registration_info<P: PoolProvider>(State(state): State<AppState<P>>) -> Result<Json<RegistrationInfo>, Error> {
+    let config = state.current_config();
     Ok(Json(RegistrationInfo {
-        enabled: state.config.auth.native.enabled && state.config.auth.native.allow_registration,
-        message: if state.config.auth.native.enabled && state.config.auth.native.allow_registration {
+        enabled: config.auth.native.enabled && config.auth.native.allow_registration,
+        message: if config.auth.native.enabled && config.auth.native.allow_registration {
             "Registration is enabled".to_string()
         } else {
             "Registration is disabled".to_string()
@@ -74,22 +75,23 @@ pub async fn register<P: PoolProvider>(
     State(state): State<AppState<P>>,
     Json(request): Json<RegisterRequest>,
 ) -> Result<RegisterResponse, Error> {
+    let config = state.current_config();
     // Check if native auth is enabled
-    if !state.config.auth.native.enabled {
+    if !config.auth.native.enabled {
         return Err(Error::BadRequest {
             message: "Native authentication is disabled".to_string(),
         });
     }
 
     // Check if registration is allowed
-    if !state.config.auth.native.allow_registration {
+    if !config.auth.native.allow_registration {
         return Err(Error::BadRequest {
             message: "User registration is disabled".to_string(),
         });
     }
 
     // Validate password length
-    let password_config = &state.config.auth.native.password;
+    let password_config = &config.auth.native.password;
     if request.password.len() < password_config.min_length {
         return Err(Error::BadRequest {
             message: format!("Password must be at least {} characters", password_config.min_length),
@@ -123,9 +125,9 @@ pub async fn register<P: PoolProvider>(
         .map_err(|e| Error::Internal {
             operation: format!("spawn password hashing task: {e}"),
         })??;
-    // Generate a random display name if not provided
+    // Default the display name to the email prefix when not provided
     let display_name = if request.display_name.is_none() {
-        Some(crate::auth::utils::generate_random_display_name())
+        Some(crate::auth::utils::default_display_name(&request.email))
     } else {
         request.display_name
     };
@@ -136,7 +138,7 @@ pub async fn register<P: PoolProvider>(
         display_name,
         avatar_url: None,
         is_admin: false,
-        roles: state.config.auth.default_user_roles.clone(),
+        roles: config.auth.default_user_roles.clone(),
         auth_source: "native".to_string(),
         password_hash: Some(password_hash),
         external_user_id: None,
@@ -145,7 +147,7 @@ pub async fn register<P: PoolProvider>(
     let created_user = user_repo.create(&create_request).await?;
 
     // Give initial credits to standard users if configured
-    let initial_credits = state.config.credits.initial_credits_for_standard_users;
+    let initial_credits = config.credits.initial_credits_for_standard_users;
     if initial_credits > rust_decimal::Decimal::ZERO && create_request.roles.contains(&Role::StandardUser) {
         let mut credits_repo = Credits::new(&mut tx);
         let request = CreditTransactionCreateDBRequest::admin_grant(
@@ -159,8 +161,11 @@ pub async fn register<P: PoolProvider>(
 
     tx.commit().await.map_err(|e| Error::Database(e.into()))?;
 
+    // user.created webhook deliveries are created by the notification poller
+    // via PG LISTEN/NOTIFY on the users table.
+
     // Create sample files for new user if enabled (non-blocking, failures are logged)
-    if state.config.sample_files.enabled && state.config.batches.enabled {
+    if config.sample_files.enabled && config.batches.enabled {
         let user_id = created_user.id;
         let state_clone = state.clone();
         tokio::spawn(async move {
@@ -174,10 +179,10 @@ pub async fn register<P: PoolProvider>(
     let current_user = CurrentUser::from(created_user);
 
     // Create session token
-    let token = session::create_session_token(&current_user, &state.config)?;
+    let token = session::create_session_token(&current_user, &config)?;
 
     // Set session cookie
-    let cookie = create_session_cookie(&token, &state.config);
+    let cookie = create_session_cookie(&token, &config);
 
     let auth_response = AuthResponse {
         user: user_response,
@@ -195,6 +200,7 @@ pub async fn register<P: PoolProvider>(
 pub async fn create_sample_files_for_new_user<P: PoolProvider>(state: &AppState<P>, user_id: Uuid) -> Result<(), Error> {
     use crate::db::handlers::deployments::DeploymentFilter;
     use crate::sample_files;
+    let config = state.current_config();
 
     let mut conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
 
@@ -214,7 +220,7 @@ pub async fn create_sample_files_for_new_user<P: PoolProvider>(state: &AppState<
     let accessible_deployments = deployments_repo.list(&filter).await.map_err(Error::Database)?;
 
     // Construct batch execution endpoint
-    let endpoint = format!("http://{}:{}/ai", state.config.host, state.config.port);
+    let endpoint = format!("http://{}:{}/ai", config.host, config.port);
 
     // Create sample files using the sample_files module
     let created_files = sample_files::create_sample_files_for_user(
@@ -223,7 +229,7 @@ pub async fn create_sample_files_for_new_user<P: PoolProvider>(state: &AppState<
         &api_key,
         &endpoint,
         &accessible_deployments,
-        &state.config.sample_files,
+        &config.sample_files,
     )
     .await?;
 
@@ -251,9 +257,10 @@ pub async fn create_sample_files_for_new_user<P: PoolProvider>(state: &AppState<
 )]
 #[tracing::instrument(skip_all)]
 pub async fn get_login_info<P: PoolProvider>(State(state): State<AppState<P>>) -> Result<Json<LoginInfo>, Error> {
+    let config = state.current_config();
     Ok(Json(LoginInfo {
-        enabled: state.config.auth.native.enabled,
-        message: if state.config.auth.native.enabled {
+        enabled: config.auth.native.enabled,
+        message: if config.auth.native.enabled {
             "Native login is enabled".to_string()
         } else {
             "Native login is disabled".to_string()
@@ -278,8 +285,9 @@ pub async fn get_login_info<P: PoolProvider>(State(state): State<AppState<P>>) -
 )]
 #[tracing::instrument(skip_all)]
 pub async fn login<P: PoolProvider>(State(state): State<AppState<P>>, Json(request): Json<LoginRequest>) -> Result<LoginResponse, Error> {
+    let config = state.current_config();
     // Check if native auth is enabled
-    if !state.config.auth.native.enabled {
+    if !config.auth.native.enabled {
         return Err(Error::BadRequest {
             message: "Native authentication is disabled".to_string(),
         });
@@ -320,10 +328,10 @@ pub async fn login<P: PoolProvider>(State(state): State<AppState<P>>, Json(reque
     let current_user = CurrentUser::from(user);
 
     // Create session token
-    let token = session::create_session_token(&current_user, &state.config)?;
+    let token = session::create_session_token(&current_user, &config)?;
 
     // Set session cookie
-    let cookie = create_session_cookie(&token, &state.config);
+    let cookie = create_session_cookie(&token, &config);
 
     let auth_response = AuthResponse {
         user: user_response,
@@ -347,19 +355,27 @@ pub async fn login<P: PoolProvider>(State(state): State<AppState<P>>, Json(reque
 )]
 #[tracing::instrument(skip_all)]
 pub async fn logout<P: PoolProvider>(State(state): State<AppState<P>>) -> Result<LogoutResponse, Error> {
-    let session_config = &state.config.auth.native.session;
+    let config = state.current_config();
+    let session_config = &config.auth.native.session;
     let secure = if session_config.cookie_secure { "; Secure" } else { "" };
+
+    // Domain attribute for cross-subdomain cookies
+    let domain = session_config
+        .cookie_domain
+        .as_ref()
+        .map(|d| format!("; Domain={d}"))
+        .unwrap_or_default();
 
     // Clear session cookie
     let cookie = format!(
-        "{}=; Path=/; HttpOnly{}; SameSite={}; Max-Age=0",
-        session_config.cookie_name, secure, session_config.cookie_same_site
+        "{}=; Path=/; HttpOnly{}{}; SameSite={}; Max-Age=0",
+        session_config.cookie_name, secure, domain, session_config.cookie_same_site
     );
 
     // Also clear the active organization cookie
     let org_cookie = format!(
-        "dw_active_org=; Path=/; HttpOnly{}; SameSite={}; Max-Age=0",
-        secure, session_config.cookie_same_site
+        "dw_active_org=; Path=/; HttpOnly{}{}; SameSite={}; Max-Age=0",
+        secure, domain, session_config.cookie_same_site
     );
 
     let auth_response = AuthSuccessResponse {
@@ -394,8 +410,9 @@ pub async fn request_password_reset<P: PoolProvider>(
     State(state): State<AppState<P>>,
     Json(request): Json<PasswordResetRequest>,
 ) -> Result<Json<PasswordResetResponse>, Error> {
+    let config = state.current_config();
     // Check if native auth is enabled
-    if !state.config.auth.native.enabled {
+    if !config.auth.native.enabled {
         return Err(Error::BadRequest {
             message: "Native authentication is disabled".to_string(),
         });
@@ -415,10 +432,10 @@ pub async fn request_password_reset<P: PoolProvider>(
     {
         // Only send reset email for native auth users (have password_hash)
         // Create reset token
-        let (raw_token, token) = token_repo.create_for_user(user.id, &state.config).await?;
+        let (raw_token, token) = token_repo.create_for_user(user.id, &config).await?;
 
         // Send email with token ID
-        let email_service = EmailService::new(&state.config)?;
+        let email_service = EmailService::new(&config)?;
         email_service
             .send_password_reset_email(&user.email, user.display_name.as_deref(), &token.id, &raw_token)
             .await?;
@@ -451,15 +468,16 @@ pub async fn confirm_password_reset<P: PoolProvider>(
     Path(token_id): Path<Uuid>,
     Json(request): Json<PasswordResetConfirmRequest>,
 ) -> Result<Json<PasswordResetResponse>, Error> {
+    let config = state.current_config();
     // Check if native auth is enabled
-    if !state.config.auth.native.enabled {
+    if !config.auth.native.enabled {
         return Err(Error::BadRequest {
             message: "Native authentication is disabled".to_string(),
         });
     }
 
     // Validate password length
-    let password_config = &state.config.auth.native.password;
+    let password_config = &config.auth.native.password;
     if request.new_password.len() < password_config.min_length {
         return Err(Error::BadRequest {
             message: format!("Password must be at least {} characters", password_config.min_length),
@@ -496,6 +514,7 @@ pub async fn confirm_password_reset<P: PoolProvider>(
         auto_topup_amount: None,
         auto_topup_threshold: None,
         auto_topup_monthly_limit: None,
+        zero_data_retention: None,
     };
 
     let mut tx = state.db.write().begin().await.unwrap();
@@ -557,8 +576,9 @@ pub async fn change_password<P: PoolProvider>(
     current_user: CurrentUser,
     Json(request): Json<ChangePasswordRequest>,
 ) -> Result<Json<AuthSuccessResponse>, Error> {
+    let config = state.current_config();
     // Check if native auth is enabled
-    if !state.config.auth.native.enabled {
+    if !config.auth.native.enabled {
         return Err(Error::BadRequest {
             message: "Native authentication is disabled".to_string(),
         });
@@ -593,7 +613,7 @@ pub async fn change_password<P: PoolProvider>(
     }
 
     // Validate new password length
-    let password_config = &state.config.auth.native.password;
+    let password_config = &config.auth.native.password;
     if request.new_password.len() < password_config.min_length {
         return Err(Error::BadRequest {
             message: format!("Password must be at least {} characters", password_config.min_length),
@@ -631,6 +651,7 @@ pub async fn change_password<P: PoolProvider>(
         auto_topup_amount: None,
         auto_topup_threshold: None,
         auto_topup_monthly_limit: None,
+        zero_data_retention: None,
     };
 
     user_repo.update(current_user.id, &update_request).await?;
@@ -646,10 +667,258 @@ fn create_session_cookie(token: &str, config: &crate::config::Config) -> String 
     let max_age = session_config.timeout.as_secs();
 
     let secure = if session_config.cookie_secure { "; Secure" } else { "" };
+    let domain = session_config
+        .cookie_domain
+        .as_ref()
+        .map(|d| format!("; Domain={d}"))
+        .unwrap_or_default();
     format!(
-        "{}={}; Path=/; HttpOnly{}; SameSite={}; Max-Age={}",
-        session_config.cookie_name, token, secure, session_config.cookie_same_site, max_age
+        "{}={}; Path=/; HttpOnly{}{}; SameSite={}; Max-Age={}",
+        session_config.cookie_name, token, secure, domain, session_config.cookie_same_site, max_age
     )
+}
+
+// ---------------------------------------------------------------------------
+// CLI login callback (localhost redirect)
+// ---------------------------------------------------------------------------
+//
+// GET /admin/api/v1/auth/cli-callback
+//   - Browser redirects here after SSO authentication
+//   - Creates inference + platform API keys in a single transaction
+//   - Redirects to http://127.0.0.1:{port}/callback with keys in query params
+//   - Keys only go to 127.0.0.1 — same pattern as GitHub CLI, gcloud, etc.
+//   - Security headers prevent caching and referrer leakage
+
+/// Query params for the CLI callback.
+#[derive(Debug, serde::Deserialize)]
+pub struct CliCallbackQuery {
+    /// Localhost port where the CLI is listening (1024–65535).
+    pub port: u16,
+    /// CSRF state token generated by the CLI.
+    pub state: String,
+    /// Optional org slug or display name to create org-scoped keys.
+    pub org: Option<String>,
+}
+
+/// CLI login callback.
+///
+/// Called after the user authenticates via SSO. Creates a pair of API keys
+/// and a short-lived one-time authorization code. Redirects to the CLI's
+/// localhost server with the code (no secrets in the URL).
+///
+/// This endpoint accepts SSO cookie, proxy-header, or native JWT session
+/// authentication. API key Bearer auth is explicitly rejected to prevent
+/// privilege escalation (a realtime key minting a platform key).
+// Not included in OpenAPI spec — internal endpoint for CLI login flow.
+#[tracing::instrument(skip_all)]
+pub async fn cli_callback<P: PoolProvider>(
+    State(state): State<AppState<P>>,
+    headers: axum::http::HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<CliCallbackQuery>,
+    current_user: CurrentUser,
+) -> Result<axum::response::Response, Error> {
+    use crate::db::handlers::organizations::Organizations;
+    use axum::response::IntoResponse;
+
+    // Reject Bearer token authentication — only SSO cookie/proxy-header allowed.
+    // This prevents a realtime key holder from minting a platform key.
+    // Other Authorization schemes (e.g., ID tokens from SSO proxies) are allowed.
+    if let Some(auth_header) = headers.get(axum::http::header::AUTHORIZATION)
+        && auth_header.to_str().is_ok_and(|s| s.starts_with("Bearer "))
+    {
+        return Err(Error::Unauthenticated {
+            message: Some("CLI callback must be accessed via browser SSO, not API keys.".to_string()),
+        });
+    }
+
+    // Validate port: reject 0 and privileged ports
+    if query.port < 1024 {
+        return Err(Error::BadRequest {
+            message: format!("Invalid port: {}. Must be between 1024 and 65535.", query.port),
+        });
+    }
+
+    let user_id = current_user.id;
+    let user_username = current_user.username.clone();
+
+    // Resolved account context for key creation
+    struct AccountContext {
+        target_user_id: crate::types::UserId,
+        account_name: String,
+        org_id: Option<String>,
+    }
+
+    // Determine target user for key creation (personal or org-scoped)
+    let ctx = if let Some(ref org_slug) = query.org {
+        // Use primary pool for strongly consistent reads — org membership is
+        // security-sensitive, so we can't risk stale replica data.
+        let mut pool_conn = state.db.write().acquire().await.map_err(|e| Error::Database(e.into()))?;
+        let mut org_repo = Organizations::new(&mut pool_conn);
+        let memberships = org_repo.list_user_organizations(user_id).await.map_err(Error::Database)?;
+
+        let org_ids: Vec<crate::types::UserId> = memberships.iter().map(|m| m.organization_id).collect();
+        let mut users_repo = crate::db::handlers::Users::new(&mut pool_conn);
+        let org_map = users_repo.get_bulk(org_ids).await.map_err(Error::Database)?;
+
+        let matched_org = memberships.iter().find_map(|m| {
+            org_map.get(&m.organization_id).and_then(|org| {
+                let matches = org.username.eq_ignore_ascii_case(org_slug)
+                    || org.display_name.as_deref().is_some_and(|dn| dn.eq_ignore_ascii_case(org_slug));
+                if matches {
+                    Some((m.organization_id, org.username.clone(), org.display_name.clone()))
+                } else {
+                    None
+                }
+            })
+        });
+
+        match matched_org {
+            Some((org_id, org_username, _org_display_name)) => AccountContext {
+                target_user_id: org_id,
+                // "hamish@acme-corp" — unique, human-readable
+                account_name: format!("{}@{}", user_username, org_username),
+                org_id: Some(org_id.to_string()),
+            },
+            None => {
+                return Err(Error::BadRequest {
+                    message: format!("Organization '{}' not found or you are not a member.", org_slug),
+                });
+            }
+        }
+    } else {
+        AccountContext {
+            target_user_id: user_id,
+            account_name: user_username.clone(),
+            org_id: None,
+        }
+    };
+
+    // Create API keys + auth code in a single transaction
+    let mut tx = state.db.write().begin().await.map_err(|e| Error::Database(e.into()))?;
+
+    // Include a timestamp in key names to avoid unique constraint conflicts
+    // when a user logs in from multiple machines or re-logs on the same machine.
+    let timestamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+
+    let inference_key = {
+        let mut repo = ApiKeys::new(&mut tx);
+        repo.create(&crate::db::models::api_keys::ApiKeyCreateDBRequest {
+            user_id: ctx.target_user_id,
+            name: format!("DW CLI inference ({})", timestamp),
+            description: Some("Created by dw login".to_string()),
+            purpose: ApiKeyPurpose::Realtime,
+            requests_per_second: None,
+            burst_size: None,
+            created_by: user_id,
+            spend_limit: None,
+            spend_limit_interval: None,
+        })
+        .await
+        .map_err(Error::Database)?
+    };
+
+    let platform_key = {
+        let mut repo = ApiKeys::new(&mut tx);
+        repo.create(&crate::db::models::api_keys::ApiKeyCreateDBRequest {
+            user_id: ctx.target_user_id,
+            name: format!("DW CLI platform ({})", timestamp),
+            description: Some("Created by dw login".to_string()),
+            purpose: ApiKeyPurpose::Platform,
+            requests_per_second: None,
+            burst_size: None,
+            created_by: user_id,
+            spend_limit: None,
+            spend_limit_interval: None,
+        })
+        .await
+        .map_err(Error::Database)?
+    };
+
+    // Fetch user info for the response
+    let (email, display_name, org_name) = if ctx.org_id.is_some() {
+        // Org context: get the individual's info from api_keys.created_by
+        let key_row = sqlx::query!("SELECT created_by FROM api_keys WHERE id = $1", inference_key.id,)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| Error::Database(e.into()))?;
+
+        let individual = {
+            let mut repo = crate::db::handlers::Users::new(&mut tx);
+            repo.get_by_id(key_row.created_by)
+                .await
+                .map_err(Error::Database)?
+                .ok_or_else(|| Error::Internal {
+                    operation: "CLI callback: creator not found".to_string(),
+                })?
+        };
+
+        let org = {
+            let mut repo = crate::db::handlers::Users::new(&mut tx);
+            repo.get_by_id(ctx.target_user_id)
+                .await
+                .map_err(Error::Database)?
+                .ok_or_else(|| Error::Internal {
+                    operation: "CLI callback: org not found".to_string(),
+                })?
+        };
+
+        (
+            individual.email,
+            individual.display_name.unwrap_or(individual.username),
+            Some(org.display_name.unwrap_or(org.username)),
+        )
+    } else {
+        let user = {
+            let mut repo = crate::db::handlers::Users::new(&mut tx);
+            repo.get_by_id(ctx.target_user_id)
+                .await
+                .map_err(Error::Database)?
+                .ok_or_else(|| Error::Internal {
+                    operation: "CLI callback: user not found".to_string(),
+                })?
+        };
+        (user.email, user.display_name.unwrap_or(user.username), None)
+    };
+
+    tx.commit().await.map_err(|e| Error::Database(e.into()))?;
+
+    // Redirect to localhost with keys and user info.
+    // Secrets are in the URL but only sent to 127.0.0.1 — they never leave the
+    // machine. This is the same pattern used by GitHub CLI, gcloud, etc.
+    let mut redirect_url = url::Url::parse(&format!("http://127.0.0.1:{}/callback", query.port)).map_err(|e| Error::Internal {
+        operation: format!("build redirect URL: {e}"),
+    })?;
+
+    {
+        let mut params = redirect_url.query_pairs_mut();
+        params.append_pair("state", &query.state);
+        params.append_pair("inference_key", &inference_key.secret);
+        params.append_pair("inference_key_id", &inference_key.id.to_string());
+        params.append_pair("platform_key", &platform_key.secret);
+        params.append_pair("platform_key_id", &platform_key.id.to_string());
+        params.append_pair("user_id", &ctx.target_user_id.to_string());
+        params.append_pair("email", &email);
+        params.append_pair("display_name", &display_name);
+        params.append_pair("account_name", &ctx.account_name);
+        params.append_pair("account_type", if ctx.org_id.is_some() { "organization" } else { "personal" });
+        if let Some(ref org_name) = org_name {
+            params.append_pair("org_name", org_name);
+        }
+        if let Some(ref org_id) = ctx.org_id {
+            params.append_pair("org_id", org_id);
+        }
+    }
+
+    Ok((
+        axum::http::StatusCode::FOUND,
+        [
+            ("location", redirect_url.as_str()),
+            ("cache-control", "no-store"),
+            ("pragma", "no-cache"),
+            ("referrer-policy", "no-referrer"),
+        ],
+    )
+        .into_response())
 }
 
 #[cfg(test)]
@@ -867,18 +1136,8 @@ mod tests {
         let body: AuthResponse = response.json();
         assert_eq!(body.user.email, "autogen@example.com");
 
-        // Verify display name was auto-generated
-        assert!(body.user.display_name.is_some(), "Display name should be auto-generated");
-        let display_name = body.user.display_name.unwrap();
-
-        // Verify format: "{adjective} {noun} {4-digit number}"
-        let parts: Vec<&str> = display_name.split_whitespace().collect();
-        assert_eq!(parts.len(), 3, "Display name should have 3 parts, got: {}", display_name);
-        assert!(
-            parts[2].len() == 4 && parts[2].parse::<u32>().is_ok(),
-            "Third part should be a 4-digit number, got: {}",
-            parts[2]
-        );
+        // Verify display name defaulted to the email prefix
+        assert_eq!(body.user.display_name.as_deref(), Some("autogen"));
     }
 
     #[sqlx::test]
@@ -2111,5 +2370,241 @@ mod tests {
         // Verify StandardUser was automatically added even though not in config
         assert!(body.user.roles.contains(&Role::StandardUser));
         assert!(body.user.roles.contains(&Role::RequestViewer));
+    }
+
+    #[sqlx::test]
+    async fn test_session_cookie_includes_domain_when_configured(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.native.enabled = true;
+        config.auth.native.allow_registration = true;
+        config.auth.native.session.cookie_domain = Some(".example.com".to_string());
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool, config).await;
+
+        let app = axum::Router::new()
+            .route("/auth/register", axum::routing::post(register))
+            .with_state(state);
+
+        let server = TestServer::new(app).unwrap();
+
+        let response = server
+            .post("/auth/register")
+            .json(&RegisterRequest {
+                username: "domaintest".to_string(),
+                email: "domain@example.com".to_string(),
+                password: "password123".to_string(),
+                display_name: None,
+            })
+            .await;
+
+        response.assert_status(axum::http::StatusCode::CREATED);
+        let cookie = response.headers().get("set-cookie").unwrap().to_str().unwrap();
+        assert!(cookie.contains("Domain=.example.com"), "cookie should include Domain: {cookie}");
+    }
+
+    #[sqlx::test]
+    async fn test_session_cookie_omits_domain_when_not_configured(pool: PgPool) {
+        let mut config = create_test_config();
+        config.auth.native.enabled = true;
+        config.auth.native.allow_registration = true;
+        config.auth.native.session.cookie_domain = None;
+
+        let state = crate::test::utils::create_test_app_state_with_config(pool, config).await;
+
+        let app = axum::Router::new()
+            .route("/auth/register", axum::routing::post(register))
+            .with_state(state);
+
+        let server = TestServer::new(app).unwrap();
+
+        let response = server
+            .post("/auth/register")
+            .json(&RegisterRequest {
+                username: "nodomaintest".to_string(),
+                email: "nodomain@example.com".to_string(),
+                password: "password123".to_string(),
+                display_name: None,
+            })
+            .await;
+
+        response.assert_status(axum::http::StatusCode::CREATED);
+        let cookie = response.headers().get("set-cookie").unwrap().to_str().unwrap();
+        assert!(!cookie.contains("Domain="), "cookie should not include Domain: {cookie}");
+    }
+
+    // -----------------------------------------------------------------------
+    // CLI login callback tests (single-step localhost redirect)
+    // -----------------------------------------------------------------------
+
+    /// Helper: call the CLI callback and parse the redirect Location.
+    async fn cli_callback_request(
+        server: &TestServer,
+        external_id: &str,
+        email: &str,
+        port: u16,
+        state: &str,
+        org: Option<&str>,
+    ) -> axum_test::TestResponse {
+        let mut url_builder = url::Url::parse("http://localhost/admin/api/v1/auth/cli-callback").unwrap();
+        url_builder
+            .query_pairs_mut()
+            .append_pair("port", &port.to_string())
+            .append_pair("state", state);
+        if let Some(org_slug) = org {
+            url_builder.query_pairs_mut().append_pair("org", org_slug);
+        }
+        let url = format!("{}?{}", url_builder.path(), url_builder.query().unwrap_or(""));
+
+        server
+            .get(&url)
+            .add_header("x-doubleword-user", external_id)
+            .add_header("x-doubleword-email", email)
+            .await
+    }
+
+    /// Parse query params from a redirect Location header.
+    fn parse_redirect_params(response: &axum_test::TestResponse) -> std::collections::HashMap<String, String> {
+        let location = response.headers().get("location").unwrap().to_str().unwrap();
+        url::Url::parse(location)
+            .unwrap()
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect()
+    }
+
+    #[sqlx::test]
+    async fn test_cli_login_personal_success(pool: PgPool) {
+        let (server, _bg) = crate::test::utils::create_test_app(pool.clone(), false).await;
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        let external_id = user.external_user_id.unwrap();
+
+        let response = cli_callback_request(&server, &external_id, &user.email, 12345, "test-state", None).await;
+
+        response.assert_status(axum::http::StatusCode::FOUND);
+
+        let location = response.headers().get("location").unwrap().to_str().unwrap();
+        assert!(
+            location.starts_with("http://127.0.0.1:12345/callback?"),
+            "unexpected redirect: {location}"
+        );
+
+        let params = parse_redirect_params(&response);
+
+        // State preserved
+        assert_eq!(params.get("state").unwrap(), "test-state");
+
+        // Keys present
+        assert!(params.contains_key("inference_key"), "missing inference_key");
+        assert!(params.contains_key("platform_key"), "missing platform_key");
+        assert!(params.contains_key("inference_key_id"), "missing inference_key_id");
+        assert!(params.contains_key("platform_key_id"), "missing platform_key_id");
+
+        // User info
+        assert_eq!(params.get("user_id").unwrap(), &user.id.to_string());
+        assert_eq!(
+            params.get("account_name").unwrap(),
+            &user.username,
+            "personal account_name should be the username"
+        );
+        assert_eq!(params.get("account_type").unwrap(), "personal");
+        assert!(!params.contains_key("org_id"));
+        assert!(!params.contains_key("org_name"));
+
+        // Security headers
+        assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+        assert_eq!(response.headers().get("pragma").unwrap(), "no-cache");
+        assert_eq!(response.headers().get("referrer-policy").unwrap(), "no-referrer");
+    }
+
+    #[sqlx::test]
+    async fn test_cli_login_org_success(pool: PgPool) {
+        let (server, _bg) = crate::test::utils::create_test_app(pool.clone(), false).await;
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        let external_id = user.external_user_id.clone().unwrap();
+        let org = crate::test::utils::create_test_org(&pool, user.id).await;
+
+        let response = cli_callback_request(&server, &external_id, &user.email, 54321, "org-state", Some(&org.username)).await;
+
+        response.assert_status(axum::http::StatusCode::FOUND);
+
+        let params = parse_redirect_params(&response);
+        let org_id_str = org.id.to_string();
+
+        assert_eq!(params.get("user_id").unwrap(), &org_id_str, "user_id should be org id");
+        assert_eq!(params.get("org_id").unwrap(), &org_id_str);
+        assert_eq!(params.get("account_type").unwrap(), "organization");
+        assert!(params.contains_key("org_name"), "org_name should be present");
+        assert!(
+            params.get("account_name").unwrap().contains('@'),
+            "org account_name should be username@org-slug, got: {}",
+            params.get("account_name").unwrap()
+        );
+    }
+
+    #[sqlx::test]
+    async fn test_cli_callback_unknown_org(pool: PgPool) {
+        let (server, _bg) = crate::test::utils::create_test_app(pool.clone(), false).await;
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        let external_id = user.external_user_id.unwrap();
+
+        let response = cli_callback_request(&server, &external_id, &user.email, 12345, "s", Some("nonexistent-org")).await;
+
+        response.assert_status(axum::http::StatusCode::BAD_REQUEST);
+
+        // Verify no keys were created (transaction should have rolled back)
+        let mut conn = pool.acquire().await.unwrap();
+        let key_count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM api_keys WHERE created_by = $1 AND name LIKE 'DW CLI%' AND is_deleted = false",
+            user.id
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap()
+        .unwrap_or(0);
+
+        assert_eq!(key_count, 0, "no CLI keys should be created when org lookup fails");
+    }
+
+    #[sqlx::test]
+    async fn test_cli_callback_rejects_api_key_auth(pool: PgPool) {
+        let (server, _bg) = crate::test::utils::create_test_app(pool.clone(), false).await;
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut repo = crate::db::handlers::api_keys::ApiKeys::new(&mut conn);
+        let key = repo
+            .create(&crate::db::models::api_keys::ApiKeyCreateDBRequest {
+                user_id: user.id,
+                name: "test-key".to_string(),
+                description: None,
+                purpose: ApiKeyPurpose::Realtime,
+                requests_per_second: None,
+                burst_size: None,
+                created_by: user.id,
+                spend_limit: None,
+                spend_limit_interval: None,
+            })
+            .await
+            .unwrap();
+        drop(conn);
+
+        let response = server
+            .get("/admin/api/v1/auth/cli-callback?port=12345&state=s")
+            .add_header("authorization", &format!("Bearer {}", key.secret))
+            .await;
+
+        response.assert_status(axum::http::StatusCode::UNAUTHORIZED);
+    }
+
+    #[sqlx::test]
+    async fn test_cli_callback_rejects_invalid_port(pool: PgPool) {
+        let (server, _bg) = crate::test::utils::create_test_app(pool.clone(), false).await;
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        let external_id = user.external_user_id.unwrap();
+
+        for port in [0, 80, 443, 1023] {
+            let response = cli_callback_request(&server, &external_id, &user.email, port, "s", None).await;
+            response.assert_status(axum::http::StatusCode::BAD_REQUEST);
+        }
     }
 }

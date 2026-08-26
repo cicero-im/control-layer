@@ -612,7 +612,7 @@ where
 
     // --- 4. Create new deployments, error if conflicts found ---
     let system_user_id = uuid::Uuid::nil();
-    for (model_name, alias) in create_model_names.into_iter().zip(create_aliases.into_iter()) {
+    for (model_name, alias) in create_model_names.into_iter().zip(create_aliases) {
         if conflict_create_aliases.contains(&alias) {
             return Err(SyncError::AliasConflicts {
                 conflicts: vec![AliasConflict {
@@ -724,6 +724,7 @@ mod tests {
                 id: mock.id,
                 model_name: mock.model_name,
                 alias: mock.alias,
+                display_name: None,
                 created_by: mock.created_by,
                 created_at: chrono::Utc::now(),
                 updated_at: chrono::Utc::now(),
@@ -745,12 +746,19 @@ mod tests {
                 lb_strategy: LoadBalancingStrategy::default(),
                 fallback_enabled: true,
                 fallback_on_rate_limit: true,
-                fallback_on_status: vec![429, 500, 502, 503, 504],
+                fallback_on_status: vec![429, 499, 500, 502, 503, 504],
                 fallback_with_replacement: false,
                 fallback_max_attempts: None,
+                backoff_enabled: false,
+                backoff_initial_ms: 100,
+                backoff_max_ms: 5_000,
+                backoff_factor: 2.0,
+                backoff_jitter: "full".to_string(),
+                backoff_max_total_ms: None,
                 sanitize_responses: true,
                 trusted: false,
                 open_responses_adapter: true,
+                reasoning_translation_overrides: None,
                 allowed_batch_completion_windows: None,
                 metadata: serde_json::Value::Object(serde_json::Map::new()),
             }
@@ -933,6 +941,7 @@ mod tests {
             model_filter: None, // No filter by default - sync all models
             auth_header_name: "Authorization".to_string(),
             auth_header_prefix: "Bearer ".to_string(),
+            reasoning_translation: None,
             created_by: uuid::Uuid::nil(),
             created_at: Utc::now(),
             updated_at: Utc::now(),

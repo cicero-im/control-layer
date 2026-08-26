@@ -72,7 +72,13 @@ use figment::{
     providers::{Env, Format, Yaml},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 use url::Url;
 
 use crate::api::models::users::Role;
@@ -88,7 +94,7 @@ pub static ONWARDS_CONFIG_CHANGED_CHANNEL: &str = "auth_config_changed";
 pub struct Args {
     /// Path to configuration file
     #[arg(short = 'f', long, env = "DWCTL_CONFIG", default_value = "config.yaml")]
-    pub config: String,
+    pub config: PathBuf,
 
     /// Validate configuration and exit without starting the server.
     /// Useful for CI/CD pipelines to catch config errors before deployment.
@@ -170,6 +176,98 @@ pub struct Config {
     pub email: EmailConfig,
     /// Onwards proxy configuration
     pub onwards: OnwardsConfig,
+    /// Optional URL to redirect new users to for onboarding (e.g., "https://onboarding.doubleword.ai")
+    /// When set, users with a null `last_login` will receive this URL in the `/users/current` response.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub onboarding_url: Option<String>,
+    /// Email address where support requests are sent (default: "support@doubleword.ai")
+    pub support_email: String,
+    /// External data source connections configuration
+    #[serde(default)]
+    pub connections: ConnectionsConfig,
+    /// Multi-step Open Responses orchestration configuration. Only the
+    /// safety caps are exposed today; storage and dispatch are wired
+    /// implicitly when the multi-step processor is registered with
+    /// fusillade.
+    #[serde(default)]
+    pub responses: ResponsesConfig,
+    /// Image-input normalisation configuration.
+    ///
+    /// When enabled, image references in `/v1/chat/completions` and
+    /// `/v1/responses` request bodies are routed through a hardened
+    /// content-addressed store before being forwarded to upstream
+    /// providers. See `crate::image_normalizer::config` for the full
+    /// shape and defaults.
+    #[serde(default)]
+    pub image_normalizer: crate::image_normalizer::ImageNormalizerConfig,
+    /// Encrypted key custody (Redis-backed wrapped-key store). Currently used by
+    /// zero-data-retention flex requests to hold per-request body keys; absent
+    /// (the default) leaves ZDR disabled.
+    #[serde(default)]
+    pub keystore: Option<crate::keystore::KeystoreConfig>,
+    /// OpenAPI spec exposure controls. Defaults disable the Admin spec
+    /// (which describes internal management endpoints) and enable the
+    /// AI spec (which mirrors the publicly-documented OpenAI surface).
+    /// Both surfaces require authentication regardless of these flags.
+    #[serde(default)]
+    pub openapi: OpenApiConfig,
+    /// Cached-input pricing (the dwctl-owned cache layer): the on/off flag, the
+    /// tokenizer-svc URL, and the default pricing multipliers. See [`CacheConfig`].
+    #[serde(default)]
+    pub cache: CacheConfig,
+}
+
+/// Controls exposure of the OpenAPI specs and Scalar doc UIs.
+///
+/// Both surfaces are mounted by default but always require
+/// authentication. The Admin spec additionally requires an admin-level
+/// identity (PlatformManager role, the admin user, or a `platform`-
+/// purpose API key) — inference `sk-*` keys, StandardUsers, and
+/// RequestViewers are rejected. Operators who want to remove the route
+/// entirely can set the relevant flag to `false`; disabled routes
+/// return an explicit 404 so probes can't tell the route exists.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OpenApiConfig {
+    /// Expose `/admin/openapi.json` and `/admin/docs`. Defaults to
+    /// `true`; the routes require an admin-level identity. Set to
+    /// `false` to remove the routes entirely (they return 404).
+    pub admin_enabled: bool,
+    /// Expose `/ai/openapi.json` and `/ai/docs`. Defaults to `true`;
+    /// the routes require any authenticated identity.
+    pub ai_enabled: bool,
+}
+
+impl Default for OpenApiConfig {
+    fn default() -> Self {
+        Self {
+            admin_enabled: true,
+            ai_enabled: true,
+        }
+    }
+}
+
+/// Configuration for `/v1/responses` multi-step orchestration.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ResponsesConfig {
+    /// Maximum sub-agent recursion depth (per plan §C11). A
+    /// `tool_call` step whose sub-agent dispatch would exceed this
+    /// depth is failed with `max_depth_exceeded`.
+    pub max_response_step_depth: u32,
+    /// Maximum model_call ↔ tool_call iterations within a single loop
+    /// level (per plan §C11). A loop level that hits this cap fails
+    /// with `max_iterations_exceeded`.
+    pub max_response_iterations: u32,
+}
+
+impl Default for ResponsesConfig {
+    fn default() -> Self {
+        Self {
+            max_response_step_depth: 8,
+            max_response_iterations: 10,
+        }
+    }
 }
 
 /// Individual pool configuration with all SQLx parameters.
@@ -290,6 +388,15 @@ pub fn default_outlet_component() -> ComponentDb {
     }
 }
 
+/// Default underway task worker pool settings (small — only needs PgListener + task processing)
+pub fn default_underway_pool() -> PoolSettings {
+    PoolSettings {
+        max_connections: 100,
+        min_connections: 0,
+        ..Default::default()
+    }
+}
+
 /// Database configuration.
 ///
 /// Supports either an embedded PostgreSQL instance (for development) or an external
@@ -321,6 +428,10 @@ pub enum DatabaseConfig {
         /// Outlet request logging database configuration
         #[serde(default = "default_outlet_component")]
         outlet: ComponentDb,
+        /// Underway task worker pool (separate from main because the worker
+        /// holds long-lived PgListener connections)
+        #[serde(default = "default_underway_pool")]
+        underway_pool: PoolSettings,
     },
     /// Use external PostgreSQL database
     External {
@@ -342,6 +453,10 @@ pub enum DatabaseConfig {
         /// Outlet request logging database configuration
         #[serde(default = "default_outlet_component")]
         outlet: ComponentDb,
+        /// Underway task worker pool (separate from main because the worker
+        /// holds long-lived PgListener connections)
+        #[serde(default = "default_underway_pool")]
+        underway_pool: PoolSettings,
     },
 }
 
@@ -357,6 +472,7 @@ impl Default for DatabaseConfig {
                 replica_pool: None,
                 fusillade: default_fusillade_component(),
                 outlet: default_outlet_component(),
+                underway_pool: default_underway_pool(),
             }
         }
         #[cfg(not(feature = "embedded-db"))]
@@ -368,6 +484,7 @@ impl Default for DatabaseConfig {
                 replica_pool: None,
                 fusillade: default_fusillade_component(),
                 outlet: default_outlet_component(),
+                underway_pool: default_underway_pool(),
             }
         }
     }
@@ -443,6 +560,14 @@ impl DatabaseConfig {
             DatabaseConfig::External { outlet, .. } => outlet,
         }
     }
+
+    /// Get the underway task worker pool settings
+    pub fn underway_pool_settings(&self) -> &PoolSettings {
+        match self {
+            DatabaseConfig::Embedded { underway_pool, .. } => underway_pool,
+            DatabaseConfig::External { underway_pool, .. } => underway_pool,
+        }
+    }
 }
 
 /// Payment provider configuration.
@@ -479,6 +604,15 @@ pub struct StripeConfig {
     /// Custom text displayed for terms of service acceptance during auto top-up setup.
     /// If not set, no terms of service acceptance text is shown.
     pub auto_topup_terms_of_service_text: Option<String>,
+    /// Custom text displayed for terms of service acceptance during onboarding
+    /// card verification (`POST /payments/setup`). Falls back to
+    /// `auto_topup_terms_of_service_text` when unset, since both are setup-mode
+    /// checkouts saving a card for later off-session use.
+    #[serde(default)]
+    pub setup_terms_of_service_text: Option<String>,
+    /// Stripe tax code for auto top-up tax calculations (e.g. "txcd_10000000").
+    /// If not set, falls back to the account-level default tax code in Stripe Tax settings.
+    pub tax_code: Option<String>,
 }
 
 /// Dummy payment configuration for testing.
@@ -494,7 +628,13 @@ pub struct DummyConfig {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Metadata {
-    /// Region name displayed in the UI (e.g., "UK South", "US East")
+    /// Region name displayed in the UI (e.g., "UK South", "US East").
+    ///
+    /// Surfaced verbatim on `GET /admin/api/v1/config`. Both dashboards hide
+    /// the region indicator entirely when this is `None`, rather than showing
+    /// an "unknown" placeholder — a deployment that serves one region has no
+    /// use for the label, and an account's region is where its data lives, so
+    /// displaying a guess is worse than displaying nothing.
     pub region: Option<String>,
     /// Organization name displayed in the UI
     pub organization: Option<String>,
@@ -518,7 +658,7 @@ impl Default for Metadata {
         Self {
             region: None,
             organization: None,
-            docs_url: "https://docs.doubleword.ai/control-layer".to_string(),
+            docs_url: "https://doublewordai.github.io/control-layer/".to_string(),
             docs_jsonl_url: None,
             title: None,
             ai_api_base_url: None,
@@ -564,6 +704,10 @@ pub struct AuthConfig {
     /// Applies to user registration and proxy header auth auto-creation
     /// StandardUser role is always guaranteed to be present even if not specified
     pub default_user_roles: Vec<Role>,
+    /// Default rate-limit tiers applied to API keys based on the owning user's
+    /// `verified` flag. Only used when the api_key has no explicit per-key
+    /// override. Leaving either tier as `None` means "no limit for that tier".
+    pub rate_limits: RateLimitTiersConfig,
 }
 
 impl Default for AuthConfig {
@@ -572,9 +716,27 @@ impl Default for AuthConfig {
             native: NativeAuthConfig::default(),
             proxy_header: ProxyHeaderAuthConfig::default(),
             security: SecurityConfig::default(),
-            default_user_roles: vec![Role::StandardUser],
+            default_user_roles: vec![Role::StandardUser, Role::BackgroundInferenceUser],
+            rate_limits: RateLimitTiersConfig::default(),
         }
     }
+}
+
+/// Per-tier defaults for API key rate limits. A `None` tier means no default
+/// limit is applied, preserving the legacy "unlimited unless overridden"
+/// behaviour for that tier.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RateLimitTiersConfig {
+    pub verified: Option<RateLimitTierConfig>,
+    pub unverified: Option<RateLimitTierConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitTierConfig {
+    pub requests_per_second: f32,
+    pub burst_size: Option<i32>,
 }
 
 /// Native username/password authentication configuration.
@@ -655,6 +817,8 @@ pub struct SessionConfig {
     pub cookie_secure: bool,
     /// SameSite cookie attribute ("strict", "lax", or "none")
     pub cookie_same_site: String,
+    /// Optional Domain attribute for cookies (e.g. ".doubleword.ai" for cross-subdomain)
+    pub cookie_domain: Option<String>,
 }
 
 /// Password validation rules.
@@ -673,7 +837,7 @@ pub struct PasswordConfig {
     pub argon2_parallelism: u32,
 }
 
-/// Security configuration for JWT and CORS.
+/// Security configuration for JWT, CORS, and browser security response headers.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecurityConfig {
@@ -682,6 +846,44 @@ pub struct SecurityConfig {
     pub jwt_expiry: Duration,
     /// CORS configuration for browser clients
     pub cors: CorsConfig,
+    /// Browser security response headers (CSP, X-Frame-Options, etc.)
+    pub headers: SecurityHeadersConfig,
+}
+
+/// Browser security response headers added to every HTTP response.
+///
+/// Defence-in-depth at the application layer: these are emitted even when a
+/// reverse proxy or ingress in front of the server does not add them. Each
+/// header is set only if not already present on the response, so any
+/// stricter per-route header (e.g. a more restrictive `Referrer-Policy` on
+/// sensitive endpoints) is preserved.
+///
+/// `content_security_policy`, `content_security_policy_report_only` and
+/// `strict_transport_security` are opt-in (empty = not sent): a CSP that does
+/// not match the deployed frontend can break it, and HSTS is usually owned by
+/// whatever terminates TLS. The remaining headers are safe defaults and are
+/// on unless `enabled` is set to false.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SecurityHeadersConfig {
+    /// Master switch for all security response headers below.
+    pub enabled: bool,
+    /// `X-Frame-Options` value (e.g. `DENY`, `SAMEORIGIN`). Empty = not sent.
+    pub frame_options: String,
+    /// `Referrer-Policy` value. Empty = not sent.
+    pub referrer_policy: String,
+    /// `Permissions-Policy` value. Empty = not sent.
+    pub permissions_policy: String,
+    /// `Content-Security-Policy` value. Empty = not sent (opt-in).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub content_security_policy: String,
+    /// `Content-Security-Policy-Report-Only` value. Empty = not sent (opt-in).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub content_security_policy_report_only: String,
+    /// `Strict-Transport-Security` value. Empty = not sent (opt-in; usually
+    /// owned by whatever terminates TLS).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub strict_transport_security: String,
 }
 
 /// CORS (Cross-Origin Resource Sharing) configuration.
@@ -696,6 +898,14 @@ pub struct CorsConfig {
     pub max_age: Option<u64>,
     /// Custom headers to expose to the browser (in addition to CORS-safelisted headers)
     pub exposed_headers: Vec<String>,
+    /// When set, in addition to the credentialed `allowed_origins` allowlist,
+    /// allow ANY other origin to make CORS requests *without* credentials.
+    /// First-party allowlisted origins still receive
+    /// `Access-Control-Allow-Credentials: true`; every other origin gets a
+    /// reflected `Access-Control-Allow-Origin` and no credentials. This lets
+    /// third-party browser apps call the public API without ever exposing
+    /// cookie-credentialed access to arbitrary sites.
+    pub allow_any_origin_without_credentials: bool,
 }
 
 /// Email configuration for password resets and notifications.
@@ -787,12 +997,15 @@ pub struct LimitsConfig {
 
 /// Request limits configuration.
 ///
-/// Controls per-request body size limits within batch JSONL files
-/// to prevent individual requests from overwhelming inference providers.
+/// Controls per-request body size limits for individual requests, both within
+/// batch JSONL files and on the realtime AI proxy path, to prevent individual
+/// requests from overwhelming inference providers.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RequestLimitsConfig {
-    /// Maximum body size in bytes for individual requests within batch JSONL files.
+    /// Maximum body size in bytes for individual requests. Applies to requests
+    /// within batch JSONL files and to realtime request bodies on the onwards
+    /// AI proxy path (/ai/v1/*).
     /// Set to 0 for unlimited (not recommended for production).
     /// Default: 10MB
     pub max_body_size: u64,
@@ -809,14 +1022,188 @@ impl Default for RequestLimitsConfig {
 /// Onwards AI proxy configuration.
 ///
 /// Controls behavior of the onwards routing layer used for AI proxy requests.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-#[derive(Default)]
 pub struct OnwardsConfig {
     /// Enable strict mode with schema validation and typed handlers.
     /// When false (default), all requests are passed through transparently.
     /// When true, only known OpenAI API paths are accepted and validated.
     pub strict_mode: bool,
+}
+
+/// Cached-input pricing — the dwctl-owned cache tower layer. All cache configuration lives
+/// here (formerly split across `onwards.*` and a top-level `cache_pricing`).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CacheConfig {
+    /// Enable cached-input pricing. When false (the default), the cache layer is not added
+    /// to the stack: onwards is byte-identical to today with zero request-path overhead
+    /// (no body read, no classify fork, no injection).
+    ///
+    /// When true, [`crate::prompt_cache::cache_middleware`] wraps the onwards router (inner
+    /// to outlet, so billing sees the injected fields): on each cacheable request it forks
+    /// the classifier concurrently with the upstream call, strips `cache_control` markers,
+    /// injects the `cache_*` usage fields, and commits prefix writes on success. Per-model
+    /// activation is still gated by an active `model_cache_tariffs` row, so flipping this on
+    /// does nothing until a model is enabled. classify races the (slower) model call under a
+    /// deadline, so it adds no request latency.
+    ///
+    /// Set via environment: `DWCTL_CACHE__ENABLED=true`
+    pub enabled: bool,
+
+    /// Base URL of the tokenizer-svc used to count cache-prefix tokens. Only consulted when
+    /// `enabled` is true; the classifier calls `{tokenizer_url}/v1/models` and
+    /// `{tokenizer_url}/v1/tokenize`. A namespace-relative service name (e.g.
+    /// `http://tokenizer-svc:8088`) resolves to the tokenizer-svc in the pod's own namespace.
+    ///
+    /// Set via environment: `DWCTL_CACHE__TOKENIZER_URL=http://tokenizer-svc:8088`
+    pub tokenizer_url: String,
+
+    /// Default pricing multipliers (pre-fill when enabling caching on a model without
+    /// explicit per-tier values). See [`CachePricingConfig`].
+    pub pricing: CachePricingConfig,
+
+    /// The cache TTL tiers the platform currently offers, as Anthropic-style strings
+    /// (`"5m"`, `"1h"`, `"24h"`). A request whose `cache_control` marker names a tier NOT in
+    /// this list is rejected with a 400 (like an unknown parameter) — not silently un-cached,
+    /// so billing stays honest. Restrict it to roll out a subset (e.g. drop `"24h"` until the
+    /// KV-store mechanism exists). A model may still carry a tariff for a disabled tier; it
+    /// just can't be reached until the tier is re-enabled here. Default: `["5m", "1h"]`.
+    ///
+    /// Set via environment: `DWCTL_CACHE__ENABLED_TTLS=5m,1h`
+    pub enabled_ttls: Vec<String>,
+
+    /// The tier a `cache_control: {type: "ephemeral"}` marker with no explicit `ttl` defaults
+    /// to (Anthropic's default is `"5m"`). Must be one of `enabled_ttls`.
+    ///
+    /// Set via environment: `DWCTL_CACHE__DEFAULT_TTL=5m`
+    pub default_ttl: String,
+
+    /// Deadline for joining the classify fork at response time. classify races the (slower)
+    /// model call, so this only bites when classification is still unresolved as the response
+    /// completes — a tokenizer/index hiccup — in which case the request bills un-cached
+    /// (fail-safe) once the deadline fires. Latency-sensitive realtime pods keep the tight
+    /// default; the fusillade-batch pod (no first-token pressure; classify joins inline after
+    /// the response) can afford a larger value (e.g. 10) so index retries have room to land.
+    ///
+    /// Set via environment: `DWCTL_CACHE__CLASSIFY_DEADLINE_SECS=10`
+    pub classify_deadline_secs: u64,
+
+    /// How many times a cache-index DB op (lookup/write/refresh) retries after a
+    /// connection-class failure (severed idle conn, TLS handshake EOF, auth timeout — the
+    /// Neon burst-churn family; non-connection errors never retry). Retries back off
+    /// 100ms·2^n so a herd of simultaneous failures doesn't re-storm the connection setup.
+    /// The classify deadline still bounds the caller regardless. Evidence for the default and
+    /// per-pod tuning: 100% of classify errors occur on the bursty batch pod, so it warrants
+    /// a higher value (e.g. 3) than the steady-traffic API pods.
+    ///
+    /// Set via environment: `DWCTL_CACHE__INDEX_CONN_RETRIES=3`
+    pub index_conn_retries: u32,
+
+    /// Exact chat-templated token counting via tokenizer-svc `/v1/render` (svc ≥ 0.3.0).
+    /// When true, cache splits are counted against the model's real chat-template
+    /// rendering — the same bytes the engine tokenizes — instead of raw content-block
+    /// text, eliminating the classifier-vs-engine drift that forces the billing caps to
+    /// engage. Per-alias it additionally requires a `template_version` from `/v1/models`;
+    /// aliases without one (and render failures) keep raw-segment counting. Rollout:
+    /// staging first, watch `dwctl_cache_render_drift_tokens` ≈ 0, then prod.
+    ///
+    /// Set via environment: `DWCTL_CACHE__RENDER_COUNTING=true`
+    #[serde(default)]
+    pub render_counting: bool,
+
+    /// Handling of provider-injected per-request *telemetry* blocks (e.g. the Claude Code SDK's
+    /// `x-anthropic-billing-header` line, whose nonce changes every request). Such a block sits
+    /// ahead of the caller's `cache_control` breakpoint, so leaving it in would change the prefix
+    /// hash every turn — forcing write-only caching (no read discount) and defeating the upstream
+    /// KV/prefix cache. Matched blocks are always excluded from our cache prefix; see
+    /// [`TelemetryBlockConfig`] for whether they're also removed from the forwarded prompt.
+    pub telemetry_blocks: TelemetryBlockConfig,
+}
+
+impl Default for CacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tokenizer_url: "http://localhost:8088".to_string(),
+            pricing: CachePricingConfig::default(),
+            enabled_ttls: vec!["5m".to_string(), "1h".to_string()],
+            default_ttl: "5m".to_string(),
+            classify_deadline_secs: 5,
+            index_conn_retries: 1,
+            render_counting: false,
+            telemetry_blocks: TelemetryBlockConfig::default(),
+        }
+    }
+}
+
+/// How provider-injected telemetry blocks are handled. A block counts as "telemetry" only when it
+/// is an **unmarked** (`cache_control`-free) **`system`** message content block whose text starts
+/// with one of `prefixes` — the role/marker constraints mean `prefixes` never applies to
+/// user/assistant content or to a block the caller has marked. Matched blocks are **always**
+/// excluded from our cache prefix (the fix for the write-only-caching bug); `strip_from_prompt`
+/// additionally controls whether they're removed from the request forwarded to the model.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TelemetryBlockConfig {
+    /// When true (the default), remove matched telemetry blocks from the forwarded request too —
+    /// not just from our cache prefix. This also lets the upstream (sglang/Dynamo) prefix-cache
+    /// the real prompt and drops noise the model would otherwise see.
+    ///
+    /// When false, the block is left in the forwarded request (still excluded from our cache
+    /// prefix). Our cache is billing-only — no KV reuse, every request still runs in full upstream
+    /// — so this can't produce wrong outputs, and the read discount stays correct because the
+    /// excluded prefix genuinely recurs. The only cost is that the per-request telemetry stays in
+    /// the model's prompt, defeating the upstream prefix cache and billing those tokens as uncached
+    /// each turn. Prefer the default.
+    ///
+    /// Set via environment: `DWCTL_CACHE__TELEMETRY_BLOCKS__STRIP_FROM_PROMPT=false`
+    pub strip_from_prompt: bool,
+
+    /// Leading text prefixes that identify a telemetry block (matched after trimming leading
+    /// whitespace). An **empty list disables the feature entirely** (nothing excluded or
+    /// stripped). Default: the Claude Code SDK's `x-anthropic-billing-header:` line.
+    ///
+    /// Set via environment: `DWCTL_CACHE__TELEMETRY_BLOCKS__PREFIXES=x-anthropic-billing-header:`
+    pub prefixes: Vec<String>,
+}
+
+impl Default for TelemetryBlockConfig {
+    fn default() -> Self {
+        Self {
+            strip_from_prompt: true,
+            prefixes: vec!["x-anthropic-billing-header:".to_string()],
+        }
+    }
+}
+
+/// Default cache-pricing multipliers, used when enabling caching on a model without
+/// explicit per-tier values. The `model_cache_tariffs` row remains the source of truth
+/// (and what billing reads as of inference time) — these only pre-fill it at creation.
+///
+/// Defaults mirror Anthropic's published premiums: 5m write 1.25×, 1h write 2×, read
+/// 0.1×; 24h defaults to 2.5×. Floor 1024 tokens.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CachePricingConfig {
+    pub default_write_multiplier_5m: rust_decimal::Decimal,
+    pub default_write_multiplier_1h: rust_decimal::Decimal,
+    pub default_write_multiplier_24h: rust_decimal::Decimal,
+    pub default_read_multiplier: rust_decimal::Decimal,
+    pub default_min_prefix_tokens: i32,
+}
+
+impl Default for CachePricingConfig {
+    fn default() -> Self {
+        use rust_decimal::Decimal;
+        Self {
+            default_write_multiplier_5m: Decimal::new(125, 2), // 1.25
+            default_write_multiplier_1h: Decimal::new(2, 0),   // 2.0
+            default_write_multiplier_24h: Decimal::new(25, 1), // 2.5
+            default_read_multiplier: Decimal::new(1, 1),       // 0.1
+            default_min_prefix_tokens: 1024,
+        }
+    }
 }
 
 /// File limits configuration.
@@ -895,6 +1282,10 @@ pub struct BatchConfig {
     /// Allowed OpenAI-compatible URL paths for batch requests.
     /// These paths are validated during file upload and batch creation.
     pub allowed_url_paths: Vec<String>,
+    /// Async request configuration.
+    /// Controls whether the async UI is shown and which completion window is used for async requests.
+    #[serde(default)]
+    pub async_requests: AsyncRequestsConfig,
     /// Files configuration for batch file uploads/downloads
     pub files: FilesConfig,
     /// Default throughput (requests/second) for models without explicit throughput configured.
@@ -911,6 +1302,47 @@ pub struct BatchConfig {
         deserialize_with = "deserialize_positive_reservation_ttl"
     )]
     pub reservation_ttl_secs: i64,
+    /// Upload-volume cap for *unverified* creditors, expressed as requests per
+    /// hour of completion window. The effective cap for a submission scales with
+    /// its completion window: `unverified_requests_per_completion_hour *
+    /// window_hours` (e.g. 1000 for a 1h async window, 24000 for a 24h batch
+    /// window). It bounds how much an unverified user can queue before they
+    /// verify (add a payment method / make a payment), which removes the cap.
+    ///
+    /// Applies to both batch creation and flex/async request submission.
+    /// Verified creditors are never limited. Set to 0 to disable the cap.
+    /// Default: 1000.
+    pub unverified_requests_per_completion_hour: usize,
+
+    /// Include committed pending/claimed/processing requests in batch admission capacity checks.
+    /// When false, admission capacity checks only include active in-flight reservations.
+    /// Default: false.
+    #[serde(default)]
+    pub pending_capacity_counts_enabled: bool,
+}
+
+/// Configuration for the async requests feature.
+///
+/// Async requests provide a simplified UI for submitting individual requests
+/// that are processed as batches with a fast completion window.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AsyncRequestsConfig {
+    /// Enable async requests UI and API functionality (default: true)
+    pub enabled: bool,
+    /// Completion window used for async requests (e.g., "1h").
+    /// Must be present in the parent `allowed_completion_windows` list.
+    /// Default: "1h"
+    pub completion_window: String,
+}
+
+impl Default for AsyncRequestsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            completion_window: "1h".to_string(),
+        }
+    }
 }
 
 fn default_batch_throughput() -> f32 {
@@ -1001,16 +1433,66 @@ impl Default for BatchConfig {
                 "/v1/completions".to_string(),
                 "/v1/embeddings".to_string(),
                 "/v1/responses".to_string(),
+                "/v1/messages".to_string(),
             ],
+            async_requests: AsyncRequestsConfig::default(),
             files: FilesConfig::default(),
             default_throughput: default_batch_throughput(),
             reservation_ttl_secs: default_reservation_ttl_secs(),
+            unverified_requests_per_completion_hour: 1000,
+            pending_capacity_counts_enabled: false,
         }
     }
 }
 
-/// Batch processing daemon configuration.
-///
+impl BatchConfig {
+    /// Validate batch config consistency at startup.
+    pub fn validate(&self) {
+        if self.async_requests.enabled && !self.allowed_completion_windows.contains(&self.async_requests.completion_window) {
+            tracing::error!(
+                async_window = %self.async_requests.completion_window,
+                allowed = ?self.allowed_completion_windows,
+                "async_requests.completion_window is not in allowed_completion_windows — async requests will fail"
+            );
+        }
+    }
+}
+
+/// Which fusillade claim loops should run inside this daemon process.
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonMode {
+    /// Run both batchless request claims and batch claims.
+    #[default]
+    Both,
+    /// Run only the batchless request claim loop.
+    RequestOnly,
+    /// Run only the batch claim loop.
+    BatchOnly,
+}
+
+impl From<DaemonMode> for fusillade::DaemonMode {
+    fn from(mode: DaemonMode) -> Self {
+        match mode {
+            DaemonMode::Both => fusillade::DaemonMode::Both,
+            DaemonMode::RequestOnly => fusillade::DaemonMode::RequestOnly,
+            DaemonMode::BatchOnly => fusillade::DaemonMode::BatchOnly,
+        }
+    }
+}
+
+fn default_memory_gate_low_fraction() -> f64 {
+    0.65
+}
+
+fn default_adaptive_growth_factor() -> f64 {
+    1.5
+}
+
+fn default_adaptive_cut_factor() -> f64 {
+    0.8
+}
+
 /// The daemon processes batch requests asynchronously in the background.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
@@ -1021,11 +1503,52 @@ pub struct DaemonConfig {
     /// - "leader": Only run if this instance is the leader
     pub enabled: DaemonEnabled,
 
+    /// Which claim loops this daemon process should run (default: "both").
+    /// - "both": Run request and batch claim loops
+    /// - "request_only": Run only batchless request claims
+    /// - "batch_only": Run only batch claims
+    #[serde(default)]
+    pub mode: DaemonMode,
+
     /// Maximum number of requests to claim in each iteration (default: 100)
     pub claim_batch_size: usize,
 
     /// Default concurrency limit per model (default: 10)
     pub default_model_concurrency: usize,
+
+    /// Discover each model's concurrency limit from downstream 529s instead of
+    /// using its configured value as a hard ceiling (default: false).
+    ///
+    /// When on, `default_model_concurrency` and per-model `batch_capacity`
+    /// become starting points rather than ceilings, and the memory gate becomes
+    /// the bound. The daemon refuses to enable this without
+    /// `memory_gate_high_fraction` set, since nothing else would bound growth.
+    #[serde(default)]
+    pub adaptive_concurrency: bool,
+
+    /// Multiplier applied to a model's limit each time it goes up
+    /// (default: 1.5).
+    #[serde(default = "default_adaptive_growth_factor")]
+    pub adaptive_growth_factor: f64,
+
+    /// Multiplier applied to a model's limit on downstream 529 (default: 0.8).
+    #[serde(default = "default_adaptive_cut_factor")]
+    pub adaptive_cut_factor: f64,
+
+    /// Fraction of the daemon's own memory limit at or above which it stops
+    /// claiming (default: 0, disabled).
+    ///
+    /// This is the process-wide bound. A count of in-flight requests cannot be
+    /// it, because per-request memory varies by more than an order of magnitude
+    /// between workloads; this measures the pod's actual usage instead. Required
+    /// when `adaptive_concurrency` is on.
+    #[serde(default)]
+    pub memory_gate_high_fraction: f64,
+
+    /// Fraction of the memory limit below which claiming resumes
+    /// (default: 0.65). Must be below `memory_gate_high_fraction`.
+    #[serde(default = "default_memory_gate_low_fraction")]
+    pub memory_gate_low_fraction: f64,
 
     /// How long to sleep between claim iterations in milliseconds (default: 1000)
     pub claim_interval_ms: u64,
@@ -1049,8 +1572,46 @@ pub struct DaemonConfig {
     /// Maximum backoff time in milliseconds (default: 10000)
     pub max_backoff_ms: u64,
 
-    /// Timeout for each individual request attempt in milliseconds (default: 600000 = 10 minutes)
-    pub timeout_ms: u64,
+    /// HTTP error statuses retried in addition to Fusillade's built-in predicate.
+    /// Defaults to `[499]`; use `[]` to disable additional status retries.
+    #[serde(default = "default_additional_retryable_statuses")]
+    pub additional_retryable_statuses: Vec<u16>,
+
+    /// Deprecated: use first_chunk_timeout_ms, chunk_timeout_ms, and body_timeout_ms instead.
+    /// If set, splits into 90% first_chunk_timeout_ms and 10% body_timeout_ms.
+    /// Ignored when the granular timeout fields are explicitly set.
+    pub timeout_ms: Option<u64>,
+
+    /// Timeout for receiving response headers (connect + time-to-first-token) in milliseconds.
+    /// This should be generous enough to cover slow model inference starts.
+    /// Default: 86,400,000 (24 hours).
+    pub first_chunk_timeout_ms: u64,
+
+    /// Timeout for receiving the next chunk of response body in milliseconds.
+    /// Once the server starts streaming, each inter-chunk gap must be shorter
+    /// than this value or the request is considered stalled.
+    /// Default: 86,400,000 (24 hours).
+    pub chunk_timeout_ms: u64,
+
+    /// Timeout for the entire response body in milliseconds.
+    /// Catches slow-drip responses that never trip the per-chunk timeout
+    /// but take an unreasonable total time.
+    /// Default: 86,400,000 (24 hours).
+    pub body_timeout_ms: u64,
+
+    /// Maximum time without progress while sending the request body, in milliseconds.
+    /// This only covers upload; keep it below first_chunk_timeout_ms so an upload
+    /// stall is reported before the broader first-response timeout. Default: 60,000.
+    pub upload_stall_timeout_ms: u64,
+
+    /// Request-body bytes per upload progress unit. Smaller values detect progress
+    /// more finely at the cost of more body frames. Must be greater than zero.
+    /// Default: 65,536 (64 KiB).
+    pub upload_chunk_bytes: usize,
+
+    /// How often the upload watchdog checks progress, in milliseconds. Keep this
+    /// well below upload_stall_timeout_ms. Must be greater than zero. Default: 100.
+    pub upload_stall_poll_ms: u64,
 
     /// Interval for logging daemon status (requests in flight) in milliseconds
     /// Set to None to disable periodic status logging (default: Some(2000))
@@ -1063,6 +1624,11 @@ pub struct DaemonConfig {
     /// Maximum time a request can stay in "processing" state before being unclaimed
     /// and returned to pending (milliseconds). This handles daemon crashes during execution. (default: 600000 = 10 minutes)
     pub processing_timeout_ms: u64,
+
+    /// PostgreSQL statement timeout for pending request count queries (milliseconds).
+    /// This bounds internal queue-depth monitoring work so a slow count query
+    /// fails without accumulating behind callers' poll cadence. (default: 60000 = 1 minute)
+    pub pending_request_counts_timeout_ms: u64,
 
     /// Per-model configurations for completion window escalation via route-at-claim-time.
     /// When a request is claimed with less than `escalation_threshold_seconds` remaining
@@ -1099,8 +1665,275 @@ pub struct DaemonConfig {
     /// cycle (milliseconds). Prevents sustained high DB load when many orphans
     /// exist. Default: 100.
     pub purge_throttle_ms: u64,
+
+    /// Request paths that should use SSE streaming for usage tracking.
+    /// When a request's path matches, an `X-Fusillade-Stream` header is sent
+    /// and the response is read as SSE, then reassembled into non-streaming JSON.
+    /// Example: `["/v1/chat/completions", "/v1/completions"]`
+    #[serde(default)]
+    pub streamable_endpoints: Vec<String>,
+
+    /// Weight controlling how much SLA urgency influences claim scheduling (0.0–1.0).
+    /// Blends per-user fairness with batch deadline urgency when ordering claims.
+    /// 0.0 = pure user-fairness, 1.0 = pure deadline urgency. Default: 0.5.
+    #[serde(default = "default_urgency_weight", deserialize_with = "deserialize_urgency_weight")]
+    pub urgency_weight: f64,
+
+    /// When true, the daemon injects a deadline-derived priority hint into
+    /// each outbound request body at `nvext.agent_hints.priority` (NVIDIA
+    /// Dynamo's unified priority extension; `i32`, where higher values mean
+    /// "more important" at the API layer and Dynamo normalizes per backend).
+    /// The injected value is the negated Unix timestamp of the batch SLA
+    /// deadline so earlier deadlines produce larger numbers. Default: false.
+    #[serde(default)]
+    pub inject_deadline_priority: bool,
+
+    /// Database-wide per-model ceiling below which no-SLA background work may
+    /// be claimed. Zero disables background processing while leaving
+    /// submission and inspection available. Background processing also
+    /// requires `inject_deadline_priority = true`.
+    #[serde(default)]
+    pub background_concurrency_limit: usize,
+
+    /// Maximum request rows the batch claim daemon takes per iteration.
+    /// 0 inherits `claim_batch_size`, so an existing tuned cap carries over
+    /// to the split batch daemon unchanged. Default: 0 (inherit).
+    #[serde(default)]
+    pub batch_claim_size: usize,
+
+    /// Maximum batches selected per model per batch-claim iteration. Values
+    /// above 1 let a model's leftover capacity spill into the next-ranked
+    /// batches instead of idling when the top batch can't fill it.
+    /// Default: 4.
+    #[serde(default = "default_batch_claim_batch_size")]
+    pub batch_claim_batch_size: usize,
+
+    /// Sleep between batch-claim iterations in milliseconds.
+    /// 0 inherits `claim_interval_ms`. Default: 0 (inherit).
+    #[serde(default)]
+    pub batch_claim_interval_ms: u64,
+
+    /// Require an explicit `live` model_filters event before batch-claiming a
+    /// model. When false, models with NO filter events (external / always-on
+    /// providers that scouter does not manage) are treated as live — the
+    /// historical claim behaviour. Not-live (`coming`/`absent`) models remain
+    /// claimable only via the deadline ramp in either mode. Default: false.
+    #[serde(default)]
+    pub batch_claim_require_live: bool,
+
+    /// Exponent of the deadline-ramp curve: batches on not-live models become
+    /// claimable at full capacity within `window_minutes ^ exponent` minutes
+    /// of their deadline (~59 min for 24h windows, ~10 min for 1h at the
+    /// default). Values ≥ 1.0 make the ramp cover the whole window (batches
+    /// claimable immediately regardless of liveness). Default: 0.56.
+    #[serde(default = "default_claim_ramp_exponent", deserialize_with = "deserialize_claim_ramp_exponent")]
+    pub claim_ramp_exponent: f64,
+
+    /// Consecutive claim-cycle failures a claim loop tolerates (retrying with
+    /// exponential backoff, capped at 30s) before it gives up and takes the
+    /// daemon down. Transient DB blips no longer kill the daemon outright.
+    /// Default: 10.
+    #[serde(default = "default_claim_loop_max_consecutive_failures")]
+    pub claim_loop_max_consecutive_failures: u32,
+
+    /// Upper bound on a single claim-cycle database query in milliseconds — a
+    /// deadness detector, not a performance guardrail. A connection severed
+    /// silently (nothing delivered to the client) otherwise blocks the claim
+    /// loop until TCP keepalive. On expiry the connection is dropped and the
+    /// attempt counts as a transient claim failure for the retry machinery.
+    /// Keep comfortably above any legitimate claim duration. Default: 180000
+    /// (3 minutes).
+    #[serde(default = "default_claim_query_timeout_ms")]
+    pub claim_query_timeout_ms: u64,
+
+    /// Batch-archive sweeper (fusillade phase 3): moves frozen terminal
+    /// batches' request rows from `fusillade.requests` into the partitioned
+    /// `batch_requests_archive`. OFF by default. The blue/green invariant:
+    /// deploys never move data — only flipping this flag does, and only once
+    /// every pod in the fleet runs location-routing-aware code AND this
+    /// dwctl version is the rollback floor (deny_unknown_fields: an older
+    /// pod parsing a config that contains these keys crash-loops).
+    #[serde(default)]
+    pub batch_archive_sweep_enabled: bool,
+    /// Sweep tick interval. 0 disables the worker (guarded in fusillade).
+    #[serde(default = "default_batch_archive_sweep_interval_ms")]
+    pub batch_archive_sweep_interval_ms: u64,
+    /// Bounded moves per sweep tick (never drain-until-empty).
+    #[serde(default = "default_batch_archive_moves_per_tick")]
+    pub batch_archive_sweep_moves_per_tick: i64,
+    /// Post-freeze dwell before a batch becomes a sweep candidate. Default 0
+    /// (move immediately — reads are mid-move safe by construction).
+    #[serde(default, deserialize_with = "deserialize_non_negative_secs")]
+    pub batch_archive_sweep_dwell_secs: f64,
+    /// Cancellation grace: batches with canceled rows that were in flight at
+    /// cancel are not archived while those rows are younger than this, so
+    /// late billed results can still supersede the cancel on the live row.
+    /// Default 600s, mirroring processing_timeout_ms.
+    #[serde(
+        default = "default_batch_archive_cancel_grace_secs",
+        deserialize_with = "deserialize_cancel_grace_secs"
+    )]
+    pub batch_archive_cancel_grace_secs: f64,
+    /// Historical backfill worker: same mover as the sweeper on its own
+    /// pacing, oldest-first. Enable after the sweeper is live and steady;
+    /// flip off to pause instantly (resumable by construction).
+    #[serde(default)]
+    pub batch_archive_backfill_enabled: bool,
+    #[serde(default = "default_batch_archive_backfill_interval_ms")]
+    pub batch_archive_backfill_interval_ms: u64,
+    #[serde(default = "default_batch_archive_moves_per_tick")]
+    pub batch_archive_backfill_moves_per_tick: i64,
+    /// Concurrent moves per backfill tick. Per-move cost is dominated by
+    /// fixed transaction overhead on small batches, so this — not tick
+    /// pacing — is the drain-throughput lever. Concurrent movers are safe
+    /// (the batch lock is taken SKIP LOCKED); the default keeps a
+    /// historical drain in the hours range without fleet-level scaling.
+    #[serde(default = "default_batch_archive_backfill_concurrency")]
+    pub batch_archive_backfill_concurrency: usize,
+    /// Weekly archive-partition runway maintained by the daemon's daily tick
+    /// (runs regardless of the flags above so partitions exist before any
+    /// flip; fusillade_archive_partitions_ahead gauges it).
+    #[serde(default = "default_batch_archive_partitions_weeks_ahead")]
+    pub batch_archive_partitions_weeks_ahead: i32,
 }
 
+fn default_batch_archive_sweep_interval_ms() -> u64 {
+    5_000
+}
+
+fn default_batch_archive_moves_per_tick() -> i64 {
+    4
+}
+
+fn default_batch_archive_cancel_grace_secs() -> f64 {
+    600.0
+}
+
+fn default_batch_archive_backfill_interval_ms() -> u64 {
+    1_000
+}
+
+fn default_batch_archive_backfill_concurrency() -> usize {
+    8
+}
+
+fn default_batch_archive_partitions_weeks_ahead() -> i32 {
+    4
+}
+
+fn default_claim_loop_max_consecutive_failures() -> u32 {
+    10
+}
+
+fn default_additional_retryable_statuses() -> Vec<u16> {
+    vec![499]
+}
+
+fn default_claim_query_timeout_ms() -> u64 {
+    180_000
+}
+
+fn default_batch_claim_batch_size() -> usize {
+    4
+}
+
+fn default_claim_ramp_exponent() -> f64 {
+    0.56
+}
+
+fn default_urgency_weight() -> f64 {
+    0.5
+}
+
+/// Custom deserializer that validates urgency_weight is in the 0.0–1.0 range and finite.
+fn deserialize_urgency_weight<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let opt: Option<f64> = Option::deserialize(deserializer)?;
+
+    match opt {
+        None => Ok(default_urgency_weight()),
+        Some(value) if !value.is_finite() => Err(D::Error::custom(format!("urgency_weight must be a finite number, got {}", value))),
+        Some(value) if !(0.0..=1.0).contains(&value) => Err(D::Error::custom(format!(
+            "urgency_weight must be between 0.0 and 1.0, got {}",
+            value
+        ))),
+        Some(value) => Ok(value),
+    }
+}
+
+/// Custom deserializer that validates claim_ramp_exponent is finite and non-negative.
+/// (NaN/inf/negative exponents would make the deadline-ramp predicate undefined.)
+fn deserialize_claim_ramp_exponent<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let opt: Option<f64> = Option::deserialize(deserializer)?;
+
+    match opt {
+        None => Ok(default_claim_ramp_exponent()),
+        Some(value) if !value.is_finite() => Err(D::Error::custom(format!(
+            "claim_ramp_exponent must be a finite number, got {}",
+            value
+        ))),
+        Some(value) if value < 0.0 => Err(D::Error::custom(format!("claim_ramp_exponent must be non-negative, got {}", value))),
+        Some(value) => Ok(value),
+    }
+}
+
+/// Seconds knobs (archive dwell): finite and non-negative — NaN/inf/negative
+/// values would make the SQL interval predicates undefined.
+fn deserialize_non_negative_secs<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let opt: Option<f64> = Option::deserialize(deserializer)?;
+    match opt {
+        None => Ok(0.0),
+        Some(value) if !value.is_finite() => Err(D::Error::custom(format!("seconds value must be a finite number, got {}", value))),
+        Some(value) if value < 0.0 => Err(D::Error::custom(format!("seconds value must be non-negative, got {}", value))),
+        Some(value) => Ok(value),
+    }
+}
+
+/// Same validation as [`deserialize_non_negative_secs`] but defaulting to the
+/// cancellation-grace default when the key is absent.
+fn deserialize_cancel_grace_secs<'de, D>(deserializer: D) -> Result<f64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    let opt: Option<f64> = Option::deserialize(deserializer)?;
+    match opt {
+        None => Ok(default_batch_archive_cancel_grace_secs()),
+        Some(value) if !value.is_finite() => Err(D::Error::custom(format!(
+            "batch_archive_cancel_grace_secs must be a finite number, got {}",
+            value
+        ))),
+        Some(value) if value < 0.0 => Err(D::Error::custom(format!(
+            "batch_archive_cancel_grace_secs must be non-negative, got {}",
+            value
+        ))),
+        Some(value) => Ok(value),
+    }
+}
+
+/// Batch metadata keys fusillade forwards to dwctl as `x-fusillade-batch-<key>`
+/// headers on every dispatched request.
+///
+/// THIS LIST IS THE WHOLE MECHANISM. Storing a key in a batch's metadata does
+/// nothing on its own — `claimed_rows_to_requests` only copies the keys named
+/// here onto the claimed request, so an unlisted key is written, persisted, and
+/// silently never sent. Anything that has to reach `http_analytics` has to be
+/// added here as well as at the write site.
 fn default_batch_metadata_fields_dwctl() -> Vec<String> {
     vec![
         "id".to_string(),
@@ -1108,6 +1941,10 @@ fn default_batch_metadata_fields_dwctl() -> Vec<String> {
         "created_at".to_string(),
         "completion_window".to_string(),
         "request_source".to_string(),
+        // The submitter's User-Agent, stamped at creation by `create_batch`. Without
+        // it the analytics row for a dispatched batch request has no client at all:
+        // fusillade's own HTTP client sends no User-Agent.
+        "dw_user_agent".to_string(),
     ]
 }
 
@@ -1115,23 +1952,58 @@ impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
             enabled: DaemonEnabled::Leader,
+            mode: DaemonMode::Both,
             claim_batch_size: 100,
             default_model_concurrency: 10,
+            adaptive_concurrency: false,
+            adaptive_growth_factor: default_adaptive_growth_factor(),
+            adaptive_cut_factor: default_adaptive_cut_factor(),
+            memory_gate_high_fraction: 0.0,
+            memory_gate_low_fraction: default_memory_gate_low_fraction(),
             claim_interval_ms: 1000,
             max_retries: Some(1000),
             stop_before_deadline_ms: Some(900_000),
             backoff_ms: 1000,
             backoff_factor: 2,
             max_backoff_ms: 10000,
-            timeout_ms: 600000,
+            additional_retryable_statuses: default_additional_retryable_statuses(),
+            timeout_ms: None,
+            first_chunk_timeout_ms: 86_400_000,
+            chunk_timeout_ms: 86_400_000,
+            body_timeout_ms: 86_400_000,
+            upload_stall_timeout_ms: 60_000,
+            upload_chunk_bytes: 64 * 1024,
+            upload_stall_poll_ms: 100,
             status_log_interval_ms: Some(2000),
             claim_timeout_ms: 60000,
             processing_timeout_ms: 600000,
+            pending_request_counts_timeout_ms: 60000,
             batch_metadata_fields: default_batch_metadata_fields_dwctl(),
             model_escalations: HashMap::new(),
             purge_interval_ms: 600_000,
             purge_batch_size: 1000,
             purge_throttle_ms: 100,
+            streamable_endpoints: Vec::new(),
+            urgency_weight: default_urgency_weight(),
+            inject_deadline_priority: false,
+            background_concurrency_limit: 0,
+            batch_claim_size: 0,
+            batch_claim_batch_size: default_batch_claim_batch_size(),
+            batch_claim_interval_ms: 0,
+            batch_claim_require_live: false,
+            claim_ramp_exponent: default_claim_ramp_exponent(),
+            claim_loop_max_consecutive_failures: default_claim_loop_max_consecutive_failures(),
+            claim_query_timeout_ms: default_claim_query_timeout_ms(),
+            batch_archive_sweep_enabled: false,
+            batch_archive_sweep_interval_ms: default_batch_archive_sweep_interval_ms(),
+            batch_archive_sweep_moves_per_tick: default_batch_archive_moves_per_tick(),
+            batch_archive_sweep_dwell_secs: 0.0,
+            batch_archive_cancel_grace_secs: default_batch_archive_cancel_grace_secs(),
+            batch_archive_backfill_enabled: false,
+            batch_archive_backfill_interval_ms: default_batch_archive_backfill_interval_ms(),
+            batch_archive_backfill_moves_per_tick: default_batch_archive_moves_per_tick(),
+            batch_archive_backfill_concurrency: default_batch_archive_backfill_concurrency(),
+            batch_archive_partitions_weeks_ahead: default_batch_archive_partitions_weeks_ahead(),
         }
     }
 }
@@ -1146,9 +2018,33 @@ impl DaemonConfig {
         &self,
         model_capacity_limits: Option<std::sync::Arc<dashmap::DashMap<String, usize>>>,
     ) -> fusillade::daemon::DaemonConfig {
+        // If the deprecated timeout_ms is set and the granular fields are at their
+        // defaults, split it: 90% header (connect + TTFT), 10% body.
+        let (first_chunk_timeout_ms, chunk_timeout_ms, body_timeout_ms) = if let Some(timeout) = self.timeout_ms {
+            if self.first_chunk_timeout_ms == 86_400_000 && self.chunk_timeout_ms == 86_400_000 && self.body_timeout_ms == 86_400_000 {
+                tracing::warn!(
+                    timeout_ms = timeout,
+                    "batch_daemon.timeout_ms is deprecated; \
+                         use first_chunk_timeout_ms, chunk_timeout_ms, and body_timeout_ms instead"
+                );
+                (timeout * 9 / 10, 86_400_000, timeout / 10)
+            } else {
+                // Granular fields were explicitly set — ignore deprecated field
+                (self.first_chunk_timeout_ms, self.chunk_timeout_ms, self.body_timeout_ms)
+            }
+        } else {
+            (self.first_chunk_timeout_ms, self.chunk_timeout_ms, self.body_timeout_ms)
+        };
+
         fusillade::daemon::DaemonConfig {
+            mode: self.mode.into(),
             claim_batch_size: self.claim_batch_size,
             model_concurrency_limits: model_capacity_limits.unwrap_or_else(|| std::sync::Arc::new(dashmap::DashMap::new())),
+            adaptive_concurrency: self.adaptive_concurrency,
+            adaptive_growth_factor: self.adaptive_growth_factor,
+            adaptive_cut_factor: self.adaptive_cut_factor,
+            memory_gate_high_fraction: self.memory_gate_high_fraction,
+            memory_gate_low_fraction: self.memory_gate_low_fraction,
             model_escalations: Arc::new(DashMap::from_iter(self.model_escalations.clone())),
             claim_interval_ms: self.claim_interval_ms,
             max_retries: self.max_retries,
@@ -1156,14 +2052,42 @@ impl DaemonConfig {
             backoff_ms: self.backoff_ms,
             backoff_factor: self.backoff_factor,
             max_backoff_ms: self.max_backoff_ms,
-            timeout_ms: self.timeout_ms,
+            additional_retryable_statuses: self.additional_retryable_statuses.clone(),
+            first_chunk_timeout_ms,
+            chunk_timeout_ms,
+            body_timeout_ms,
+            upload_stall_timeout_ms: self.upload_stall_timeout_ms,
+            upload_chunk_bytes: self.upload_chunk_bytes,
+            upload_stall_poll_ms: self.upload_stall_poll_ms,
             status_log_interval_ms: self.status_log_interval_ms,
             claim_timeout_ms: self.claim_timeout_ms,
             processing_timeout_ms: self.processing_timeout_ms,
+            pending_request_counts_timeout_ms: self.pending_request_counts_timeout_ms,
             batch_metadata_fields: self.batch_metadata_fields.clone(),
             purge_interval_ms: self.purge_interval_ms,
             purge_batch_size: self.purge_batch_size,
             purge_throttle_ms: self.purge_throttle_ms,
+            streamable_endpoints: self.streamable_endpoints.clone(),
+            urgency_weight: self.urgency_weight,
+            inject_deadline_priority: self.inject_deadline_priority,
+            background_concurrency_limit: self.background_concurrency_limit,
+            batch_claim_size: self.batch_claim_size,
+            batch_claim_batch_size: self.batch_claim_batch_size,
+            batch_claim_interval_ms: self.batch_claim_interval_ms,
+            batch_claim_require_live: self.batch_claim_require_live,
+            claim_ramp_exponent: self.claim_ramp_exponent,
+            claim_loop_max_consecutive_failures: self.claim_loop_max_consecutive_failures,
+            claim_query_timeout_ms: self.claim_query_timeout_ms,
+            batch_archive_sweep_enabled: self.batch_archive_sweep_enabled,
+            batch_archive_sweep_interval_ms: self.batch_archive_sweep_interval_ms,
+            batch_archive_sweep_moves_per_tick: self.batch_archive_sweep_moves_per_tick,
+            batch_archive_sweep_dwell_secs: self.batch_archive_sweep_dwell_secs,
+            batch_archive_cancel_grace_secs: self.batch_archive_cancel_grace_secs,
+            batch_archive_backfill_enabled: self.batch_archive_backfill_enabled,
+            batch_archive_backfill_interval_ms: self.batch_archive_backfill_interval_ms,
+            batch_archive_backfill_moves_per_tick: self.batch_archive_backfill_moves_per_tick,
+            batch_archive_backfill_concurrency: self.batch_archive_backfill_concurrency,
+            batch_archive_partitions_weeks_ahead: self.batch_archive_partitions_weeks_ahead,
             ..Default::default()
         }
     }
@@ -1235,6 +2159,8 @@ impl Default for NotificationsConfig {
 pub struct BackgroundServicesConfig {
     /// Configuration for onwards config sync service
     pub onwards_sync: OnwardsSyncConfig,
+    /// Configuration for the usage-aggregate refresh daemon
+    pub usage_refresh: UsageRefreshConfig,
     /// Configuration for probe scheduler service
     pub probe_scheduler: ProbeSchedulerConfig,
     /// Configuration for batch processing daemon
@@ -1245,6 +2171,10 @@ pub struct BackgroundServicesConfig {
     pub pool_metrics: PoolMetricsSamplerConfig,
     /// Configuration for batch completion notifications (email + webhooks)
     pub notifications: NotificationsConfig,
+    /// Configuration for connection sync workers (file ingestion, batch activation)
+    pub sync_workers: SyncWorkersConfig,
+    /// Worker counts for core batch task processing (always run, not gated by sync)
+    pub task_workers: TaskWorkersConfig,
 }
 
 /// Database pool metrics sampling configuration.
@@ -1276,10 +2206,15 @@ impl Default for PoolMetricsSamplerConfig {
 pub struct OnwardsSyncConfig {
     /// Enable onwards config sync service (default: true)
     pub enabled: bool,
-    /// Fallback sync interval in milliseconds (default: 10000ms = 10 seconds)
+    /// Fallback sync interval in milliseconds (default: 300000ms = 5 minutes)
     ///
     /// Even when LISTEN/NOTIFY is working, this provides periodic full syncs to guarantee
     /// eventual consistency. Prevents issues from dropped notifications or connection problems.
+    ///
+    /// Each fallback tick triggers a FULL routing-table reload (all models, endpoints,
+    /// secrets, and authorized keys), which is expensive in DB egress. Because LISTEN/NOTIFY
+    /// already propagates real changes in real time, this only needs to be frequent enough to
+    /// recover from a *missed* notification — minutes, not seconds.
     ///
     /// Set to `0` to disable periodic fallback syncs entirely. Disabling the fallback interval
     /// removes protection against missed notifications and is generally not recommended
@@ -1291,7 +2226,43 @@ impl Default for OnwardsSyncConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            fallback_interval_milliseconds: 10_000, // 10 seconds
+            fallback_interval_milliseconds: 300_000, // 5 minutes (NOTIFY handles real changes; this is only a missed-notification safety net)
+        }
+    }
+}
+
+/// Usage-aggregate refresh daemon configuration.
+///
+/// The daemon incrementally folds new `http_analytics` rows into the
+/// `user_model_usage_daily` rollup. It's woken by the analytics batcher after each
+/// flush (in-process, no LISTEN/NOTIFY — emitter and consumer share the pod) and, as a
+/// safety net, on a periodic fallback tick. Cross-pod duplicate runs are made cheap
+/// no-ops by an advisory lock in the refresh itself.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UsageRefreshConfig {
+    /// Enable the usage-refresh daemon (default: true).
+    pub enabled: bool,
+    /// Fallback tick interval in milliseconds (default: 60000ms = 1 minute).
+    ///
+    /// The batcher nudge drives the refresh in real time whenever there's traffic; this
+    /// tick only backstops a missed nudge or drains the cursor after a restart. It is
+    /// cheap — a tick with no new rows finds `MAX(id)` unchanged and no-ops. Set to `0`
+    /// to disable the fallback entirely.
+    pub fallback_interval_milliseconds: u64,
+    /// Minimum interval between refreshes in milliseconds (default: 30000ms = 30s).
+    ///
+    /// Bounds refresh frequency and coalesces bursts of batcher nudges: after a refresh
+    /// the daemon waits at least this long before running again.
+    pub min_interval_milliseconds: u64,
+}
+
+impl Default for UsageRefreshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            fallback_interval_milliseconds: 60_000,
+            min_interval_milliseconds: 30_000,
         }
     }
 }
@@ -1397,6 +2368,23 @@ where
 pub struct CreditsConfig {
     /// Initial credits given to standard users when they are created (default: 0)
     pub initial_credits_for_standard_users: rust_decimal::Decimal,
+    /// First-payment match promotion: a user's first ever payment (checkout or
+    /// auto-topup) is matched with bonus credits, up to this amount (in dollars).
+    /// 0 disables the promotion. Eligibility is derived from the ledger (no prior
+    /// `purchase`), so existing paying customers are never matched.
+    #[serde(default)]
+    pub first_payment_match_up_to: rust_decimal::Decimal,
+    /// Signup credits granted the first time a billing target verifies a payment
+    /// method through setup-mode checkout (`POST /payments/setup`), in dollars.
+    /// 0 disables the grant.
+    ///
+    /// Distinct from `initial_credits_for_standard_users`, which lands at account
+    /// creation for everyone. This one is the onboarding carrot that only pays out
+    /// once a real card has been verified, so it is not farmable by signing up
+    /// repeatedly. Idempotent per checkout session, and granted at most once per
+    /// billing target (see `Credits::grant_verification_credits`).
+    #[serde(default)]
+    pub verification_credits: rust_decimal::Decimal,
 }
 
 impl Default for CreditsConfig {
@@ -1404,6 +2392,10 @@ impl Default for CreditsConfig {
         Self {
             // Default to 0 credits (no credits given on creation)
             initial_credits_for_standard_users: rust_decimal::Decimal::ZERO,
+            // Default to 0 (first-payment match promotion disabled)
+            first_payment_match_up_to: rust_decimal::Decimal::ZERO,
+            // Default to 0 (no signup credits on card verification)
+            verification_credits: rust_decimal::Decimal::ZERO,
         }
     }
 }
@@ -1431,14 +2423,10 @@ pub struct AnalyticsConfig {
     /// Actual delay is: base_delay * 2^attempt (e.g., 100ms, 200ms, 400ms for base=100).
     /// Default: 100
     pub retry_base_delay_ms: u64,
-    /// Minimum interval in milliseconds between balance depletion notifications globally.
-    ///
-    /// When any user's balance goes negative, we send a pg_notify to invalidate their API keys.
-    /// This rate limit prevents notification storms when users continue making requests
-    /// with negative balances. At most one notification is sent per interval, even if
-    /// multiple users become depleted during that time.
-    ///
-    /// Default: 5000ms (5 seconds)
+    /// Deprecated and unused: balance depletion notifications are now
+    /// edge-triggered (one per zero crossing, sent by the charging writers),
+    /// which needs no global rate limit. Kept so existing config files still
+    /// parse.
     pub balance_notification_interval_milliseconds: u64,
 }
 
@@ -1449,6 +2437,106 @@ impl Default for AnalyticsConfig {
             max_retries: 3,
             retry_base_delay_ms: 100,
             balance_notification_interval_milliseconds: 5000,
+        }
+    }
+}
+
+/// External data source connections configuration.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConnectionsConfig {
+    /// Encryption key for connection credentials (base64 or 32-byte string).
+    /// Falls back to `secret_key` if not set.
+    pub encryption_key: Option<String>,
+    /// Sync pipeline configuration.
+    pub sync: SyncPipelineConfig,
+}
+
+/// Configuration for the sync ingestion/activation pipeline.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncPipelineConfig {
+    /// Default completion window for sync-created batches (default: "24h").
+    pub default_completion_window: String,
+    /// Default endpoint for sync-created batches (default: "/v1/chat/completions").
+    pub default_endpoint: String,
+}
+
+impl Default for SyncPipelineConfig {
+    fn default() -> Self {
+        Self {
+            default_completion_window: "24h".to_string(),
+            default_endpoint: "/v1/chat/completions".to_string(),
+        }
+    }
+}
+
+/// Configuration for connection sync background workers.
+///
+/// Controls whether sync workers run on this instance and how many concurrent
+/// workers process each stage of the pipeline.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncWorkersConfig {
+    /// Enable sync workers on this instance (default: true).
+    /// Set to false for API-only replicas that should not process sync jobs.
+    /// Jobs are still enqueued to Postgres and picked up by other replicas.
+    pub enabled: bool,
+    /// Number of concurrent file ingestion workers (default: 4).
+    /// Controls how many files are streamed from S3 and written to fusillade
+    /// simultaneously. Higher values increase throughput but use more memory.
+    pub ingest_workers: usize,
+    /// Number of concurrent batch activation workers (default: 1).
+    /// Kept low to avoid overwhelming capacity reservation checks.
+    pub activate_workers: usize,
+    /// Number of sync discovery workers (default: 1).
+    /// Typically only one is needed since discovery is fast.
+    #[serde(alias = "sync_workers")]
+    pub discovery_workers: usize,
+}
+
+impl Default for SyncWorkersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ingest_workers: 4,
+            activate_workers: 1,
+            discovery_workers: 1,
+        }
+    }
+}
+
+/// Worker counts for core batch task processing.
+///
+/// These workers always run regardless of the sync `enabled` flag — they
+/// handle API-triggered work (batch population, state cascade on cancel).
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TaskWorkersConfig {
+    /// Number of batch population workers (default: 1).
+    /// Populates requests from templates after a batch is created.
+    pub create_batch_workers: usize,
+    /// Number of cascade-batch-state workers (default: 1).
+    /// Updates child request states after a batch is cancelled or deleted.
+    pub cascade_batch_state_workers: usize,
+    /// Number of purge-user-data workers (default: 1, minimum: 1).
+    /// Erases a deleted user's fusillade data (batches, files, requests).
+    pub purge_user_data_workers: usize,
+    /// Maximum records per flush in the in-process responses writer
+    /// (default: 100). Larger values amortise commit overhead across the
+    /// batch; smaller values reduce per-record latency from outlet send
+    /// to row visible. Replaces the previous underway-based
+    /// `response_workers` setting.
+    pub response_writer_batch_size: usize,
+}
+
+impl Default for TaskWorkersConfig {
+    fn default() -> Self {
+        Self {
+            create_batch_workers: 1,
+            cascade_batch_state_workers: 1,
+            purge_user_data_workers: 1,
+            response_writer_batch_size: 100,
         }
     }
 }
@@ -1482,6 +2570,14 @@ impl Default for Config {
             limits: LimitsConfig::default(),
             email: EmailConfig::default(),
             onwards: OnwardsConfig::default(),
+            onboarding_url: None,
+            support_email: "support@doubleword.ai".to_string(),
+            connections: ConnectionsConfig::default(),
+            responses: ResponsesConfig::default(),
+            image_normalizer: crate::image_normalizer::ImageNormalizerConfig::default(),
+            keystore: None,
+            openapi: OpenApiConfig::default(),
+            cache: CacheConfig::default(),
         }
     }
 }
@@ -1532,6 +2628,7 @@ impl Default for SessionConfig {
             cookie_name: "dwctl_session".to_string(),
             cookie_secure: true,
             cookie_same_site: "strict".to_string(),
+            cookie_domain: None,
         }
     }
 }
@@ -1554,6 +2651,23 @@ impl Default for SecurityConfig {
         Self {
             jwt_expiry: Duration::from_secs(24 * 60 * 60), // 24 hours
             cors: CorsConfig::default(),
+            headers: SecurityHeadersConfig::default(),
+        }
+    }
+}
+
+impl Default for SecurityHeadersConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            frame_options: "DENY".to_string(),
+            referrer_policy: "strict-origin-when-cross-origin".to_string(),
+            permissions_policy:
+                "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()".to_string(),
+            // Opt-in: empty means the header is not sent.
+            content_security_policy: String::new(),
+            content_security_policy_report_only: String::new(),
+            strict_transport_security: String::new(),
         }
     }
 }
@@ -1562,11 +2676,12 @@ impl Default for CorsConfig {
     fn default() -> Self {
         Self {
             allowed_origins: vec![
-                CorsOrigin::Url(Url::parse("htt://localhost:3001").unwrap()), // Development frontend (Vite)
+                CorsOrigin::Url(Url::parse("http://localhost:3001").unwrap()), // Development frontend (Vite)
             ],
             allow_credentials: true,
             max_age: Some(3600), // Cache preflight for 1 hour
             exposed_headers: vec!["location".to_string()],
+            allow_any_origin_without_credentials: false,
         }
     }
 }
@@ -1599,6 +2714,14 @@ impl ModelSource {
 
 impl Config {
     #[allow(clippy::result_large_err)]
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, figment::Error> {
+        Self::load(&Args {
+            config: path.as_ref().to_path_buf(),
+            validate: false,
+        })
+    }
+
+    #[allow(clippy::result_large_err)]
     pub fn load(args: &Args) -> Result<Self, figment::Error> {
         let mut config: Self = Self::figment(args).extract()?;
 
@@ -1607,6 +2730,7 @@ impl Config {
             let pool = config.database.main_pool_settings().clone();
             let fusillade = config.database.fusillade().clone();
             let outlet = config.database.outlet().clone();
+            let underway_pool = config.database.underway_pool_settings().clone();
 
             // Preserve original replica_pool if it was explicitly configured (not using fallback)
             let original_replica_pool = match &config.database {
@@ -1624,6 +2748,7 @@ impl Config {
                 replica_pool: original_replica_pool, // Always preserve original replica_pool if it existed
                 fusillade,
                 outlet,
+                underway_pool,
             };
         } else if let Some(replica_url) = config.database_replica_url.take() {
             // Only replica_url is set via environment variable, apply it to existing config
@@ -1638,6 +2763,11 @@ impl Config {
                     // Can't set replica for embedded database
                 }
             }
+        }
+
+        // Normalize empty cookie_domain to None (allows env var override with "" to clear it)
+        if config.auth.native.session.cookie_domain.as_deref() == Some("") {
+            config.auth.native.session.cookie_domain = None;
         }
 
         config.validate().map_err(|e| figment::Error::from(e.to_string()))?;
@@ -1679,6 +2809,46 @@ impl Config {
             }
         }
 
+        // Cached-input pricing needs a tokenizer-svc URL to count cache-prefix tokens.
+        // Without it, every cacheable request silently degrades to no caching — fail fast
+        // at startup instead, so an operator who flips the flag gets a clear error.
+        if self.cache.enabled && self.cache.tokenizer_url.trim().is_empty() {
+            return Err(Error::Internal {
+                operation: "Config validation: cache.enabled is true but cache.tokenizer_url is empty. \
+                     Set DWCTL_CACHE__TOKENIZER_URL to the tokenizer-svc base URL, or disable caching."
+                    .to_string(),
+            });
+        }
+
+        // Cache TTL tiers: every enabled tier must be a known tier (5m/1h/24h), the set must be
+        // non-empty, and the default tier must be one of them — otherwise a no-ttl marker would
+        // default straight into a rejected tier. Fail fast at startup with a clear message.
+        if self.cache.enabled {
+            for ttl in &self.cache.enabled_ttls {
+                if crate::prompt_cache::TtlTier::parse(ttl).is_none() {
+                    return Err(Error::Internal {
+                        operation: format!(
+                            "Config validation: cache.enabled_ttls contains an unknown tier {ttl:?}; allowed values are \"5m\", \"1h\", \"24h\"."
+                        ),
+                    });
+                }
+            }
+            if self.cache.enabled_ttls.is_empty() {
+                return Err(Error::Internal {
+                    operation: "Config validation: cache.enabled_ttls is empty; enable at least one tier (\"5m\", \"1h\", \"24h\")."
+                        .to_string(),
+                });
+            }
+            if !self.cache.enabled_ttls.iter().any(|t| t == &self.cache.default_ttl) {
+                return Err(Error::Internal {
+                    operation: format!(
+                        "Config validation: cache.default_ttl {:?} is not in cache.enabled_ttls {:?}.",
+                        self.cache.default_ttl, self.cache.enabled_ttls
+                    ),
+                });
+            }
+        }
+
         // Validate JWT expiry duration is reasonable
         if self.auth.security.jwt_expiry.as_secs() < 300 {
             // Less than 5 minutes
@@ -1703,6 +2873,26 @@ impl Config {
             });
         }
 
+        // Validate cookie_domain if set — must produce a valid Set-Cookie header fragment
+        if let Some(ref domain) = self.auth.native.session.cookie_domain {
+            let invalid = domain.is_empty() || domain.chars().any(|c| c.is_whitespace() || c.is_control()) || domain.contains(';');
+            if invalid {
+                return Err(Error::Internal {
+                    operation: format!(
+                        "Config validation: Invalid cookie_domain '{domain}'. \
+                         Must not be empty or contain semicolons, whitespace, or control characters."
+                    ),
+                });
+            }
+            // Verify the resulting fragment is a valid HTTP header value
+            let fragment = format!("; Domain={domain}");
+            if axum::http::HeaderValue::from_str(&fragment).is_err() {
+                return Err(Error::Internal {
+                    operation: format!("Config validation: cookie_domain '{domain}' produces an invalid HTTP header value."),
+                });
+            }
+        }
+
         // Validate CORS configuration
         if self.auth.security.cors.allowed_origins.is_empty() {
             return Err(Error::Internal {
@@ -1721,6 +2911,26 @@ impl Config {
         if has_wildcard && self.auth.security.cors.allow_credentials {
             return Err(Error::Internal {
                 operation: "Config validation: CORS cannot use wildcard origin '*' with allow_credentials=true. Specify explicit origins."
+                    .to_string(),
+            });
+        }
+
+        if self.background_services.batch_daemon.upload_chunk_bytes == 0 {
+            return Err(Error::Internal {
+                operation: "Config validation: upload_chunk_bytes cannot be 0. Set a positive integer value (default: 65536).".to_string(),
+            });
+        }
+
+        if self.background_services.batch_daemon.upload_stall_poll_ms == 0 {
+            return Err(Error::Internal {
+                operation: "Config validation: upload_stall_poll_ms cannot be 0. Set a positive integer value (default: 100).".to_string(),
+            });
+        }
+
+        let batch_daemon = &self.background_services.batch_daemon;
+        if batch_daemon.background_concurrency_limit > 0 && !batch_daemon.inject_deadline_priority {
+            return Err(Error::Internal {
+                operation: "Config validation: background_concurrency_limit requires inject_deadline_priority=true so background work is always lower priority than SLA work."
                     .to_string(),
             });
         }
@@ -1844,9 +3054,10 @@ impl Config {
     }
 
     pub fn figment(args: &Args) -> Figment {
+        let config_path: OsString = args.config.as_os_str().to_owned();
         Figment::new()
             // Load base config file
-            .merge(Yaml::file(&args.config))
+            .merge(Yaml::file(config_path))
             // Environment variables can still override specific values
             .merge(Env::prefixed("DWCTL_").split("__"))
             // Common DATABASE_URL and DATABASE_REPLICA_URL patterns
@@ -1870,6 +3081,35 @@ mod tests {
     use figment::Jail;
 
     #[test]
+    fn default_auth_roles_include_background_inference() {
+        assert!(AuthConfig::default().default_user_roles.contains(&Role::BackgroundInferenceUser));
+    }
+
+    /// Stamping a key into a batch's metadata does NOTHING unless the key is also on this
+    /// list: fusillade copies only the listed keys onto each claimed request, so an
+    /// unlisted one is written, persisted, and silently never sent as a header — and the
+    /// `http_analytics` column it feeds stays empty with no error anywhere. Every column
+    /// fed this way is asserted here, so removing one from the list fails the build rather
+    /// than the dashboard.
+    #[test]
+    fn forwarded_batch_metadata_covers_every_column_analytics_fills_from_it() {
+        let forwarded = DaemonConfig::default().batch_metadata_fields;
+        // (metadata key, the http_analytics column it lands in)
+        for (key, column) in [
+            ("id", "fusillade_batch_id"),
+            ("completion_window", "batch_sla"),
+            ("created_at", "batch_created_at (batch-creation pricing)"),
+            ("request_source", "batch_request_source"),
+            ("dw_user_agent", "user_agent"),
+        ] {
+            assert!(
+                forwarded.contains(&key.to_string()),
+                "batch metadata key '{key}' is not forwarded, so http_analytics.{column} will never be populated for batch requests"
+            );
+        }
+    }
+
+    #[test]
     fn test_model_sources_config() {
         Jail::expect_with(|jail| {
             jail.create_file(
@@ -1887,7 +3127,7 @@ model_sources:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -1910,6 +3150,53 @@ model_sources:
     }
 
     #[test]
+    fn cors_allow_any_origin_without_credentials_parses() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: hello
+auth:
+  security:
+    cors:
+      allowed_origins:
+        - "https://app.doubleword.ai"
+      allow_credentials: true
+      allow_any_origin_without_credentials: true
+"#,
+            )?;
+
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let config = Config::load(&args)?;
+
+            assert!(config.auth.security.cors.allow_any_origin_without_credentials);
+            assert!(config.auth.security.cors.allow_credentials);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn cors_allow_any_origin_without_credentials_defaults_false() {
+        Jail::expect_with(|jail| {
+            jail.create_file("test.yaml", "secret_key: hello\n")?;
+
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let config = Config::load(&args)?;
+
+            assert!(!config.auth.security.cors.allow_any_origin_without_credentials);
+
+            Ok(())
+        });
+    }
+
+    #[test]
     fn test_env_override() {
         Jail::expect_with(|jail| {
             jail.create_file(
@@ -1926,7 +3213,7 @@ metadata:
             jail.set_env("DWCTL_PORT", "8080");
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -1966,7 +3253,7 @@ auth:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2052,7 +3339,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2076,7 +3363,7 @@ secret_key: "test-secret-key"
             jail.set_env("DWCTL_BATCHES__FILES__BATCH_INSERT_SIZE", "7500");
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2200,6 +3487,57 @@ secret_key: "test-secret-key"
         assert!(result.is_ok()); // Should pass because both batches AND daemon are disabled
     }
 
+    /// Helper: a config that passes validation up to the cache checks, with caching on.
+    fn cache_test_config() -> Config {
+        let mut config = Config::default();
+        config.auth.native.enabled = true;
+        config.secret_key = Some("test-secret-key".to_string());
+        config.cache.enabled = true;
+        config
+    }
+
+    #[test]
+    fn test_cache_tiers_not_validated_when_disabled() {
+        let mut config = cache_test_config();
+        config.cache.enabled = false; // disabled → tier config is not validated
+        config.cache.enabled_ttls = vec!["99h".to_string()]; // bogus, but ignored
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_cache_valid_tiers_ok() {
+        let mut config = cache_test_config();
+        config.cache.enabled_ttls = vec!["5m".to_string(), "1h".to_string()];
+        config.cache.default_ttl = "5m".to_string();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_cache_unknown_tier_rejected() {
+        let mut config = cache_test_config();
+        config.cache.enabled_ttls = vec!["5m".to_string(), "99h".to_string()];
+        config.cache.default_ttl = "5m".to_string();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("unknown tier"), "{err}");
+    }
+
+    #[test]
+    fn test_cache_empty_tiers_rejected() {
+        let mut config = cache_test_config();
+        config.cache.enabled_ttls = vec![];
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("enabled_ttls is empty"), "{err}");
+    }
+
+    #[test]
+    fn test_cache_default_ttl_must_be_enabled() {
+        let mut config = cache_test_config();
+        config.cache.enabled_ttls = vec!["5m".to_string()];
+        config.cache.default_ttl = "1h".to_string(); // not in enabled_ttls
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("default_ttl"), "{err}");
+    }
+
     #[test]
     fn test_batch_insert_size_validated_when_daemon_enabled() {
         let mut config = Config::default();
@@ -2275,7 +3613,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2299,7 +3637,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2323,7 +3661,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2347,7 +3685,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2373,7 +3711,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2399,7 +3737,7 @@ secret_key: "test-secret-key"
             jail.set_env("DWCTL_BATCHES__DEFAULT_THROUGHPUT", "75.5");
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
 
@@ -2423,7 +3761,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
             let result = Config::load(&args);
@@ -2447,7 +3785,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
             let result = Config::load(&args);
@@ -2471,7 +3809,7 @@ batches:
             )?;
 
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
             let config = Config::load(&args)?;
@@ -2485,6 +3823,12 @@ batches:
     fn test_reservation_ttl_default() {
         let config = Config::default();
         assert_eq!(config.batches.reservation_ttl_secs, 600);
+    }
+
+    #[test]
+    fn test_pending_capacity_counts_default_disabled() {
+        let config = Config::default();
+        assert!(!config.batches.pending_capacity_counts_enabled);
     }
 
     #[test]
@@ -2509,7 +3853,7 @@ batches:
 "#,
             )?;
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
             let config = Config::load(&args)?;
@@ -2533,7 +3877,7 @@ batches:
 "#,
             )?;
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
             let result = Config::load(&args);
@@ -2557,7 +3901,7 @@ batches:
 "#,
             )?;
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
             let result = Config::load(&args);
@@ -2581,7 +3925,7 @@ batches:
 "#,
             )?;
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
             let config = Config::load(&args)?;
@@ -2602,13 +3946,702 @@ batches:
 "#,
             )?;
             let args = Args {
-                config: "test.yaml".to_string(),
+                config: "test.yaml".into(),
                 validate: false,
             };
             let config = Config::load(&args)?;
             // No relaxation_factors key — all windows default to 1.0
             assert_eq!(config.batches.relaxation_factor("1h"), 1.0);
             assert_eq!(config.batches.relaxation_factor("24h"), 1.0);
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_empty_cookie_domain_env_override_normalized_to_none() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+auth:
+  native:
+    session:
+      cookie_domain: ".doubleword.ai"
+"#,
+            )?;
+
+            // Staging overrides cookie_domain with empty string to clear it
+            jail.set_env("DWCTL_AUTH__NATIVE__SESSION__COOKIE_DOMAIN", "");
+
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let config = Config::load(&args)?;
+            assert_eq!(config.auth.native.session.cookie_domain, None);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_additional_retryable_statuses_default_override_and_mapping() {
+        Jail::expect_with(|jail| {
+            jail.create_file("test.yaml", "secret_key: test-secret-key\n")?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.additional_retryable_statuses, vec![499]);
+            assert_eq!(
+                config
+                    .background_services
+                    .batch_daemon
+                    .to_fusillade_config()
+                    .additional_retryable_statuses,
+                vec![499]
+            );
+
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: test-secret-key
+background_services:
+  batch_daemon:
+    additional_retryable_statuses: []
+"#,
+            )?;
+            let config = Config::load(&args)?;
+            assert!(config.background_services.batch_daemon.additional_retryable_statuses.is_empty());
+            assert!(
+                config
+                    .background_services
+                    .batch_daemon
+                    .to_fusillade_config()
+                    .additional_retryable_statuses
+                    .is_empty()
+            );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_adaptive_concurrency_default_override_and_mapping() {
+        Jail::expect_with(|jail| {
+            jail.create_file("test.yaml", "secret_key: test-secret-key\n")?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            // Off by default: turning it on lets a model's limit exceed its
+            // configured value, so it has to be a deliberate opt-in.
+            let config = Config::load(&args)?;
+            assert!(!config.background_services.batch_daemon.adaptive_concurrency);
+            let fusillade_config = config.background_services.batch_daemon.to_fusillade_config();
+            assert!(!fusillade_config.adaptive_concurrency);
+            assert_eq!(fusillade_config.adaptive_growth_factor, 1.5);
+            assert_eq!(fusillade_config.adaptive_cut_factor, 0.8);
+            assert_eq!(fusillade_config.memory_gate_high_fraction, 0.0);
+
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: test-secret-key
+background_services:
+  batch_daemon:
+    adaptive_concurrency: true
+    adaptive_growth_factor: 2.0
+    adaptive_cut_factor: 0.5
+    memory_gate_high_fraction: 0.75
+"#,
+            )?;
+            let config = Config::load(&args)?;
+            let fusillade_config = config.background_services.batch_daemon.to_fusillade_config();
+            assert!(fusillade_config.adaptive_concurrency);
+            assert_eq!(fusillade_config.adaptive_growth_factor, 2.0);
+            assert_eq!(fusillade_config.adaptive_cut_factor, 0.5);
+            assert_eq!(fusillade_config.memory_gate_high_fraction, 0.75);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_background_concurrency_limit_yaml_override_and_mapping() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: test-secret-key
+background_services:
+  batch_daemon:
+    background_concurrency_limit: 37
+    inject_deadline_priority: true
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let config = Config::load(&args)?;
+            assert_eq!(
+                config
+                    .background_services
+                    .batch_daemon
+                    .to_fusillade_config()
+                    .background_concurrency_limit,
+                37
+            );
+            assert!(
+                config
+                    .background_services
+                    .batch_daemon
+                    .to_fusillade_config()
+                    .inject_deadline_priority
+            );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_urgency_weight_default() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+"#,
+            )?;
+
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.urgency_weight, 0.5);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_urgency_weight_yaml_override() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    urgency_weight: 0.8
+"#,
+            )?;
+
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.urgency_weight, 0.8);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_urgency_weight_negative_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    urgency_weight: -0.1
+"#,
+            )?;
+
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let result = Config::load(&args);
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("urgency_weight must be between 0.0 and 1.0"));
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_urgency_weight_above_one_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    urgency_weight: 1.5
+"#,
+            )?;
+
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let result = Config::load(&args);
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("urgency_weight must be between 0.0 and 1.0"));
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_daemon_mode_default_and_override() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.mode, DaemonMode::Both);
+            assert_eq!(
+                fusillade::DaemonMode::from(config.background_services.batch_daemon.mode),
+                fusillade::DaemonMode::Both
+            );
+
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    mode: request_only
+"#,
+            )?;
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.mode, DaemonMode::RequestOnly);
+            assert_eq!(
+                fusillade::DaemonMode::from(config.background_services.batch_daemon.mode),
+                fusillade::DaemonMode::RequestOnly
+            );
+
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    mode: batch_only
+"#,
+            )?;
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.mode, DaemonMode::BatchOnly);
+            assert_eq!(
+                fusillade::DaemonMode::from(config.background_services.batch_daemon.mode),
+                fusillade::DaemonMode::BatchOnly
+            );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_upload_watchdog_defaults_override_and_mapping() {
+        Jail::expect_with(|jail| {
+            jail.create_file("test.yaml", "secret_key: test-secret-key\n")?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let config = Config::load(&args)?;
+            let daemon = &config.background_services.batch_daemon;
+            assert_eq!(daemon.upload_stall_timeout_ms, 60_000);
+            assert_eq!(daemon.upload_chunk_bytes, 64 * 1024);
+            assert_eq!(daemon.upload_stall_poll_ms, 100);
+
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: test-secret-key
+background_services:
+  batch_daemon:
+    upload_stall_timeout_ms: 30000
+    upload_chunk_bytes: 8192
+    upload_stall_poll_ms: 25
+"#,
+            )?;
+            let config = Config::load(&args)?;
+            let daemon = &config.background_services.batch_daemon;
+            assert_eq!(daemon.upload_stall_timeout_ms, 30_000);
+            assert_eq!(daemon.upload_chunk_bytes, 8 * 1024);
+            assert_eq!(daemon.upload_stall_poll_ms, 25);
+
+            let fusillade = daemon.to_fusillade_config();
+            assert_eq!(fusillade.upload_stall_timeout_ms, 30_000);
+            assert_eq!(fusillade.upload_chunk_bytes, 8 * 1024);
+            assert_eq!(fusillade.upload_stall_poll_ms, 25);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_upload_watchdog_zero_values_rejected() {
+        let mut config = Config::default();
+        config.auth.native.enabled = true;
+        config.secret_key = Some("test-secret-key".to_string());
+
+        config.background_services.batch_daemon.upload_chunk_bytes = 0;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("upload_chunk_bytes cannot be 0"), "{err}");
+
+        config.background_services.batch_daemon.upload_chunk_bytes = 64 * 1024;
+        config.background_services.batch_daemon.upload_stall_poll_ms = 0;
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("upload_stall_poll_ms cannot be 0"), "{err}");
+    }
+
+    #[test]
+    fn test_background_processing_requires_priority_injection() {
+        let mut config = Config::default();
+        config.auth.native.enabled = true;
+        config.secret_key = Some("test-secret-key".to_string());
+        config.background_services.batch_daemon.background_concurrency_limit = 1;
+        config.background_services.batch_daemon.inject_deadline_priority = false;
+
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("background_concurrency_limit requires inject_deadline_priority"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_claim_ramp_exponent_default_and_override() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.claim_ramp_exponent, 0.56);
+
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    claim_ramp_exponent: 0.9
+"#,
+            )?;
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.claim_ramp_exponent, 0.9);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_claim_loop_max_consecutive_failures_default_and_override() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.claim_loop_max_consecutive_failures, 10);
+
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    claim_loop_max_consecutive_failures: 3
+"#,
+            )?;
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.claim_loop_max_consecutive_failures, 3);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_claim_query_timeout_default_and_override() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.claim_query_timeout_ms, 180_000);
+
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    claim_query_timeout_ms: 60000
+"#,
+            )?;
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.claim_query_timeout_ms, 60_000);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_claim_ramp_exponent_negative_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    claim_ramp_exponent: -0.5
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let result = Config::load(&args);
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("claim_ramp_exponent must be non-negative"));
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_claim_ramp_exponent_non_finite_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    claim_ramp_exponent: .nan
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let result = Config::load(&args);
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("claim_ramp_exponent must be a finite number") || err.contains("invalid"),
+                "unexpected error: {err}"
+            );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_urgency_weight_null_uses_default() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    urgency_weight: null
+"#,
+            )?;
+
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.urgency_weight, 0.5);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_batch_archive_cancel_grace_secs_negative_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    batch_archive_cancel_grace_secs: -1.0
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let result = Config::load(&args);
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("batch_archive_cancel_grace_secs must be non-negative"),
+                "unexpected error: {err}"
+            );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_batch_archive_cancel_grace_secs_non_finite_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    batch_archive_cancel_grace_secs: .inf
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let result = Config::load(&args);
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("batch_archive_cancel_grace_secs must be a finite number") || err.contains("invalid"),
+                "unexpected error: {err}"
+            );
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_batch_archive_cancel_grace_secs_null_uses_default() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    batch_archive_cancel_grace_secs: null
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let config = Config::load(&args)?;
+            assert_eq!(config.background_services.batch_daemon.batch_archive_cancel_grace_secs, 600.0);
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_batch_archive_sweep_dwell_secs_negative_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    batch_archive_sweep_dwell_secs: -0.001
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let result = Config::load(&args);
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("seconds value must be non-negative"), "unexpected error: {err}");
+
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn test_batch_archive_sweep_dwell_secs_non_finite_rejected() {
+        Jail::expect_with(|jail| {
+            jail.create_file(
+                "test.yaml",
+                r#"
+secret_key: "test-secret-key"
+background_services:
+  batch_daemon:
+    batch_archive_sweep_dwell_secs: .nan
+"#,
+            )?;
+            let args = Args {
+                config: "test.yaml".into(),
+                validate: false,
+            };
+            let result = Config::load(&args);
+            assert!(result.is_err());
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("seconds value must be a finite number") || err.contains("invalid"),
+                "unexpected error: {err}"
+            );
+
             Ok(())
         });
     }

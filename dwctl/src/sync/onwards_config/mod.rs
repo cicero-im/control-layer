@@ -1,12 +1,13 @@
 //! Configuration synchronization to onwards routing layer.
 
+use crate::metrics::errors::component::ONWARDS_SYNC;
 use std::{collections::HashMap, num::NonZeroU32, sync::Arc};
 
 use metrics::histogram;
 use onwards::target::{
-    Auth, ConcurrencyLimitParameters, ConfigFile, FallbackConfig as OnwardsFallbackConfig, KeyDefinition,
-    LoadBalanceStrategy as OnwardsLoadBalanceStrategy, OpenResponsesConfig, PoolSpec, ProviderSpec, RateLimitParameters, RoutingAction,
-    RoutingRule, TargetSpecOrList, Targets, WatchTargetsStream,
+    Auth, BackoffConfig as OnwardsBackoffConfig, ConcurrencyLimitParameters, ConfigFile, FallbackConfig as OnwardsFallbackConfig,
+    JitterStrategy as OnwardsJitterStrategy, KeyDefinition, LoadBalanceStrategy as OnwardsLoadBalanceStrategy, OpenResponsesConfig,
+    PoolSpec, ProviderSpec, RateLimitParameters, RoutingAction, RoutingRule, TargetSpecOrList, Targets, WatchTargetsStream,
 };
 use sqlx::{PgPool, postgres::PgListener};
 use tokio::sync::{mpsc, watch};
@@ -23,8 +24,9 @@ pub enum SyncStatus {
 }
 
 use crate::{
-    config::ONWARDS_CONFIG_CHANGED_CHANNEL,
+    config::{ONWARDS_CONFIG_CHANGED_CHANNEL, RateLimitTiersConfig},
     db::models::deployments::LoadBalancingStrategy,
+    reasoning::{ReasoningTranslationConfig, resolve_reasoning_translation},
     types::{ApiKeyId, DeploymentId},
 };
 
@@ -58,8 +60,25 @@ struct OnwardsTarget {
     sanitize_responses: bool,
     trusted: bool,
     open_responses_adapter: bool,
+    reasoning_translation: Option<ReasoningTranslationConfig>,
     /// Traffic routing rules from the model_traffic_rules table
     routing_rules: Vec<RoutingRule>,
+
+    // Fallback / backoff config. Standard (single-provider) models only retry
+    // when fallback is on AND `with_replacement` is true (otherwise the
+    // SelectIter yields exactly once). The backoff fields gate the
+    // inter-attempt sleep onwards inserts when retries happen.
+    fallback_enabled: bool,
+    fallback_on_rate_limit: bool,
+    fallback_on_status: Vec<i32>,
+    fallback_with_replacement: bool,
+    fallback_max_attempts: Option<i32>,
+    backoff_enabled: bool,
+    backoff_initial_ms: i32,
+    backoff_max_ms: i32,
+    backoff_factor: f64,
+    backoff_jitter: String,
+    backoff_max_total_ms: Option<i32>,
 
     // Endpoint info
     endpoint_url: url::Url,
@@ -79,6 +98,13 @@ struct OnwardsApiKey {
     purpose: String,
     requests_per_second: Option<f32>,
     burst_size: Option<i32>,
+    /// `verified` flag on the api_key's owning user (api_keys.user_id), used to
+    /// pick between the verified/unverified default rate-limit tiers when this
+    /// key has no per-key override.
+    user_verified: bool,
+    /// Account-wide zero-data-retention flag on the api_key's owning user.
+    /// Surfaced to onwards as a "zdr" key label; onwards does not act on it yet.
+    zero_data_retention: bool,
 }
 
 /// Manages the integration between onwards-pilot and the onwards proxy
@@ -95,6 +121,9 @@ pub struct OnwardsConfigSync {
     cache_info_state: crate::metrics::CacheInfoState,
     /// Enable strict mode with schema validation
     strict_mode: bool,
+    /// Default rate-limit tiers applied to API keys based on the owning user's
+    /// `verified` flag. Used when a key has no per-key override.
+    rate_limit_tiers: RateLimitTiersConfig,
 }
 
 pub struct SyncConfig {
@@ -120,7 +149,7 @@ impl OnwardsConfigSync {
     #[cfg(test)]
     #[instrument(skip(db))]
     pub async fn new(db: PgPool) -> Result<(Self, Targets, WatchTargetsStream), anyhow::Error> {
-        Self::new_with_daemon_limits(db, None, 10, Vec::new(), false).await
+        Self::new_with_daemon_limits(db, None, 10, Vec::new(), false, RateLimitTiersConfig::default()).await
     }
 
     /// Creates a new OnwardsConfigSync with optional daemon capacity limits map and escalation models
@@ -129,16 +158,18 @@ impl OnwardsConfigSync {
     /// `default_batch_capacity` - Default concurrency limit for models without explicit `batch_capacity`.
     /// `escalation_models` - Model aliases that batch API keys should have automatic access to.
     /// `strict_mode` - Enable strict mode with schema validation (only known OpenAI API paths accepted)
-    #[instrument(skip(db, daemon_capacity_limits, escalation_models))]
+    /// `rate_limit_tiers` - Default rate limits applied per-key based on the owning user's `verified` flag.
+    #[instrument(skip(db, daemon_capacity_limits, escalation_models, rate_limit_tiers))]
     pub async fn new_with_daemon_limits(
         db: PgPool,
         daemon_capacity_limits: Option<Arc<dashmap::DashMap<String, usize>>>,
         default_batch_capacity: usize,
         escalation_models: Vec<String>,
         strict_mode: bool,
+        rate_limit_tiers: RateLimitTiersConfig,
     ) -> Result<(Self, Targets, WatchTargetsStream), anyhow::Error> {
         // Load initial configuration (including composite models)
-        let initial_targets = load_targets_from_db(&db, &escalation_models, strict_mode).await?;
+        let initial_targets = load_targets_from_db(&db, &escalation_models, strict_mode, &rate_limit_tiers).await?;
 
         // If daemon limits are provided, populate them
         if let Some(ref limits) = daemon_capacity_limits {
@@ -148,7 +179,13 @@ impl OnwardsConfigSync {
         // Populate cache info metrics on startup
         let mut cache_info_state = crate::metrics::CacheInfoState::new();
         if let Err(e) = crate::metrics::update_cache_info_metrics(&db, &initial_targets, &mut cache_info_state).await {
-            error!("Failed to update cache info metrics: {}", e);
+            crate::background_error!(
+                ONWARDS_SYNC,
+                "cache_info_metrics",
+                Error,
+                "Failed to update cache info metrics: {}",
+                e
+            );
         }
 
         // Create watch channel with initial state
@@ -162,6 +199,7 @@ impl OnwardsConfigSync {
             escalation_models,
             cache_info_state,
             strict_mode,
+            rate_limit_tiers,
         };
         let stream = WatchTargetsStream::new(receiver);
 
@@ -176,9 +214,13 @@ impl OnwardsConfigSync {
     /// Starts the background task that listens for database changes and updates the configuration
     #[instrument(skip(self, config, shutdown_token), err)]
     pub async fn start(mut self, config: SyncConfig, shutdown_token: CancellationToken) -> Result<(), anyhow::Error> {
-        // Debouncing: prevent rapid-fire reloads
+        // Debouncing for reloads. Notifications arriving inside the window
+        // are COALESCED into one trailing reload (pending_reload) rather than
+        // dropped - a dropped notification used to wait for the fallback
+        // timer, which is minutes in production.
         let mut last_reload_time = std::time::Instant::now();
         const MIN_RELOAD_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+        let mut pending_reload: Option<tokio::time::Instant> = None;
 
         // Fallback sync interval (0 = disabled)
         let fallback_interval = if config.fallback_interval_milliseconds > 0 {
@@ -242,64 +284,35 @@ impl OnwardsConfigSync {
                                 // Parse the notification timestamp for lag measurement
                                 let notify_info = parse_notify_payload(notification.payload());
 
-                                // Debounce: skip if we just reloaded recently
+                                // Inside the debounce window: coalesce into
+                                // one trailing reload instead of dropping the
+                                // notification.
                                 if last_reload_time.elapsed() < MIN_RELOAD_INTERVAL {
-                                    debug!("Skipping reload due to debouncing (last reload was {:?} ago)",
-                                           last_reload_time.elapsed());
+                                    if pending_reload.is_none() {
+                                        let deadline = tokio::time::Instant::now()
+                                            + MIN_RELOAD_INTERVAL.saturating_sub(last_reload_time.elapsed());
+                                        pending_reload = Some(deadline);
+                                        debug!("Coalescing reload: trailing reload scheduled (last reload was {:?} ago)",
+                                               last_reload_time.elapsed());
+                                    }
                                     continue;
                                 }
 
-                                // Reload configuration from database (including composite models)
                                 last_reload_time = std::time::Instant::now();
-                                match load_targets_from_db(&self.db, &self.escalation_models, self.strict_mode).await {
-                                    Ok(new_targets) => {
-                                        debug!("Loaded {} targets from database", new_targets.targets.len());
-                                        for entry in new_targets.targets.iter() {
-                                            let alias = entry.key();
-                                            debug!("Target '{}' loaded", alias);
-                                        }
+                                pending_reload = None;
+                                if !self.full_reload("listen_notify").await? {
+                                    break;
+                                }
 
-                                        // Update daemon capacity limits if configured
-                                        if let Some(ref limits) = self.daemon_capacity_limits
-                                            && let Err(e) = update_daemon_capacity_limits(&self.db, limits, self.default_batch_capacity).await {
-                                                error!("Failed to update daemon capacity limits: {}", e);
-                                            }
-
-                                        // Update cache info metrics
-                                        if let Err(e) = crate::metrics::update_cache_info_metrics(&self.db, &new_targets, &mut self.cache_info_state).await {
-                                            error!("Failed to update cache info metrics: {}", e);
-                                        }
-
-                                        // Send update through watch channel
-                                        if let Err(e) = self.sender.send(new_targets) {
-                                            error!("Failed to send targets update: {}", e);
-                                            // If all receivers are dropped, we can exit
-                                            break;
-                                        }
-
-                                        // Record metric for LISTEN/NOTIFY sync
-                                        metrics::counter!("dwctl_cache_sync_total", "source" => "listen_notify").increment(1);
-
-                                        // Record cache sync lag metric (time from DB change to cache update)
-                                        if let Some((table_name, lag)) = notify_info {
-                                            let lag_seconds = lag.as_secs_f64();
-                                            histogram!("dwctl_cache_sync_lag_seconds", "table" => table_name.to_string())
-                                                .record(lag_seconds);
-                                            info!("Updated onwards configuration successfully (sync lag: {:.3}ms from {})",
-                                                  lag_seconds * 1000.0, table_name);
-                                        } else {
-                                            info!("Updated onwards configuration successfully");
-                                        }
-                                    }
-                                    Err(e) => {
-                                        error!("Failed to load targets from database: {}", e);
-                                        // Return error if database operations fail consistently
-                                        if e.to_string().contains("closed pool") || e.to_string().contains("connection closed") {
-                                            error!("Database pool closed, exiting sync task");
-                                            return Err(e);
-                                        }
-                                        // Continue listening for other types of errors
-                                    }
+                                // Record cache sync lag metric (time from DB change to cache update)
+                                if let Some((table_name, lag)) = notify_info {
+                                    let lag_seconds = lag.as_secs_f64();
+                                    histogram!("dwctl_cache_sync_lag_seconds", "table" => table_name.to_string())
+                                        .record(lag_seconds);
+                                    info!("Updated onwards configuration successfully (sync lag: {:.3}ms from {})",
+                                          lag_seconds * 1000.0, table_name);
+                                } else {
+                                    info!("Updated onwards configuration successfully");
                                 }
                             }
                             Err(e) => {
@@ -322,6 +335,21 @@ impl OnwardsConfigSync {
                         }
                     }
 
+                    // Coalesced trailing reload from a debounced notification
+                    _ = async {
+                        match pending_reload {
+                            Some(deadline) => tokio::time::sleep_until(deadline).await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        debug!("Coalesced trailing reload triggered");
+                        pending_reload = None;
+                        last_reload_time = std::time::Instant::now();
+                        if !self.full_reload("coalesced").await? {
+                            break;
+                        }
+                    }
+
                     // Fallback periodic sync (if enabled)
                     _ = async {
                         match &mut fallback_timer {
@@ -331,44 +359,16 @@ impl OnwardsConfigSync {
                     } => {
                         debug!("Fallback periodic sync triggered");
 
-                        // Skip if we just reloaded via notification (debounce)
+                        // Skip if we just reloaded via notification (debounce);
+                        // the fallback timer fires again on its own.
                         if last_reload_time.elapsed() < MIN_RELOAD_INTERVAL {
                             debug!("Skipping fallback sync due to recent notification-triggered reload");
                             continue;
                         }
 
                         last_reload_time = std::time::Instant::now();
-                        match load_targets_from_db(&self.db, &self.escalation_models, self.strict_mode).await {
-                            Ok(new_targets) => {
-                                debug!("Fallback sync: loaded {} targets from database", new_targets.targets.len());
-
-                                // Update daemon capacity limits if configured
-                                if let Some(ref limits) = self.daemon_capacity_limits
-                                    && let Err(e) = update_daemon_capacity_limits(&self.db, limits, self.default_batch_capacity).await {
-                                        error!("Failed to update daemon capacity limits: {}", e);
-                                    }
-
-                                // Update cache info metrics
-                                if let Err(e) = crate::metrics::update_cache_info_metrics(&self.db, &new_targets, &mut self.cache_info_state).await {
-                                    error!("Failed to update cache info metrics: {}", e);
-                                }
-
-                                // Send update through watch channel
-                                if let Err(e) = self.sender.send(new_targets) {
-                                    error!("Failed to send targets update: {}", e);
-                                    // If all receivers are dropped, we can exit
-                                    break;
-                                }
-
-                                // Record metric for fallback sync
-                                metrics::counter!("dwctl_cache_sync_total", "source" => "fallback").increment(1);
-                                debug!("Fallback sync: updated onwards configuration successfully");
-                            }
-                            Err(e) => {
-                                error!("Fallback sync: failed to load targets from database: {}", e);
-                                metrics::counter!("dwctl_cache_sync_errors_total", "source" => "fallback").increment(1);
-                                // Continue - fallback sync errors shouldn't crash the service
-                            }
+                        if !self.full_reload("fallback").await? {
+                            break;
                         }
                     }
                 }
@@ -377,6 +377,60 @@ impl OnwardsConfigSync {
 
         info!("Onwards configuration listener stopped gracefully");
         Ok(())
+    }
+
+    /// Full config rebuild from the database: updates capacity limits and
+    /// cache metrics, and sends the new Targets. Returns Ok(false) if the
+    /// watch channel is closed (all receivers dropped); Err only for fatal
+    /// DB errors (closed pool / connection).
+    async fn full_reload(&mut self, source: &'static str) -> Result<bool, anyhow::Error> {
+        let new_targets = match load_targets_from_db(&self.db, &self.escalation_models, self.strict_mode, &self.rate_limit_tiers).await {
+            Ok(targets) => targets,
+            Err(e) => {
+                crate::background_error!(ONWARDS_SYNC, "load_targets", Error, "Failed to load targets from database: {}", e);
+                if e.to_string().contains("closed pool") || e.to_string().contains("connection closed") {
+                    error!("Database pool closed, exiting sync task");
+                    return Err(e);
+                }
+                // Continue listening for other types of errors
+                return Ok(true);
+            }
+        };
+        debug!("Loaded {} targets from database", new_targets.targets.len());
+
+        // Update daemon capacity limits if configured
+        if let Some(ref limits) = self.daemon_capacity_limits
+            && let Err(e) = update_daemon_capacity_limits(&self.db, limits, self.default_batch_capacity).await
+        {
+            crate::background_error!(
+                ONWARDS_SYNC,
+                "capacity_limits",
+                Error,
+                "Failed to update daemon capacity limits: {}",
+                e
+            );
+        }
+
+        // Update cache info metrics
+        if let Err(e) = crate::metrics::update_cache_info_metrics(&self.db, &new_targets, &mut self.cache_info_state).await {
+            crate::background_error!(
+                ONWARDS_SYNC,
+                "cache_info_metrics",
+                Error,
+                "Failed to update cache info metrics: {}",
+                e
+            );
+        }
+
+        // Send update through watch channel
+        if let Err(e) = self.sender.send(new_targets) {
+            error!("Failed to send targets update: {}", e);
+            // If all receivers are dropped, we can exit
+            return Ok(false);
+        }
+
+        metrics::counter!("dwctl_cache_sync_total", "source" => source).increment(1);
+        Ok(true)
     }
 }
 
@@ -416,6 +470,17 @@ struct OnwardsCompositeModel {
     fallback_with_replacement: bool,
     /// Maximum number of failover attempts
     fallback_max_attempts: Option<i32>,
+    /// Inter-attempt exponential backoff configuration. When `backoff_enabled`
+    /// is false, the legacy zero-delay retry behavior is preserved.
+    backoff_enabled: bool,
+    backoff_initial_ms: i32,
+    backoff_max_ms: i32,
+    backoff_factor: f64,
+    backoff_jitter: String,
+    /// Optional cumulative budget cap across inter-attempt sleeps.
+    /// Independent of `backoff_enabled` semantics; only consulted when
+    /// backoff is enabled.
+    backoff_max_total_ms: Option<i32>,
     /// Whether to sanitize/filter sensitive data from model responses
     sanitize_responses: bool,
     /// Whether to mark provider as trusted in strict mode
@@ -468,6 +533,8 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
             dm.sanitize_responses as deployment_sanitize_responses,
             dm.trusted as deployment_trusted,
             dm.open_responses_adapter as "deployment_open_responses_adapter?",
+            ie.reasoning_translation as endpoint_reasoning_translation,
+            dm.reasoning_translation_overrides as model_reasoning_translation_overrides,
             -- Endpoint info
             ie.url as "endpoint_url!",
             ie.api_key as endpoint_api_key,
@@ -481,7 +548,12 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
           AND cm.deleted = FALSE
           AND dmc.enabled = TRUE
           AND dm.deleted = FALSE
-        ORDER BY cm.id, dmc.sort_order ASC
+        -- Deterministic priority order: sort_order is the failover order onwards
+        -- uses (Priority strategy iterates providers in definition order). The
+        -- weight/created_at keys break any residual sort_order tie the same way
+        -- the admin API does, so the provider shown as "Primary" is the one
+        -- onwards actually tries first.
+        ORDER BY cm.id, dmc.sort_order ASC, dmc.weight DESC, dmc.created_at ASC
         "#
     )
     .fetch_all(db)
@@ -490,29 +562,15 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
     // Query API keys with access to composite models (uses deployment_groups since composites are in deployed_models)
     let api_key_rows = sqlx::query!(
         r#"
-        WITH user_balances AS (
-            SELECT
-                u.id as user_id,
-                COALESCE(c.balance, 0) + COALESCE(
-                    (SELECT SUM(
-                        CASE WHEN ct.transaction_type IN ('purchase', 'admin_grant')
-                        THEN ct.amount ELSE -ct.amount END
-                    )
-                    FROM credits_transactions ct
-                    WHERE ct.user_id = u.id
-                    AND ct.seq > COALESCE(c.checkpoint_seq, 0)),
-                    0
-                ) as balance
-            FROM users u
-            LEFT JOIN user_balance_checkpoints c ON c.user_id = u.id
-        )
         SELECT
             cm.id as composite_model_id,
             ak.id as api_key_id,
             ak.secret as api_key_secret,
             ak.purpose as api_key_purpose,
             ak.requests_per_second,
-            ak.burst_size
+            ak.burst_size,
+            ak.user_verified,
+            ak.user_zero_data_retention
         FROM deployed_models cm
         CROSS JOIN LATERAL (
             SELECT DISTINCT
@@ -520,8 +578,11 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
                 ak.secret,
                 ak.purpose,
                 ak.requests_per_second,
-                ak.burst_size
+                ak.burst_size,
+                u.verified as user_verified,
+                u.zero_data_retention as user_zero_data_retention
             FROM api_keys ak
+            JOIN users u ON u.id = ak.user_id
             WHERE (
                 -- System user always has access
                 ak.user_id = '00000000-0000-0000-0000-000000000000'
@@ -544,15 +605,66 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
                     AND cm.alias = ANY($1::text[])
                 )
             )
-            -- Require positive balance (system user always passes)
+            -- Require positive balance OR free model (system user always passes)
             AND (
                 ak.user_id = '00000000-0000-0000-0000-000000000000'
-                OR EXISTS (
-                    SELECT 1 FROM user_balances ub
+                -- Positive balance read directly from the total
+                -- user_balance_checkpoints read model (kept current by the
+                -- writers folding synchronously with each charge). The
+                -- is_deleted guard mirrors the old balance CTE, which only
+                -- contained non-deleted users; key deletion is not implied by
+                -- user deletion, so this check is load-bearing.
+                OR (u.is_deleted = false AND EXISTS (
+                    SELECT 1 FROM user_balance_checkpoints ub
                     WHERE ub.user_id = ak.user_id AND ub.balance > 0
+                ))
+                OR (
+                    NOT EXISTS (
+                        SELECT 1 FROM model_tariffs mt
+                        WHERE mt.deployed_model_id = cm.id
+                          AND mt.valid_until IS NULL
+                          AND (mt.input_price_per_token > 0 OR mt.output_price_per_token > 0)
+                    )
                 )
             )
             AND ak.is_deleted = false
+            -- Spending-cap gate: exclude every key of a cap scope (the capped
+            -- root and its hidden batch child alike) once the scope's
+            -- CALENDAR-ALIGNED (UTC, non-rolling) window spend has reached the
+            -- root's limit. Guarded so the uncapped majority short-circuits on
+            -- the first branch; the subquery is two PK probes. Free models
+            -- stay usable on an exhausted scope, mirroring the balance gate's
+            -- free-model arm. Un-capping needs no job or traffic: the
+            -- window-membership check (shared function, migration 123) turns
+            -- false at the calendar boundary and the periodic fallback sync
+            -- readmits the keys.
+            AND (
+                (ak.spend_limit IS NULL AND ak.parent_api_key_id IS NULL)
+                OR NOT EXISTS (
+                    SELECT 1
+                    FROM api_keys root
+                    LEFT JOIN api_key_spend_checkpoints ck ON ck.api_key_id = root.id
+                    WHERE root.id = COALESCE(ak.parent_api_key_id, ak.id)
+                      AND root.spend_limit IS NOT NULL
+                      AND api_key_cap_window_current(ck.window_started_at, root.spend_limit_interval)
+                      AND ck.window_spend >= root.spend_limit
+                      AND EXISTS (
+                          SELECT 1 FROM model_tariffs mt
+                          WHERE mt.deployed_model_id = cm.id
+                            AND mt.valid_until IS NULL
+                            AND (mt.input_price_per_token > 0 OR mt.output_price_per_token > 0)
+                      )
+                )
+            )
+            -- Inference data plane only: platform (management) keys must never
+            -- enter onwards' key set. Mirrors is_inference_purpose in
+            -- db::models::api_keys (SQL cannot call it). The system key is
+            -- purpose 'platform' (it calls admin endpoints, see migration 071)
+            -- but is used internally for onwards inference, so it is exempt.
+            AND (
+                ak.user_id = '00000000-0000-0000-0000-000000000000'
+                OR ak.purpose IN ('realtime', 'batch', 'playground')
+            )
         ) ak
         WHERE cm.is_composite = TRUE
           AND cm.deleted = FALSE
@@ -580,6 +692,12 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
             fallback_on_status,
             fallback_with_replacement,
             fallback_max_attempts,
+            backoff_enabled,
+            backoff_initial_ms,
+            backoff_max_ms,
+            backoff_factor,
+            backoff_jitter,
+            backoff_max_total_ms,
             sanitize_responses,
             trusted,
             open_responses_adapter as "open_responses_adapter?"
@@ -611,9 +729,15 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
                 lb_strategy,
                 fallback_enabled: row.fallback_enabled.unwrap_or(true),
                 fallback_on_rate_limit: row.fallback_on_rate_limit.unwrap_or(true),
-                fallback_on_status: row.fallback_on_status.unwrap_or_else(|| vec![429, 500, 502, 503, 504]),
+                fallback_on_status: row.fallback_on_status.unwrap_or_else(|| vec![429, 499, 500, 502, 503, 504]),
                 fallback_with_replacement: row.fallback_with_replacement.unwrap_or(false),
                 fallback_max_attempts: row.fallback_max_attempts,
+                backoff_enabled: row.backoff_enabled,
+                backoff_initial_ms: row.backoff_initial_ms,
+                backoff_max_ms: row.backoff_max_ms,
+                backoff_factor: row.backoff_factor,
+                backoff_jitter: row.backoff_jitter,
+                backoff_max_total_ms: row.backoff_max_total_ms,
                 sanitize_responses: row.sanitize_responses,
                 trusted: row.trusted,
                 open_responses_adapter: row.open_responses_adapter.unwrap_or(true),
@@ -650,7 +774,26 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
                     sanitize_responses: row.deployment_sanitize_responses,
                     trusted: row.deployment_trusted,
                     open_responses_adapter: row.deployment_open_responses_adapter.unwrap_or(true),
+                    reasoning_translation: resolve_reasoning_translation(
+                        row.endpoint_reasoning_translation,
+                        row.model_reasoning_translation_overrides,
+                        &row.deployment_alias,
+                    ),
                     routing_rules: Vec::new(), // Components don't have their own routing rules
+                    // Components don't surface their own fallback/backoff —
+                    // the composite's PoolSpec.fallback drives retries across
+                    // the whole pool.
+                    fallback_enabled: false,
+                    fallback_on_rate_limit: false,
+                    fallback_on_status: Vec::new(),
+                    fallback_with_replacement: false,
+                    fallback_max_attempts: None,
+                    backoff_enabled: false,
+                    backoff_initial_ms: 100,
+                    backoff_max_ms: 5_000,
+                    backoff_factor: 2.0,
+                    backoff_jitter: "full".to_string(),
+                    backoff_max_total_ms: None,
                     endpoint_url,
                     endpoint_api_key: row.endpoint_api_key.clone(),
                     auth_header_name: row.auth_header_name.clone(),
@@ -672,6 +815,8 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
                     purpose: row.api_key_purpose.clone(),
                     requests_per_second: row.requests_per_second,
                     burst_size: row.burst_size,
+                    user_verified: row.user_verified,
+                    zero_data_retention: row.user_zero_data_retention,
                 });
             }
         }
@@ -694,22 +839,26 @@ async fn load_composite_models_from_db(db: &PgPool, escalation_models: &[String]
 fn convert_composite_to_target_spec(
     composite: &OnwardsCompositeModel,
     key_definitions: &mut HashMap<String, KeyDefinition>,
+    rate_limit_tiers: &RateLimitTiersConfig,
 ) -> (String, TargetSpecOrList) {
     // Add this composite model's API keys to key_definitions
     for api_key in &composite.api_keys {
-        let rate_limit = match (api_key.requests_per_second, api_key.burst_size) {
-            (Some(rps), burst) if rps > 0.0 => {
-                let rps_u32 = NonZeroU32::new((rps.max(1.0) as u32).max(1)).unwrap();
-                let burst_u32 = burst.and_then(|b| NonZeroU32::new(b.max(1) as u32));
-                Some(RateLimitParameters {
-                    requests_per_second: rps_u32,
-                    burst_size: burst_u32,
-                })
-            }
-            _ => None,
+        // The system key (nil UUID) carries internal traffic and is never tiered.
+        let rate_limit = if api_key.id.is_nil() {
+            None
+        } else {
+            resolve_key_rate_limit(
+                api_key.requests_per_second,
+                api_key.burst_size,
+                api_key.user_verified,
+                rate_limit_tiers,
+            )
         };
 
-        let labels = HashMap::from([("purpose".to_string(), api_key.purpose.clone())]);
+        let mut labels = HashMap::from([("purpose".to_string(), api_key.purpose.clone())]);
+        // Surface the account's zero-data-retention flag to onwards as a label.
+        // Always emitted ("true"/"false"); onwards does not act on it yet.
+        labels.insert("zdr".to_string(), api_key.zero_data_retention.to_string());
 
         key_definitions.insert(
             api_key.id.to_string(),
@@ -765,6 +914,19 @@ fn convert_composite_to_target_spec(
 
     // Build fallback configuration
     let fallback = if composite.fallback_enabled {
+        let backoff = composite.backoff_enabled.then_some(OnwardsBackoffConfig {
+            // The DB CHECK constraints guarantee these are positive and
+            // ordered, but we use `max(1)` defensively to avoid panicking
+            // the proxy if a row ever escaped validation.
+            initial_ms: composite.backoff_initial_ms.max(1) as u64,
+            max_ms: composite.backoff_max_ms.max(composite.backoff_initial_ms.max(1)) as u64,
+            factor: composite.backoff_factor.max(1.0),
+            jitter: match composite.backoff_jitter.as_str() {
+                "none" => OnwardsJitterStrategy::None,
+                _ => OnwardsJitterStrategy::Full,
+            },
+        });
+        let max_total_backoff_ms = composite.backoff_max_total_ms.and_then(|n| u64::try_from(n).ok());
         Some(OnwardsFallbackConfig {
             enabled: true,
             on_rate_limit: composite.fallback_on_rate_limit,
@@ -774,6 +936,8 @@ fn convert_composite_to_target_spec(
             max_attempts: composite
                 .fallback_max_attempts
                 .and_then(|n| usize::try_from(n).ok().filter(|&v| v >= 1)),
+            backoff,
+            max_total_backoff_ms,
         })
     } else {
         None
@@ -837,6 +1001,13 @@ fn convert_composite_to_target_spec(
                     // Each provider uses its own trusted setting from the database
                     // This allows fine-grained control over which providers bypass error sanitization
                     trusted: Some(target.trusted),
+                    // None → inherit trace-context propagation from the resolved
+                    // `trusted` value: trusted (self-hosted) providers propagate
+                    // W3C trace headers for distributed tracing; untrusted
+                    // (third-party) providers do not, so our trace IDs aren't
+                    // leaked to them.
+                    propagate_trace_context: None,
+                    reasoning_translation: target.reasoning_translation.clone().map(Into::into),
                 }
             }
         })
@@ -873,9 +1044,45 @@ fn convert_composite_to_target_spec(
     (composite.alias.clone(), TargetSpecOrList::Pool(pool_spec))
 }
 
+/// Resolves the rate limit for an API key. A non-NULL per-key
+/// `requests_per_second` always wins; otherwise we fall back to the
+/// verified/unverified tier defaults from config, which may themselves be unset
+/// (legacy "no limit unless overridden" behaviour).
+fn resolve_key_rate_limit(
+    per_key_rps: Option<f32>,
+    per_key_burst: Option<i32>,
+    user_verified: bool,
+    tiers: &RateLimitTiersConfig,
+) -> Option<RateLimitParameters> {
+    let (rps, burst) = match per_key_rps {
+        Some(rps) if rps > 0.0 => (rps, per_key_burst),
+        _ => {
+            let tier = if user_verified {
+                tiers.verified.as_ref()
+            } else {
+                tiers.unverified.as_ref()
+            };
+            let tier = tier?;
+            (tier.requests_per_second, tier.burst_size)
+        }
+    };
+
+    let rps_u32 = NonZeroU32::new((rps.max(1.0) as u32).max(1))?;
+    let burst_u32 = burst.and_then(|b| NonZeroU32::new(b.max(1) as u32));
+    Some(RateLimitParameters {
+        requests_per_second: rps_u32,
+        burst_size: burst_u32,
+    })
+}
+
 /// Converts both regular targets and composite models to ConfigFile format
-#[tracing::instrument(skip(targets, composites))]
-fn convert_to_config_file(targets: Vec<OnwardsTarget>, composites: Vec<OnwardsCompositeModel>, strict_mode: bool) -> ConfigFile {
+#[tracing::instrument(skip(targets, composites, rate_limit_tiers))]
+fn convert_to_config_file(
+    targets: Vec<OnwardsTarget>,
+    composites: Vec<OnwardsCompositeModel>,
+    strict_mode: bool,
+    rate_limit_tiers: &RateLimitTiersConfig,
+) -> ConfigFile {
     let mut key_definitions = HashMap::new();
 
     // Convert regular deployed models (wrapped in TargetSpecOrList::Pool)
@@ -884,20 +1091,23 @@ fn convert_to_config_file(targets: Vec<OnwardsTarget>, composites: Vec<OnwardsCo
         .map(|target| {
             // Add this target's API keys to key_definitions
             for api_key in &target.api_keys {
-                let rate_limit = match (api_key.requests_per_second, api_key.burst_size) {
-                    (Some(rps), burst) if rps > 0.0 => {
-                        let rps_u32 = NonZeroU32::new((rps.max(1.0) as u32).max(1)).unwrap();
-                        let burst_u32 = burst.and_then(|b| NonZeroU32::new(b.max(1) as u32));
-                        Some(RateLimitParameters {
-                            requests_per_second: rps_u32,
-                            burst_size: burst_u32,
-                        })
-                    }
-                    _ => None,
+                // The system key (nil UUID) carries internal traffic and is never tiered.
+                let rate_limit = if api_key.id.is_nil() {
+                    None
+                } else {
+                    resolve_key_rate_limit(
+                        api_key.requests_per_second,
+                        api_key.burst_size,
+                        api_key.user_verified,
+                        rate_limit_tiers,
+                    )
                 };
 
                 // Build labels from API key purpose
-                let labels = HashMap::from([("purpose".to_string(), api_key.purpose.clone())]);
+                let mut labels = HashMap::from([("purpose".to_string(), api_key.purpose.clone())]);
+                // Surface the account's zero-data-retention flag as a label.
+                // Always emitted ("true"/"false"); onwards does not act on it yet.
+                labels.insert("zdr".to_string(), api_key.zero_data_retention.to_string());
 
                 key_definitions.insert(
                     api_key.id.to_string(),
@@ -960,6 +1170,41 @@ fn convert_to_config_file(targets: Vec<OnwardsTarget>, composites: Vec<OnwardsCo
                 }),
                 request_timeout_secs: None,
                 trusted: Some(target.trusted),
+                // None → inherit from resolved `trusted` (see composite-model
+                // site above): self-hosted providers propagate W3C trace
+                // context, third-party providers do not.
+                propagate_trace_context: None,
+                reasoning_translation: target.reasoning_translation.clone().map(Into::into),
+            };
+
+            // Build fallback configuration. For single-provider (standard)
+            // models the SelectIter only yields more than once when
+            // `with_replacement` is true; the backoff fields control the
+            // inter-attempt sleep when retries do happen.
+            let fallback = if target.fallback_enabled {
+                let backoff = target.backoff_enabled.then_some(OnwardsBackoffConfig {
+                    initial_ms: target.backoff_initial_ms.max(1) as u64,
+                    max_ms: target.backoff_max_ms.max(target.backoff_initial_ms.max(1)) as u64,
+                    factor: target.backoff_factor.max(1.0),
+                    jitter: match target.backoff_jitter.as_str() {
+                        "none" => OnwardsJitterStrategy::None,
+                        _ => OnwardsJitterStrategy::Full,
+                    },
+                });
+                let max_total_backoff_ms = target.backoff_max_total_ms.and_then(|n| u64::try_from(n).ok());
+                Some(OnwardsFallbackConfig {
+                    enabled: true,
+                    on_rate_limit: target.fallback_on_rate_limit,
+                    on_status: target.fallback_on_status.iter().map(|&s| s as u16).collect(),
+                    with_replacement: target.fallback_with_replacement,
+                    max_attempts: target
+                        .fallback_max_attempts
+                        .and_then(|n| usize::try_from(n).ok().filter(|&v| v >= 1)),
+                    backoff,
+                    max_total_backoff_ms,
+                })
+            } else {
+                None
             };
 
             // Use PoolSpec so routing_rules are carried through
@@ -967,7 +1212,7 @@ fn convert_to_config_file(targets: Vec<OnwardsTarget>, composites: Vec<OnwardsCo
                 keys,
                 rate_limit: None,
                 concurrency_limit: None,
-                fallback: None,
+                fallback,
                 strategy: OnwardsLoadBalanceStrategy::default(),
                 providers: vec![provider],
                 response_headers: None,
@@ -984,13 +1229,16 @@ fn convert_to_config_file(targets: Vec<OnwardsTarget>, composites: Vec<OnwardsCo
     // Convert composite models (including those with no components - they'll return 503)
     for composite in composites {
         if composite.components.is_empty() {
-            warn!(
+            crate::background_error!(
+                ONWARDS_SYNC,
+                "composite_no_components",
+                Warning,
                 "Composite model '{}' has no enabled components - requests will return 503",
                 composite.alias
             );
         }
 
-        let (alias, spec) = convert_composite_to_target_spec(&composite, &mut key_definitions);
+        let (alias, spec) = convert_composite_to_target_spec(&composite, &mut key_definitions, rate_limit_tiers);
         target_specs.insert(alias, spec);
     }
 
@@ -1020,7 +1268,12 @@ fn convert_to_config_file(targets: Vec<OnwardsTarget>, composites: Vec<OnwardsCo
 /// separate API key configuration.
 /// `strict_mode` - Enable strict mode with schema validation (only known OpenAI API paths accepted)
 #[tracing::instrument(skip(db, escalation_models))]
-pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], strict_mode: bool) -> Result<Targets, anyhow::Error> {
+pub async fn load_targets_from_db(
+    db: &PgPool,
+    escalation_models: &[String],
+    strict_mode: bool,
+    rate_limit_tiers: &RateLimitTiersConfig,
+) -> Result<Targets, anyhow::Error> {
     let query_start = std::time::Instant::now();
     debug!("Loading onwards targets from database (with composite models)");
 
@@ -1028,22 +1281,6 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
     // Note: We pass escalation_models to grant batch API keys access to escalation models
     let rows = sqlx::query!(
         r#"
-        WITH user_balances AS (
-            SELECT
-                u.id as user_id,
-                COALESCE(c.balance, 0) + COALESCE(
-                    (SELECT SUM(
-                        CASE WHEN ct.transaction_type IN ('purchase', 'admin_grant')
-                        THEN ct.amount ELSE -ct.amount END
-                    )
-                    FROM credits_transactions ct
-                    WHERE ct.user_id = u.id
-                    AND ct.seq > COALESCE(c.checkpoint_seq, 0)),
-                    0
-                ) as balance
-            FROM users u
-            LEFT JOIN user_balance_checkpoints c ON c.user_id = u.id
-        )
         SELECT
             dm.id as deployment_id,
             dm.model_name,
@@ -1055,6 +1292,19 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
             dm.sanitize_responses,
             dm.trusted,
             dm.open_responses_adapter,
+            ie.reasoning_translation as endpoint_reasoning_translation,
+            dm.reasoning_translation_overrides as model_reasoning_translation_overrides,
+            dm.fallback_enabled,
+            dm.fallback_on_rate_limit,
+            dm.fallback_on_status,
+            dm.fallback_with_replacement,
+            dm.fallback_max_attempts,
+            dm.backoff_enabled,
+            dm.backoff_initial_ms,
+            dm.backoff_max_ms,
+            dm.backoff_factor,
+            dm.backoff_jitter,
+            dm.backoff_max_total_ms,
             ie.id as endpoint_id,
             ie.url as "endpoint_url!",
             ie.api_key as endpoint_api_key,
@@ -1064,7 +1314,9 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
             ak.secret as "api_key_secret?",
             ak.purpose as "api_key_purpose?",
             ak.requests_per_second as api_key_requests_per_second,
-            ak.burst_size as api_key_burst_size
+            ak.burst_size as api_key_burst_size,
+            ak.user_verified as "api_key_user_verified?",
+            ak.user_zero_data_retention as "api_key_user_zero_data_retention?"
         FROM deployed_models dm
         INNER JOIN inference_endpoints ie ON dm.hosted_on = ie.id
         LEFT JOIN LATERAL (
@@ -1073,8 +1325,11 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
                 ak.secret,
                 ak.purpose,
                 ak.requests_per_second,
-                ak.burst_size
+                ak.burst_size,
+                u.verified as user_verified,
+                u.zero_data_retention as user_zero_data_retention
             FROM api_keys ak
+            JOIN users u ON u.id = ak.user_id
             WHERE (
                 -- System user always has access
                 ak.user_id = '00000000-0000-0000-0000-000000000000'
@@ -1099,10 +1354,16 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
             )
             AND (
                 ak.user_id = '00000000-0000-0000-0000-000000000000'
-                OR EXISTS (
-                    SELECT 1 FROM user_balances ub
+                -- Positive balance read directly from the total
+                -- user_balance_checkpoints read model (kept current by the
+                -- writers folding synchronously with each charge). The
+                -- is_deleted guard mirrors the old balance CTE, which only
+                -- contained non-deleted users; key deletion is not implied by
+                -- user deletion, so this check is load-bearing.
+                OR (u.is_deleted = false AND EXISTS (
+                    SELECT 1 FROM user_balance_checkpoints ub
                     WHERE ub.user_id = ak.user_id AND ub.balance > 0
-                )
+                ))
                 OR (
                     NOT EXISTS (
                         SELECT 1 FROM model_tariffs mt
@@ -1113,6 +1374,43 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
                 )
             )
             AND ak.is_deleted = false
+            -- Spending-cap gate: exclude every key of a cap scope (the capped
+            -- root and its hidden batch child alike) once the scope's
+            -- CALENDAR-ALIGNED (UTC, non-rolling) window spend has reached the
+            -- root's limit. Guarded so the uncapped majority short-circuits on
+            -- the first branch; the subquery is two PK probes. Free models
+            -- stay usable on an exhausted scope, mirroring the balance gate's
+            -- free-model arm. Un-capping needs no job or traffic: the
+            -- window-membership check (shared function, migration 123) turns
+            -- false at the calendar boundary and the periodic fallback sync
+            -- readmits the keys.
+            AND (
+                (ak.spend_limit IS NULL AND ak.parent_api_key_id IS NULL)
+                OR NOT EXISTS (
+                    SELECT 1
+                    FROM api_keys root
+                    LEFT JOIN api_key_spend_checkpoints ck ON ck.api_key_id = root.id
+                    WHERE root.id = COALESCE(ak.parent_api_key_id, ak.id)
+                      AND root.spend_limit IS NOT NULL
+                      AND api_key_cap_window_current(ck.window_started_at, root.spend_limit_interval)
+                      AND ck.window_spend >= root.spend_limit
+                      AND EXISTS (
+                          SELECT 1 FROM model_tariffs mt
+                          WHERE mt.deployed_model_id = dm.id
+                            AND mt.valid_until IS NULL
+                            AND (mt.input_price_per_token > 0 OR mt.output_price_per_token > 0)
+                      )
+                )
+            )
+            -- Inference data plane only: platform (management) keys must never
+            -- enter onwards' key set. Mirrors is_inference_purpose in
+            -- db::models::api_keys (SQL cannot call it). The system key is
+            -- purpose 'platform' (it calls admin endpoints, see migration 071)
+            -- but is used internally for onwards inference, so it is exempt.
+            AND (
+                ak.user_id = '00000000-0000-0000-0000-000000000000'
+                OR ak.purpose IN ('realtime', 'batch', 'playground')
+            )
         ) ak ON true
         WHERE dm.deleted = FALSE
           AND dm.is_composite = FALSE
@@ -1144,7 +1442,23 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
                 sanitize_responses: row.sanitize_responses,
                 trusted: row.trusted,
                 open_responses_adapter: row.open_responses_adapter.unwrap_or(true),
+                reasoning_translation: resolve_reasoning_translation(
+                    row.endpoint_reasoning_translation.clone(),
+                    row.model_reasoning_translation_overrides.clone(),
+                    &row.alias,
+                ),
                 routing_rules: Vec::new(), // Populated from separate query below
+                fallback_enabled: row.fallback_enabled.unwrap_or(true),
+                fallback_on_rate_limit: row.fallback_on_rate_limit.unwrap_or(true),
+                fallback_on_status: row.fallback_on_status.clone().unwrap_or_else(|| vec![429, 499, 500, 502, 503, 504]),
+                fallback_with_replacement: row.fallback_with_replacement.unwrap_or(false),
+                fallback_max_attempts: row.fallback_max_attempts,
+                backoff_enabled: row.backoff_enabled,
+                backoff_initial_ms: row.backoff_initial_ms,
+                backoff_max_ms: row.backoff_max_ms,
+                backoff_factor: row.backoff_factor,
+                backoff_jitter: row.backoff_jitter.clone(),
+                backoff_max_total_ms: row.backoff_max_total_ms,
                 endpoint_url: url::Url::parse(&row.endpoint_url).expect("Invalid URL in database"),
                 endpoint_api_key: row.endpoint_api_key.clone(),
                 auth_header_name: row.auth_header_name.clone(),
@@ -1153,13 +1467,26 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
             }
         });
 
-        if let (Some(api_key_id), Some(api_key_secret), Some(api_key_purpose)) = (row.api_key_id, row.api_key_secret, row.api_key_purpose) {
+        // user_verified is Option only because of the outer LEFT JOIN; whenever the
+        // lateral subquery emits a row, the inner JOIN to users guarantees it. We
+        // tie it to the same "row materialised" check as the other api_key columns
+        // so a future schema/SQL change can't silently demote keys to the
+        // unverified tier.
+        if let (Some(api_key_id), Some(api_key_secret), Some(api_key_purpose), Some(user_verified), Some(zero_data_retention)) = (
+            row.api_key_id,
+            row.api_key_secret,
+            row.api_key_purpose,
+            row.api_key_user_verified,
+            row.api_key_user_zero_data_retention,
+        ) {
             target.api_keys.push(OnwardsApiKey {
                 id: api_key_id,
                 secret: api_key_secret,
                 purpose: api_key_purpose,
                 requests_per_second: row.api_key_requests_per_second,
                 burst_size: row.api_key_burst_size,
+                user_verified,
+                zero_data_retention,
             });
         }
     }
@@ -1222,7 +1549,7 @@ pub async fn load_targets_from_db(db: &PgPool, escalation_models: &[String], str
         .collect();
 
     // Convert to ConfigFile format
-    let config = convert_to_config_file(targets, composites, strict_mode);
+    let config = convert_to_config_file(targets, composites, strict_mode, rate_limit_tiers);
 
     // Convert ConfigFile to Targets
     Targets::from_config(config)

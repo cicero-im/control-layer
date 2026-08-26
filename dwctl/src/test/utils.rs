@@ -36,20 +36,57 @@ pub async fn create_test_app_state_with_config(pool: PgPool, config: crate::conf
         .await
         .expect("Failed to create fusillade TestDbPools");
 
-    let request_manager = std::sync::Arc::new(fusillade::PostgresRequestManager::new(fusillade_pools));
+    let request_manager = std::sync::Arc::new(fusillade_arsenal::PostgresRequestManager::new(fusillade_pools, Default::default()));
     let limiters = crate::limits::Limiters::new(&config.limits);
+    let shared_config = crate::SharedConfig::new(config);
 
+    underway::run_migrations(&pool).await.expect("Failed to run underway migrations");
+    let task_state = crate::tasks::TaskState {
+        request_manager: request_manager.clone(),
+        dwctl_pool: pool.clone(),
+        config: shared_config.clone(),
+        encryption_key: None,
+        ingest_file_job: std::sync::Arc::new(std::sync::OnceLock::new()),
+        activate_batch_job: std::sync::Arc::new(std::sync::OnceLock::new()),
+        create_batch_job: std::sync::Arc::new(std::sync::OnceLock::new()),
+        cascade_batch_state_job: std::sync::Arc::new(std::sync::OnceLock::new()),
+    };
+    let task_runner = std::sync::Arc::new(
+        crate::tasks::TaskRunner::new(
+            pool,
+            task_state,
+            &crate::config::TaskWorkersConfig {
+                create_batch_workers: 0,
+                cascade_batch_state_workers: 0,
+                purge_user_data_workers: 0,
+                response_writer_batch_size: 0,
+            },
+        )
+        .await
+        .expect("Failed to create task runner"),
+    );
+
+    let response_store = std::sync::Arc::new(crate::inference::store::FusilladeResponseStore::new(request_manager.clone()));
+    // Tests use the disabled no-op normaliser — they never exercise the
+    // ingest/sign/read paths.
+    let image_normalizer: std::sync::Arc<dyn crate::image_normalizer::ImageNormalizer> =
+        std::sync::Arc::new(crate::image_normalizer::DisabledNormalizer);
     crate::AppState::builder()
         .db(test_pools)
-        .config(config.clone())
+        .config(shared_config)
         .request_manager(request_manager)
+        .task_runner(task_runner)
         .limiters(limiters)
+        .response_store(response_store)
+        .image_normalizer(image_normalizer)
         .build()
 }
 
-/// Like `create_test_app_state_with_config` but also runs fusillade migrations.
-/// Use this in tests that call functions which use `state.request_manager` directly.
-pub async fn create_test_app_state_with_fusillade(pool: PgPool, config: crate::config::Config) -> crate::AppState<TestDbPools> {
+/// Set up the fusillade schema in a `#[sqlx::test]`-provided isolated
+/// test DB and return a small (max 4 conns) fusillade-schema pool. Use
+/// this from integration tests that drive fusillade directly without
+/// constructing the full Application.
+pub async fn setup_fusillade_pool(pool: &PgPool) -> PgPool {
     use sqlx::Executor;
     use sqlx::postgres::PgConnectOptions;
 
@@ -65,23 +102,77 @@ pub async fn create_test_app_state_with_fusillade(pool: PgPool, config: crate::c
         .await
         .expect("Failed to create fusillade pool");
 
-    fusillade::migrator()
+    fusillade_arsenal::migrator()
         .run(&fusillade_pool)
         .await
         .expect("Failed to run fusillade migrations");
 
+    fusillade_pool
+}
+
+/// Like `create_test_app_state_with_config` but also runs fusillade migrations.
+/// Use this in tests that call functions which use `state.request_manager` directly.
+pub async fn create_test_app_state_with_fusillade(pool: PgPool, config: crate::config::Config) -> crate::AppState<TestDbPools> {
+    let fusillade_pool = setup_fusillade_pool(&pool).await;
+
+    create_test_app_state_with_database_pools(pool, fusillade_pool, config).await
+}
+
+/// Create an AppState backed by distinct control-layer and Fusillade pools.
+/// This is useful for tests that need to exercise cross-database pool ordering.
+pub async fn create_test_app_state_with_database_pools(
+    pool: PgPool,
+    fusillade_pool: PgPool,
+    config: crate::config::Config,
+) -> crate::AppState<TestDbPools> {
     let test_pools = TestDbPools::new(pool.clone()).await.expect("Failed to create TestDbPools");
     let fusillade_test_pools = TestDbPools::new(fusillade_pool)
         .await
         .expect("Failed to create fusillade TestDbPools");
-    let request_manager = std::sync::Arc::new(fusillade::PostgresRequestManager::new(fusillade_test_pools));
+    let request_manager = std::sync::Arc::new(fusillade_arsenal::PostgresRequestManager::new(
+        fusillade_test_pools,
+        Default::default(),
+    ));
     let limiters = crate::limits::Limiters::new(&config.limits);
+    let shared_config = crate::SharedConfig::new(config);
 
+    underway::run_migrations(&pool).await.expect("Failed to run underway migrations");
+    let task_state = crate::tasks::TaskState {
+        request_manager: request_manager.clone(),
+        dwctl_pool: pool.clone(),
+        config: shared_config.clone(),
+        encryption_key: None,
+        ingest_file_job: std::sync::Arc::new(std::sync::OnceLock::new()),
+        activate_batch_job: std::sync::Arc::new(std::sync::OnceLock::new()),
+        create_batch_job: std::sync::Arc::new(std::sync::OnceLock::new()),
+        cascade_batch_state_job: std::sync::Arc::new(std::sync::OnceLock::new()),
+    };
+    let task_runner = std::sync::Arc::new(
+        crate::tasks::TaskRunner::new(
+            pool,
+            task_state,
+            &crate::config::TaskWorkersConfig {
+                create_batch_workers: 0,
+                cascade_batch_state_workers: 0,
+                purge_user_data_workers: 0,
+                response_writer_batch_size: 0,
+            },
+        )
+        .await
+        .expect("Failed to create task runner"),
+    );
+
+    let response_store = std::sync::Arc::new(crate::inference::store::FusilladeResponseStore::new(request_manager.clone()));
+    let image_normalizer: std::sync::Arc<dyn crate::image_normalizer::ImageNormalizer> =
+        std::sync::Arc::new(crate::image_normalizer::DisabledNormalizer);
     crate::AppState::builder()
         .db(test_pools)
-        .config(config)
+        .config(shared_config)
         .request_manager(request_manager)
+        .task_runner(task_runner)
         .limiters(limiters)
+        .response_store(response_store)
+        .image_normalizer(image_normalizer)
         .build()
 }
 
@@ -143,6 +234,21 @@ pub fn create_test_config() -> crate::config::Config {
                 },
                 replica_pool: None,
             },
+            // Cap the underway pool in tests — the production default of 100
+            // per-instance multiplies badly under `#[sqlx::test]` parallelism
+            // and exhausts postgres's max_connections.
+            //
+            // Each running underway worker holds two PgListener connections
+            // (shutdown + task-change), and `TaskRunner::start` always spawns
+            // at least one create-batch worker (see `.max(1)` in tasks.rs).
+            // setup_ai_test enables response_workers=1 which adds another
+            // 2 workers = 6 long-lived listeners. 10 gives transient `run_every`
+            // / enqueue / dequeue acquires room to breathe.
+            underway_pool: PoolSettings {
+                max_connections: 10,
+                min_connections: 0,
+                ..Default::default()
+            },
         },
         slow_statement_threshold_ms: 1000,
         host: "127.0.0.1".to_string(),
@@ -179,6 +285,7 @@ pub fn create_test_config() -> crate::config::Config {
             },
             security: SecurityConfig::default(),
             default_user_roles: vec![crate::api::models::users::Role::StandardUser],
+            rate_limits: crate::config::RateLimitTiersConfig::default(),
         },
         enable_metrics: false,
         enable_request_logging: false,
@@ -202,6 +309,23 @@ pub fn create_test_config() -> crate::config::Config {
                 ..Default::default()
             },
             leader_election: LeaderElectionConfig { enabled: false },
+            notifications: crate::config::NotificationsConfig {
+                webhooks: crate::config::WebhookConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            sync_workers: crate::config::SyncWorkersConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            task_workers: crate::config::TaskWorkersConfig {
+                create_batch_workers: 0,
+                cascade_batch_state_workers: 0,
+                purge_user_data_workers: 0,
+                response_writer_batch_size: 0,
+            },
             ..Default::default()
         },
         email: crate::config::EmailConfig {
@@ -219,15 +343,37 @@ pub fn create_test_config() -> crate::config::Config {
             ..Default::default()
         },
         onwards: crate::config::OnwardsConfig::default(),
+        onboarding_url: None,
+        support_email: "support@test.com".to_string(),
+        connections: Default::default(),
+        responses: Default::default(),
+        image_normalizer: Default::default(),
+        openapi: Default::default(),
+        cache: Default::default(),
+        keystore: None,
     }
 }
 
+/// A test user on a caller-chosen email domain.
+///
+/// Organizations claim their owner's email domain as their username, so tests
+/// that create more than one organization need owners on *different* domains -
+/// and tests about domain collisions need them on the same one. The default
+/// helper puts everyone on example.com, which makes both impossible to express.
+pub async fn create_test_user_on_domain(pool: &PgPool, role: Role, domain: &str) -> UserResponse {
+    create_test_user_inner(pool, role, Some(domain)).await
+}
+
 pub async fn create_test_user(pool: &PgPool, role: Role) -> UserResponse {
+    create_test_user_inner(pool, role, None).await
+}
+
+async fn create_test_user_inner(pool: &PgPool, role: Role, domain: Option<&str>) -> UserResponse {
     let mut conn = pool.acquire().await.expect("Failed to acquire connection");
     let mut users_repo = Users::new(&mut conn);
     let user_id = Uuid::new_v4();
     let username = format!("testuser_{}", user_id.simple());
-    let email = format!("{username}@example.com");
+    let email = format!("{username}@{}", domain.unwrap_or("example.com"));
 
     let roles = vec![role];
 
@@ -366,8 +512,12 @@ pub async fn get_system_user(pool: &mut PgConnection) -> UserResponse {
         has_auto_topup_payment_method: false,
         auto_topup_monthly_limit: None,
         user_type: "individual".to_string(),
+        verified: false,
+        invoicing_enabled: false,
+        zero_data_retention: false,
         organizations: None,
         active_organization_id: None,
+        onboarding_redirect_url: None,
     }
 }
 
@@ -392,6 +542,9 @@ pub async fn create_test_api_key_for_user(pool: &PgPool, user_id: UserId) -> Api
             purpose: ApiKeyPurpose::Realtime,
             requests_per_second: None,
             burst_size: None,
+            member_id: None,
+            spend_limit: None,
+            spend_limit_interval: None,
         },
     );
 
@@ -512,13 +665,19 @@ pub async fn create_test_org(pool: &PgPool, created_by: UserId) -> UserResponse 
     let mut conn = pool.acquire().await.expect("Failed to acquire connection");
     let mut orgs = Organizations::new(&mut conn);
     let org = orgs
-        .create(&OrganizationCreateDBRequest {
-            name: org_name.clone(),
-            email: format!("{org_name}@example.com"),
-            display_name: Some("Test Organization".to_string()),
-            avatar_url: None,
-            created_by,
-        })
+        .create(
+            &OrganizationCreateDBRequest {
+                name: org_name.clone(),
+                email: format!("{org_name}@example.com"),
+                display_name: Some("Test Organization".to_string()),
+                avatar_url: None,
+                created_by,
+            },
+            &[
+                crate::api::models::users::Role::StandardUser,
+                crate::api::models::users::Role::BatchAPIUser,
+            ],
+        )
         .await
         .expect("Failed to create test organization");
     UserResponse {
@@ -544,8 +703,12 @@ pub async fn create_test_org(pool: &PgPool, created_by: UserId) -> UserResponse 
         has_auto_topup_payment_method: false,
         auto_topup_monthly_limit: None,
         user_type: org.user_type,
+        verified: org.verified,
+        invoicing_enabled: org.invoicing_enabled,
+        zero_data_retention: org.zero_data_retention,
         organizations: None,
         active_organization_id: None,
+        onboarding_redirect_url: None,
     }
 }
 
@@ -555,7 +718,16 @@ pub async fn add_org_member(pool: &PgPool, org_id: UserId, user_id: UserId, role
 
     let mut conn = pool.acquire().await.expect("Failed to acquire connection");
     let mut orgs = Organizations::new(&mut conn);
-    orgs.add_member(org_id, user_id, role).await.expect("Failed to add org member");
+    let membership = orgs.add_member(org_id, user_id, role).await.expect("Failed to add org member");
+    // Mirror the migration-128 backfill (existing members keep self-serve):
+    // plain members get the additive 'manage_keys' org role unless a test
+    // revokes it explicitly. NOTE: the API-layer default for NEW members is
+    // the opposite (deny) — tests exercising that path go through the API.
+    if role == "member" {
+        orgs.set_membership_manage_keys(membership.id, true)
+            .await
+            .expect("Failed to grant manage_keys");
+    }
 }
 
 pub async fn create_test_model(pool: &PgPool, model_name: &str, alias: &str, endpoint_id: uuid::Uuid, created_by: UserId) -> uuid::Uuid {

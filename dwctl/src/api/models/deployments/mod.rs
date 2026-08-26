@@ -3,12 +3,14 @@
 pub mod enrichment;
 
 use super::pagination::Pagination;
+use crate::api::models::cache_pricing::CachePricingResponse;
 use crate::api::models::groups::GroupResponse;
 use crate::db::models::api_keys::ApiKeyPurpose;
 use crate::db::models::deployments::{
-    DeploymentDBResponse, FallbackConfig, LoadBalancingStrategy, ModelCatalogMetadata, ModelType, ProviderPricing, ProviderPricingUpdate,
-    TrafficRuleDBRow,
+    BackoffConfig, DeploymentDBResponse, FallbackConfig, JitterStrategy, LoadBalancingStrategy, ModelCatalogMetadata, ModelType,
+    ProviderPricing, ProviderPricingUpdate, TrafficRuleDBRow,
 };
+use crate::reasoning::{ReasoningTranslationOverrides, SupportedReasoningEfforts};
 use crate::types::{DeploymentId, InferenceEndpointId, UserId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -84,7 +86,7 @@ pub struct ListModelsQuery {
     pub endpoint: Option<InferenceEndpointId>,
     /// Filter by group IDs (comma-separated UUIDs)
     pub group: Option<String>,
-    /// Include related data (comma-separated: "groups", "metrics", "status", "pricing", "endpoints", "facets")
+    /// Include related data (comma-separated: "groups", "metrics", "status", "pricing", "endpoints", "facets", "reasoning_capabilities")
     pub include: Option<String>,
     /// Show deleted models when true, non-deleted when false, all when not specified (admin only for deleted=true)
     pub deleted: Option<bool>,
@@ -102,6 +104,8 @@ pub struct ListModelsQuery {
     pub model_type: Option<ModelType>,
     /// Filter by capability (returns models that have this capability)
     pub capability: Option<String>,
+    /// Filter by realtime availability (true = no realtime deny rule, false = realtime deny rule)
+    pub available_for_realtime: Option<bool>,
     /// Sort field (default: created_at)
     pub sort: Option<ModelSortField>,
     /// Sort direction (default depends on sort field)
@@ -115,7 +119,8 @@ pub struct GetModelQuery {
     pub deleted: Option<bool>,
     /// Show inactive model when true, 404 when false/unspecified if model is inactive
     pub inactive: Option<bool>,
-    /// Include related data (comma-separated: "groups", "metrics", "status", "pricing", "endpoints")
+    /// Include related data (comma-separated: "groups", "metrics", "status", "pricing", "endpoints").
+    /// Pricing includes active customer tariffs and prompt-cache pricing.
     pub include: Option<String>,
 }
 
@@ -202,6 +207,8 @@ pub struct StandardModelCreate {
     pub model_name: String,
     /// User-friendly alias (e.g., "GPT-4 Turbo", "Claude Sonnet") - defaults to model_name if not provided
     pub alias: Option<String>,
+    /// Human-readable display name for the model catalog (e.g., "Qwen 3.5 397B")
+    pub display_name: Option<String>,
     /// Inference endpoint ID where the model is hosted
     #[schema(value_type = String, format = "uuid")]
     pub hosted_on: InferenceEndpointId,
@@ -234,6 +241,25 @@ pub struct StandardModelCreate {
     /// Whether to enable the open_responses adapter that converts /v1/responses to /v1/chat/completions (defaults to true)
     #[serde(default)]
     pub open_responses_adapter: Option<bool>,
+    /// Per-surface overrides for the endpoint's provider reasoning translations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_translation_overrides: Option<ReasoningTranslationOverrides>,
+    /// Insert an exponential backoff between retry attempts. For a standard
+    /// (single-provider) model, enabling this implicitly also turns on
+    /// fallback + with_replacement so that the same provider can be retried
+    /// (otherwise onwards' SelectIter would yield exactly once).
+    #[serde(default)]
+    pub backoff_enabled: bool,
+    #[serde(default = "default_backoff_initial_ms")]
+    pub backoff_initial_ms: i32,
+    #[serde(default = "default_backoff_max_ms")]
+    pub backoff_max_ms: i32,
+    #[serde(default = "default_backoff_factor")]
+    pub backoff_factor: f64,
+    #[serde(default)]
+    pub backoff_jitter: JitterStrategy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_max_total_ms: Option<i32>,
     /// Traffic routing rules evaluated against API key labels.
     /// Each rule matches on key labels (e.g., purpose) and either denies or redirects traffic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -254,6 +280,8 @@ pub struct CompositeModelCreate {
     pub model_name: String,
     /// User-friendly alias - defaults to model_name if not provided
     pub alias: Option<String>,
+    /// Human-readable display name for the model catalog (e.g., "Qwen 3.5 397B")
+    pub display_name: Option<String>,
     /// Optional description of the composite model
     pub description: Option<String>,
     /// Optional model type (Chat or Embeddings)
@@ -281,7 +309,9 @@ pub struct CompositeModelCreate {
     /// Whether to trigger fallback on rate limit responses (defaults to true)
     #[serde(default = "default_true")]
     pub fallback_on_rate_limit: bool,
-    /// HTTP status codes that trigger fallback (defaults to [500, 502, 503, 504])
+    /// HTTP status codes that trigger fallback (defaults to [499, 500, 502, 503, 504]).
+    /// Rate-limit responses are controlled separately by `fallback_on_rate_limit`,
+    /// which defaults to true.
     #[serde(default = "default_fallback_statuses")]
     pub fallback_on_status: Vec<i32>,
     /// Sample with replacement during weighted random failover (defaults to false)
@@ -290,6 +320,27 @@ pub struct CompositeModelCreate {
     /// Maximum number of failover attempts (defaults to provider count)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_max_attempts: Option<i32>,
+    /// Insert an exponential backoff between fallback attempts. Defaults to
+    /// false (preserves legacy zero-delay retry behavior). When true, the
+    /// other `backoff_*` fields take effect.
+    #[serde(default)]
+    pub backoff_enabled: bool,
+    /// Delay before the first retry, in milliseconds (default 100).
+    #[serde(default = "default_backoff_initial_ms")]
+    pub backoff_initial_ms: i32,
+    /// Hard ceiling on the per-retry delay, in milliseconds (default 5000).
+    #[serde(default = "default_backoff_max_ms")]
+    pub backoff_max_ms: i32,
+    /// Exponential growth factor between successive retries (default 2.0).
+    #[serde(default = "default_backoff_factor")]
+    pub backoff_factor: f64,
+    /// Jitter strategy: "none" or "full" (default "full").
+    #[serde(default)]
+    pub backoff_jitter: JitterStrategy,
+    /// Cumulative budget across inter-attempt sleeps, in milliseconds
+    /// (null = no budget cap).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_max_total_ms: Option<i32>,
     /// Whether to sanitize/filter sensitive data from model responses (defaults to false, used when strict_mode=false)
     #[serde(default)]
     pub sanitize_responses: bool,
@@ -317,13 +368,27 @@ fn default_true() -> bool {
 }
 
 fn default_fallback_statuses() -> Vec<i32> {
-    vec![500, 502, 503, 504]
+    vec![499, 500, 502, 503, 504]
+}
+
+fn default_backoff_initial_ms() -> i32 {
+    100
+}
+
+fn default_backoff_max_ms() -> i32 {
+    5_000
+}
+
+fn default_backoff_factor() -> f64 {
+    2.0
 }
 
 /// The data required to update a specific model.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct DeployedModelUpdate {
     pub alias: Option<String>,
+    /// Human-readable display name for the model catalog
+    pub display_name: Option<String>,
     pub description: Option<Option<String>>,
     pub model_type: Option<Option<ModelType>>,
     pub capabilities: Option<Option<Vec<String>>>,
@@ -367,6 +432,25 @@ pub struct DeployedModelUpdate {
     /// Maximum number of failover attempts (null = no change, Some(None) = reset to default)
     #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
     pub fallback_max_attempts: Option<Option<i32>>,
+    /// Toggle the inter-attempt backoff on/off (null = no change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_enabled: Option<bool>,
+    /// Delay before the first retry, in milliseconds (null = no change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_initial_ms: Option<i32>,
+    /// Hard ceiling on the per-retry delay, in milliseconds (null = no change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_max_ms: Option<i32>,
+    /// Exponential growth factor between successive retries (null = no change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_factor: Option<f64>,
+    /// Jitter strategy (null = no change).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backoff_jitter: Option<JitterStrategy>,
+    /// Cumulative inter-attempt sleep budget, in milliseconds
+    /// (null = no change, Some(None) = clear cap, Some(Some(n)) = set).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub backoff_max_total_ms: Option<Option<i32>>,
     /// Whether to sanitize/filter sensitive data from model responses (null = no change, used when strict_mode=false)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sanitize_responses: Option<bool>,
@@ -376,6 +460,9 @@ pub struct DeployedModelUpdate {
     /// Whether to enable the open_responses adapter (null = no change)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_responses_adapter: Option<bool>,
+    /// Reasoning translation overrides (omitted = unchanged, null = inherit both endpoint defaults).
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
+    pub reasoning_translation_overrides: Option<Option<ReasoningTranslationOverrides>>,
     /// Traffic routing rules (null = no change, Some(None) = clear, Some(rules) = set)
     #[serde(default, skip_serializing_if = "Option::is_none", with = "double_option")]
     pub traffic_routing_rules: Option<Option<Vec<TrafficRoutingRule>>>,
@@ -414,6 +501,9 @@ pub struct DeployedModelResponse {
     pub id: DeploymentId,
     pub model_name: String,
     pub alias: String,
+    /// Human-readable display name for the model catalog
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub description: Option<String>,
     pub model_type: Option<ModelType>,
     pub capabilities: Option<Vec<String>>,
@@ -456,6 +546,9 @@ pub struct DeployedModelResponse {
     /// Provider/downstream pricing details (only included if requested and user has Pricing::ReadAll)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub provider_pricing: Option<ProviderPricing>,
+    /// Active customer prompt-cache pricing (only included when include=pricing)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_pricing: Option<CachePricingResponse>,
     /// Inference endpoint information (only included if requested)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<super::inference_endpoints::InferenceEndpointResponse>,
@@ -485,6 +578,12 @@ pub struct DeployedModelResponse {
     /// Whether the open_responses adapter is enabled (converts /v1/responses to /v1/chat/completions)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open_responses_adapter: Option<bool>,
+    /// Provider reasoning translation overrides. Omitted for composite models.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_translation_overrides: Option<ReasoningTranslationOverrides>,
+    /// Reasoning efforts supported by every provider behind this model (only included if requested)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supported_reasoning_efforts: Option<SupportedReasoningEfforts>,
     /// Traffic routing rules evaluated against API key labels
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traffic_routing_rules: Option<Vec<TrafficRoutingRule>>,
@@ -498,23 +597,33 @@ pub struct DeployedModelResponse {
 
 impl From<DeploymentDBResponse> for DeployedModelResponse {
     fn from(db: DeploymentDBResponse) -> Self {
-        // Build fallback config for composite models
-        let fallback = if db.is_composite {
-            Some(FallbackConfig {
-                enabled: db.fallback_enabled,
-                on_rate_limit: db.fallback_on_rate_limit,
-                on_status: db.fallback_on_status,
-                with_replacement: db.fallback_with_replacement,
-                max_attempts: db.fallback_max_attempts,
-            })
-        } else {
-            None
-        };
+        // Build fallback config. Returned for composite *and* standard
+        // models — standards now honor these fields too (with_replacement +
+        // backoff make single-provider retries possible).
+        let backoff = db.backoff_enabled.then_some(BackoffConfig {
+            initial_ms: db.backoff_initial_ms,
+            max_ms: db.backoff_max_ms,
+            factor: db.backoff_factor,
+            jitter: match db.backoff_jitter.as_str() {
+                "none" => JitterStrategy::None,
+                _ => JitterStrategy::Full,
+            },
+        });
+        let fallback = Some(FallbackConfig {
+            enabled: db.fallback_enabled,
+            on_rate_limit: db.fallback_on_rate_limit,
+            on_status: db.fallback_on_status,
+            with_replacement: db.fallback_with_replacement,
+            max_attempts: db.fallback_max_attempts,
+            backoff,
+            max_total_backoff_ms: db.backoff_max_total_ms,
+        });
 
         Self {
             id: db.id,
             model_name: db.model_name,
             alias: db.alias,
+            display_name: db.display_name,
             description: db.description,
             model_type: db.model_type,
             capabilities: db.capabilities,
@@ -531,6 +640,7 @@ impl From<DeploymentDBResponse> for DeployedModelResponse {
             metrics: None,          // By default, metrics are not included
             status: None,           // By default, probe status is not included
             provider_pricing: None, // By default, provider pricing is not included
+            cache_pricing: None,    // By default, cache pricing is not included
             endpoint: None,         // By default, endpoint is not included
             tariffs: None,          // By default, tariffs are not included
             // Composite model fields
@@ -541,6 +651,12 @@ impl From<DeploymentDBResponse> for DeployedModelResponse {
             sanitize_responses: Some(db.sanitize_responses),
             trusted: Some(db.trusted),
             open_responses_adapter: Some(db.open_responses_adapter),
+            reasoning_translation_overrides: if db.is_composite {
+                None
+            } else {
+                Some(db.reasoning_translation_overrides.unwrap_or_default())
+            },
+            supported_reasoning_efforts: None,
             traffic_routing_rules: None, // Populated via enrichment (with_traffic_rules)
             allowed_batch_completion_windows: db.allowed_batch_completion_windows,
             metadata: serde_json::from_value::<ModelCatalogMetadata>(db.metadata)
@@ -573,6 +689,18 @@ impl DeployedModelResponse {
     /// Create a response with provider pricing included (admin only)
     pub fn with_provider_pricing(mut self, provider_pricing: Option<ProviderPricing>) -> Self {
         self.provider_pricing = provider_pricing;
+        self
+    }
+
+    /// Create a response with cache pricing included.
+    pub fn with_cache_pricing(mut self, cache_pricing: CachePricingResponse) -> Self {
+        self.cache_pricing = Some(cache_pricing);
+        self
+    }
+
+    /// Create a response with supported reasoning efforts included
+    pub fn with_supported_reasoning_efforts(mut self, supported_reasoning_efforts: Option<SupportedReasoningEfforts>) -> Self {
+        self.supported_reasoning_efforts = supported_reasoning_efforts;
         self
     }
 
@@ -611,6 +739,7 @@ impl DeployedModelResponse {
         self.sanitize_responses = None;
         self.trusted = None;
         self.open_responses_adapter = None;
+        self.reasoning_translation_overrides = None;
         self
     }
 
@@ -628,6 +757,33 @@ impl DeployedModelResponse {
                 (Some(ApiKeyPurpose::Batch), None) => !allowed.is_empty(), // Generic fallback kept when batch is allowed
                 _ => true,                                                 // Non-batch tariffs always pass through
             });
+        }
+        self
+    }
+
+    /// Filter out tariffs whose `api_key_purpose` matches a `Deny` traffic
+    /// routing rule on this model. A user can't reach the model through a
+    /// denied purpose, so advertising a price for it is misleading.
+    ///
+    /// Tariffs with `api_key_purpose = None` (the implicit fallback price)
+    /// are kept regardless of deny rules — they aren't bound to a specific
+    /// purpose. Redirect rules are also ignored: those re-route access, not
+    /// block it.
+    pub fn filter_denied_purpose_tariffs(mut self) -> Self {
+        if let (Some(rules), Some(tariffs)) = (self.traffic_routing_rules.as_ref(), self.tariffs.as_mut()) {
+            // Denied purpose set is small (at most one per ApiKeyPurpose
+            // variant), so a Vec scan beats hashing.
+            let denied: Vec<&ApiKeyPurpose> = rules
+                .iter()
+                .filter(|r| matches!(r.action, TrafficRoutingAction::Deny))
+                .map(|r| &r.api_key_purpose)
+                .collect();
+            if !denied.is_empty() {
+                tariffs.retain(|t| match &t.api_key_purpose {
+                    Some(purpose) => !denied.contains(&purpose),
+                    None => true, // implicit fallback — keep
+                });
+            }
         }
         self
     }
@@ -691,7 +847,9 @@ pub struct ModelComponentCreate {
     /// Whether this component is enabled
     #[serde(default = "default_enabled")]
     pub enabled: bool,
-    /// Sort order for priority-based routing (lower = higher priority)
+    /// Deprecated/ignored: the priority position is assigned by the server when a
+    /// component is added (appended after the current last component). Use the
+    /// PATCH endpoint's `sort_order` to reorder. Retained for API compatibility.
     #[serde(default)]
     pub sort_order: i32,
 }
@@ -711,7 +869,10 @@ pub struct ModelComponentUpdate {
     pub weight: Option<i32>,
     /// Whether this component is enabled
     pub enabled: Option<bool>,
-    /// Sort order for priority-based routing (lower = higher priority)
+    /// Target priority position (0 = highest priority / tried first). When set, the
+    /// component is moved to this position and the composite is renumbered to a
+    /// dense, unique 0..n-1 sequence — two components can never share a position.
+    /// Out-of-range values are clamped. Omit to leave the order unchanged.
     pub sort_order: Option<i32>,
 }
 

@@ -149,6 +149,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: user.id,
             })
             .await
@@ -204,6 +205,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: user.id,
             })
             .await
@@ -371,6 +373,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: user.id,
             })
             .await
@@ -439,6 +442,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: user.id,
             })
             .await
@@ -493,6 +497,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         };
         let jwt_token = session::create_session_token(&current_user, &config).unwrap();
 
@@ -504,7 +509,13 @@ mod tests {
             metrics_recorder: None,
             is_leader: false,
             request_manager: state.request_manager,
+            task_runner: state.task_runner,
             limiters: state.limiters,
+            connections_encryption_key: None,
+            response_store: state.response_store,
+            response_step_manager: state.response_step_manager,
+            image_normalizer: state.image_normalizer.clone(),
+            keystore: state.keystore.clone(),
         };
 
         let request = axum::http::Request::builder()
@@ -544,6 +555,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: jwt_user.id,
             })
             .await
@@ -599,6 +611,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         };
         let jwt_token = session::create_session_token(&current_user, &config).unwrap();
 
@@ -610,7 +623,13 @@ mod tests {
             metrics_recorder: None,
             is_leader: false,
             request_manager: state.request_manager,
+            task_runner: state.task_runner,
             limiters: state.limiters,
+            connections_encryption_key: None,
+            response_store: state.response_store,
+            response_step_manager: state.response_step_manager,
+            image_normalizer: state.image_normalizer.clone(),
+            keystore: state.keystore.clone(),
         };
 
         let header_external_user_id = header_user.external_user_id.as_ref().unwrap_or(&header_user.username);
@@ -653,6 +672,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: user.id,
             })
             .await
@@ -707,6 +727,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         };
         let jwt_token = session::create_session_token(&current_user, &config).unwrap();
 
@@ -718,7 +739,13 @@ mod tests {
             metrics_recorder: None,
             is_leader: false,
             request_manager: state.request_manager,
+            task_runner: state.task_runner,
             limiters: state.limiters,
+            connections_encryption_key: None,
+            response_store: state.response_store,
+            response_step_manager: state.response_step_manager,
+            image_normalizer: state.image_normalizer.clone(),
+            keystore: state.keystore.clone(),
         };
 
         // Request with JWT cookie - should be ignored since native auth is disabled
@@ -760,6 +787,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: Uuid::nil(), // Use nil for system creation
             })
             .await
@@ -843,6 +871,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: user.id,
             })
             .await
@@ -893,7 +922,13 @@ mod tests {
             metrics_recorder: None,
             is_leader: false,
             request_manager: state.request_manager,
+            task_runner: state.task_runner,
             limiters: state.limiters,
+            connections_encryption_key: None,
+            response_store: state.response_store,
+            response_step_manager: state.response_step_manager,
+            image_normalizer: state.image_normalizer.clone(),
+            keystore: state.keystore.clone(),
         };
 
         let external_user_id = user.external_user_id.as_ref().unwrap_or(&user.username);
@@ -936,6 +971,7 @@ mod tests {
                 model_filter: None,
                 auth_header_name: None,
                 auth_header_prefix: None,
+                reasoning_translation: None,
                 created_by: user.id,
             })
             .await
@@ -990,6 +1026,7 @@ mod tests {
             payment_provider_id: None,
             organizations: vec![],
             active_organization: None,
+            api_key_id: None,
         };
         let jwt_token = session::create_session_token(&current_user, &config).unwrap();
 
@@ -1001,7 +1038,13 @@ mod tests {
             metrics_recorder: None,
             is_leader: false,
             request_manager: state.request_manager,
+            task_runner: state.task_runner,
             limiters: state.limiters,
+            connections_encryption_key: None,
+            response_store: state.response_store,
+            response_step_manager: state.response_step_manager,
+            image_normalizer: state.image_normalizer.clone(),
+            keystore: state.keystore.clone(),
         };
 
         let request = axum::http::Request::builder()

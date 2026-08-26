@@ -17,8 +17,12 @@ struct EmailTemplates {
     low_balance: String,
     auto_topup_success: String,
     auto_topup_failed: String,
+    auto_topup_retry: String,
+    auto_topup_disabled: String,
     auto_topup_limit_reached: String,
     org_invite: String,
+    org_email_change_verify_new: String,
+    org_email_change_verify_old: String,
 }
 
 impl EmailTemplates {
@@ -30,8 +34,12 @@ impl EmailTemplates {
             low_balance: include_str!("../default_templates/low_balance.html").to_string(),
             auto_topup_success: include_str!("../default_templates/auto_topup_success.html").to_string(),
             auto_topup_failed: include_str!("../default_templates/auto_topup_failed.html").to_string(),
+            auto_topup_retry: include_str!("../default_templates/auto_topup_retry.html").to_string(),
+            auto_topup_disabled: include_str!("../default_templates/auto_topup_disabled.html").to_string(),
             auto_topup_limit_reached: include_str!("../default_templates/auto_topup_limit_reached.html").to_string(),
             org_invite: include_str!("../default_templates/org_invite.html").to_string(),
+            org_email_change_verify_new: include_str!("../default_templates/org_email_change_verify_new.html").to_string(),
+            org_email_change_verify_old: include_str!("../default_templates/org_email_change_verify_old.html").to_string(),
         }
     }
 
@@ -56,8 +64,12 @@ impl EmailTemplates {
             low_balance: load("low_balance.html", embedded.low_balance),
             auto_topup_success: load("auto_topup_success.html", embedded.auto_topup_success),
             auto_topup_failed: load("auto_topup_failed.html", embedded.auto_topup_failed),
+            auto_topup_retry: load("auto_topup_retry.html", embedded.auto_topup_retry),
+            auto_topup_disabled: load("auto_topup_disabled.html", embedded.auto_topup_disabled),
             auto_topup_limit_reached: load("auto_topup_limit_reached.html", embedded.auto_topup_limit_reached),
             org_invite: load("org_invite.html", embedded.org_invite),
+            org_email_change_verify_new: load("org_email_change_verify_new.html", embedded.org_email_change_verify_new),
+            org_email_change_verify_old: load("org_email_change_verify_old.html", embedded.org_email_change_verify_old),
         }
     }
 }
@@ -179,7 +191,11 @@ impl EmailService {
             operation: format!("build email message: {e}"),
         })?;
 
-        // Send based on transport type
+        self.dispatch(message).await
+    }
+
+    /// Send a pre-built message via the configured transport.
+    async fn dispatch(&self, message: Message) -> Result<(), Error> {
         match &self.transport {
             EmailTransport::Smtp(smtp) => {
                 smtp.send(message).await.map_err(|e| Error::Internal {
@@ -370,6 +386,40 @@ impl EmailService {
         self.send_email(to_email, to_name, subject, &body).await
     }
 
+    pub async fn send_auto_topup_retry_email(
+        &self,
+        to_email: &str,
+        to_name: Option<&str>,
+        amount: &rust_decimal::Decimal,
+        threshold: &rust_decimal::Decimal,
+    ) -> Result<(), Error> {
+        let subject = "We couldn't top up your Doubleword account";
+        let name = to_name.unwrap_or("User");
+        let body = self
+            .render_auto_topup_body(&self.templates.auto_topup_retry, name, amount, threshold, None)
+            .map_err(|e| Error::Internal {
+                operation: format!("render email template: {e}"),
+            })?;
+        self.send_email(to_email, to_name, subject, &body).await
+    }
+
+    pub async fn send_auto_topup_disabled_email(
+        &self,
+        to_email: &str,
+        to_name: Option<&str>,
+        amount: &rust_decimal::Decimal,
+        threshold: &rust_decimal::Decimal,
+    ) -> Result<(), Error> {
+        let subject = "Auto top-up has been turned off";
+        let name = to_name.unwrap_or("User");
+        let body = self
+            .render_auto_topup_body(&self.templates.auto_topup_disabled, name, amount, threshold, None)
+            .map_err(|e| Error::Internal {
+                operation: format!("render email template: {e}"),
+            })?;
+        self.send_email(to_email, to_name, subject, &body).await
+    }
+
     pub async fn send_auto_topup_limit_reached_email(
         &self,
         to_email: &str,
@@ -452,6 +502,50 @@ impl EmailService {
         self.send_email(to_email, None, &subject, &body).await
     }
 
+    /// Send a support request email to the configured support address, with reply-to set to the user's email.
+    pub async fn send_support_request(
+        &self,
+        support_email: &str,
+        user_email: &str,
+        user_name: Option<&str>,
+        subject: &str,
+        message: &str,
+    ) -> Result<(), Error> {
+        // Build from mailbox
+        let from_address = self.from_email.parse().map_err(|e| Error::Internal {
+            operation: format!("Failed to parse from email: {e}"),
+        })?;
+        let from = Mailbox::new(Some(self.from_name.clone()), from_address);
+
+        // Build to mailbox (support address)
+        let to_address = support_email.parse().map_err(|e| Error::Internal {
+            operation: format!("Failed to parse support email: {e}"),
+        })?;
+        let to = Mailbox::new(Some("Doubleword Support".to_string()), to_address);
+
+        // Reply-to is the user's email
+        let reply_to_address = user_email.parse().map_err(|e| Error::Internal {
+            operation: format!("Failed to parse user email for reply-to: {e}"),
+        })?;
+        let reply_to = Mailbox::new(user_name.map(|n| n.to_string()), reply_to_address);
+
+        let display_name = user_name.unwrap_or(user_email);
+        let body = format!("Support request from {} ({}):\n\n{}", display_name, user_email, message,);
+
+        let msg = Message::builder()
+            .from(from)
+            .to(to)
+            .reply_to(reply_to)
+            .subject(subject)
+            .header(ContentType::TEXT_PLAIN)
+            .body(body)
+            .map_err(|e| Error::Internal {
+                operation: format!("build support email message: {e}"),
+            })?;
+
+        self.dispatch(msg).await
+    }
+
     fn render_org_invite_body(
         &self,
         org_name: &str,
@@ -467,6 +561,69 @@ impl EmailService {
             inviter_name,
             role,
             invite_link,
+        })
+    }
+
+    /// Send the verification link to the *new* contact address. The
+    /// recipient must click to prove possession of the mailbox; the change
+    /// only applies once the old-side has also confirmed.
+    pub async fn send_org_email_change_verify_new(&self, to_email: &str, org_name: &str, confirm_link: &str) -> Result<(), Error> {
+        let subject = format!("Confirm your new contact email for {org_name}");
+        let body = self
+            .render_org_email_change_verify_new_body(org_name, confirm_link)
+            .map_err(|e| Error::Internal {
+                operation: format!("render email template: {e}"),
+            })?;
+
+        self.send_email(to_email, None, &subject, &body).await
+    }
+
+    /// Send the verification link to the *current* contact address — the
+    /// legitimate owner must authorize the change before it can take
+    /// effect (defends against session-hijack attacks).
+    pub async fn send_org_email_change_verify_old(
+        &self,
+        to_email: &str,
+        org_name: &str,
+        new_email: &str,
+        confirm_link: &str,
+        support_email: Option<&str>,
+    ) -> Result<(), Error> {
+        let subject = format!("Authorize a contact email change for {org_name}");
+        let body = self
+            .render_org_email_change_verify_old_body(org_name, new_email, confirm_link, support_email)
+            .map_err(|e| Error::Internal {
+                operation: format!("render email template: {e}"),
+            })?;
+
+        self.send_email(to_email, None, &subject, &body).await
+    }
+
+    fn render_org_email_change_verify_new_body(&self, org_name: &str, confirm_link: &str) -> Result<String, minijinja::Error> {
+        let mut env = Environment::new();
+        env.add_template("email", &self.templates.org_email_change_verify_new)?;
+
+        env.get_template("email")?.render(context! {
+            org_name,
+            confirm_link,
+        })
+    }
+
+    fn render_org_email_change_verify_old_body(
+        &self,
+        org_name: &str,
+        new_email: &str,
+        confirm_link: &str,
+        support_email: Option<&str>,
+    ) -> Result<String, minijinja::Error> {
+        let mut env = Environment::new();
+        env.add_template("email", &self.templates.org_email_change_verify_old)?;
+
+        env.get_template("email")?.render(context! {
+            org_name,
+            new_email,
+            confirm_link,
+            support_email,
         })
     }
 }
@@ -690,5 +847,75 @@ mod tests {
         assert!(body.contains("25.00"), "Should contain amount");
         assert!(body.contains("5.00"), "Should contain threshold");
         assert!(body.contains("cost-management"), "Should contain dashboard link");
+    }
+
+    #[tokio::test]
+    async fn test_auto_topup_retry_email_body() {
+        let config = create_test_config();
+        let email_service = EmailService::new(&config).unwrap();
+        let amount = rust_decimal::Decimal::new(2500, 2);
+        let threshold = rust_decimal::Decimal::new(500, 2);
+
+        let body = email_service
+            .render_auto_topup_body(&email_service.templates.auto_topup_retry, "Alice", &amount, &threshold, None)
+            .unwrap();
+
+        assert!(body.contains("couldn't top up your Doubleword account"));
+        assert!(body.contains("try again tomorrow"));
+        assert!(body.contains("update your card"));
+        assert!(body.contains("cost-management"));
+    }
+
+    #[tokio::test]
+    async fn test_auto_topup_disabled_email_body() {
+        let config = create_test_config();
+        let email_service = EmailService::new(&config).unwrap();
+        let amount = rust_decimal::Decimal::new(2500, 2);
+        let threshold = rust_decimal::Decimal::new(500, 2);
+
+        let body = email_service
+            .render_auto_topup_body(&email_service.templates.auto_topup_disabled, "Alice", &amount, &threshold, None)
+            .unwrap();
+
+        assert!(body.contains("Auto top-up has been turned off"));
+        assert!(body.contains("recharge your account manually"));
+        assert!(body.contains("continue using Doubleword"));
+        assert!(body.contains("cost-management"));
+    }
+
+    #[tokio::test]
+    async fn test_send_support_request() {
+        let config = create_test_config();
+        let email_service = EmailService::new(&config).unwrap();
+
+        let result = email_service
+            .send_support_request(
+                "support@doubleword.ai",
+                "alice@example.com",
+                Some("Alice Smith"),
+                "Help with API keys",
+                "I can't generate a new API key from the dashboard.",
+            )
+            .await;
+
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_send_support_request_no_name() {
+        let config = create_test_config();
+        let email_service = EmailService::new(&config).unwrap();
+
+        let result = email_service
+            .send_support_request(
+                "support@doubleword.ai",
+                "alice@example.com",
+                None,
+                "Help with API keys",
+                "I can't generate a new API key from the dashboard.",
+            )
+            .await;
+
+        assert!(result.is_ok());
     }
 }

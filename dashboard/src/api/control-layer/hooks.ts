@@ -14,7 +14,9 @@ import type {
   GroupUpdateRequest,
   ModelCreate,
   ModelUpdateRequest,
+  CachePricingUpdate,
   ApiKeyCreateRequest,
+  ApiKeyUpdateRequest,
   ApiKeysQuery,
   EndpointCreateRequest,
   EndpointUpdateRequest,
@@ -46,6 +48,10 @@ import type {
   OrganizationUpdateRequest,
   InviteMemberRequest,
   OrgMemberRole,
+  ConnectionCreateRequest,
+  TriggerSyncRequest,
+  ProviderDisplayConfigCreateRequest,
+  ProviderDisplayConfigUpdateRequest,
 } from "./types";
 
 // Config hooks
@@ -77,11 +83,14 @@ export function useUsers(options?: UsersQuery & { enabled?: boolean }) {
   });
 }
 
-export function useUser(id: string, options?: { include?: string }) {
+
+export function useUser(id: string, options?: { include?: string; enabled?: boolean }) {
+  const { enabled = true, include } = options || {};
   return useQuery({
-    queryKey: queryKeys.users.byId(id, options?.include),
-    queryFn: () => dwctlApi.users.get(id, options),
+    queryKey: queryKeys.users.byId(id, include),
+    queryFn: () => dwctlApi.users.get(id, { include }),
     staleTime: 30 * 1000, // 30 seconds - matches useTransactions to keep balance in sync
+    enabled,
   });
 }
 
@@ -143,13 +152,15 @@ export function useDeleteUser() {
 }
 
 // Models hooks
-export function useModels(options?: ModelsQuery) {
+export function useModels(options?: ModelsQuery & { enabled?: boolean }) {
   const queryClient = useQueryClient();
+  const { enabled = true, ...queryOptions } = options || {};
 
   return useQuery({
-    queryKey: queryKeys.models.query(options),
-    queryFn: () => dwctlApi.models.list(options),
+    queryKey: queryKeys.models.query(queryOptions),
+    queryFn: () => dwctlApi.models.list(queryOptions),
     placeholderData: keepPreviousData,
+    enabled,
     // Populate individual model caches when list is fetched
     select: (data) => {
       // Seed the cache with individual models
@@ -246,6 +257,126 @@ export function useCreateModel() {
         queryKeys.models.byId(createdModel.id),
         createdModel,
       );
+    },
+  });
+}
+
+export function useDeleteModel() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (id: string) => dwctlApi.models.delete(id),
+    onSuccess: (_, id) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.models.all });
+      queryClient.removeQueries({ queryKey: queryKeys.models.byId(id) });
+    },
+  });
+}
+
+// Cache pricing (Anthropic-style prompt-cache multipliers)
+export function useModelCachePricing(
+  modelId: string,
+  options?: { enabled?: boolean },
+) {
+  return useQuery({
+    queryKey: queryKeys.models.cachePricing(modelId),
+    queryFn: () => dwctlApi.models.cachePricing.get(modelId),
+    enabled: options?.enabled ?? true,
+  });
+}
+
+export function useUpdateModelCachePricing() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({
+      modelId,
+      data,
+    }: {
+      modelId: string;
+      data: CachePricingUpdate;
+    }) => dwctlApi.models.cachePricing.update(modelId, data),
+    onSuccess: (_, { modelId }) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.models.cachePricing(modelId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.models.byId(modelId),
+      });
+      queryClient.invalidateQueries({ queryKey: queryKeys.models.all });
+    },
+  });
+}
+
+export function useDeleteModelCachePricing() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (modelId: string) =>
+      dwctlApi.models.cachePricing.disable(modelId),
+    onSuccess: (_, modelId) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.models.cachePricing(modelId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.models.byId(modelId),
+      });
+      queryClient.invalidateQueries({ queryKey: queryKeys.models.all });
+    },
+  });
+}
+
+export function useProviderDisplayConfigs(options?: { enabled?: boolean }) {
+  const { enabled = true } = options || {};
+  return useQuery({
+    queryKey: queryKeys.providerDisplayConfigs.query(),
+    queryFn: () => dwctlApi.providerDisplayConfigs.list(),
+    enabled,
+  });
+}
+
+export function useCreateProviderDisplayConfig() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (data: ProviderDisplayConfigCreateRequest) =>
+      dwctlApi.providerDisplayConfigs.create(data),
+    onSuccess: (config) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.providerDisplayConfigs.all });
+      queryClient.setQueryData(
+        queryKeys.providerDisplayConfigs.byKey(config.provider_key),
+        config,
+      );
+    },
+  });
+}
+
+export function useUpdateProviderDisplayConfig() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      providerKey,
+      data,
+    }: {
+      providerKey: string;
+      data: ProviderDisplayConfigUpdateRequest;
+    }) => dwctlApi.providerDisplayConfigs.update(providerKey, data),
+    onSuccess: (config) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.providerDisplayConfigs.all });
+      queryClient.setQueryData(
+        queryKeys.providerDisplayConfigs.byKey(config.provider_key),
+        config,
+      );
+    },
+  });
+}
+
+export function useDeleteProviderDisplayConfig() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (providerKey: string) => dwctlApi.providerDisplayConfigs.delete(providerKey),
+    onSuccess: (_, providerKey) => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.providerDisplayConfigs.all });
+      queryClient.removeQueries({ queryKey: queryKeys.providerDisplayConfigs.byKey(providerKey) });
     },
   });
 }
@@ -587,6 +718,29 @@ export function useCreateApiKey() {
   });
 }
 
+export function useUpdateApiKey() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({
+      keyId,
+      data,
+      userId = "current",
+    }: {
+      keyId: string;
+      data: ApiKeyUpdateRequest;
+      userId?: string;
+    }) => dwctlApi.users.apiKeys.update(keyId, data, userId),
+    onSuccess: () => {
+      // Invalidate all API key queries so lists and detail views refresh
+      // (spend/cap fields change server-side state like reset windows).
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.apiKeys.all,
+      });
+    },
+  });
+}
+
 export function useDeleteApiKey() {
   const queryClient = useQueryClient();
 
@@ -599,17 +753,68 @@ export function useDeleteApiKey() {
       userId?: string;
     }) => dwctlApi.users.apiKeys.delete(keyId, userId),
     onSuccess: (_, { keyId, userId = "current" }) => {
-      queryClient.invalidateQueries({
-        queryKey: queryKeys.apiKeys.query(userId),
-      });
+      const apiKeysQueryPrefix = ["apiKeys", "query", userId] as const;
+
       queryClient.removeQueries({
         queryKey: queryKeys.apiKeys.byId(keyId, userId),
+      });
+      queryClient.invalidateQueries({
+        queryKey: apiKeysQueryPrefix,
+        refetchType: "active",
       });
     },
   });
 }
 
 // Requests hooks
+/**
+ * Rotate an API key's secret in place. Returns the new secret; the key's id,
+ * usage limit, and counted spend are unchanged. In-flight batches keep
+ * running on their execution key — cancel them separately if the old secret
+ * was compromised.
+ */
+/**
+ * One-off reveal of an issued key's secret (holder only). Invalidate on
+ * success so the row's pending-reveal state flips to rotate.
+ */
+export function useRevealApiKey() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({
+      keyId,
+      userId = "current",
+    }: {
+      keyId: string;
+      userId?: string;
+    }) => dwctlApi.users.apiKeys.reveal(keyId, userId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.apiKeys.all,
+      });
+    },
+  });
+}
+
+export function useRotateApiKey() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: ({
+      keyId,
+      userId = "current",
+    }: {
+      keyId: string;
+      userId?: string;
+    }) => dwctlApi.users.apiKeys.rotate(keyId, userId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.apiKeys.all,
+      });
+    },
+  });
+}
+
 export function useRequests(
   options?: ListRequestsQuery,
   queryOptions?: { enabled?: boolean },
@@ -660,10 +865,18 @@ export function useRequestsAggregateByUser(
   });
 }
 
-export function usePendingRequestCounts(options?: { enabled?: boolean }) {
+export function usePendingRequestCounts(options?: {
+  enabled?: boolean;
+  service_tiers?: string;
+}) {
   return useQuery({
-    queryKey: queryKeys.monitoring.pendingRequestCounts(),
-    queryFn: () => dwctlApi.monitoring.getPendingRequestCounts(),
+    queryKey: queryKeys.monitoring.pendingRequestCounts(
+      options?.service_tiers,
+    ),
+    queryFn: () =>
+      dwctlApi.monitoring.getPendingRequestCounts({
+        service_tiers: options?.service_tiers,
+      }),
     enabled: options?.enabled ?? true,
     refetchInterval: 15000,
   });
@@ -1071,7 +1284,7 @@ export function useBatchAnalytics(id: string) {
 }
 
 // Deprecated: Batch request viewing disabled - would need to fetch/merge output and error files
-// export function useBatchRequests(
+// export function useAsyncRequests(
 //   id: string,
 //   options?: BatchRequestsListQuery,
 // ) {
@@ -1305,6 +1518,18 @@ export function useEnableAutoTopup() {
     mutationKey: ["payments", "auto-topup-enable"],
     mutationFn: ({ threshold, amount, monthlyLimit }: { threshold: number; amount: number; monthlyLimit: number | null }) =>
       dwctlApi.payments.enableAutoTopup(threshold, amount, monthlyLimit),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.users.all });
+    },
+  });
+}
+
+export function useDisableAutoTopup() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationKey: ["payments", "auto-topup-disable"],
+    mutationFn: () => dwctlApi.payments.disableAutoTopup(),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: queryKeys.users.all });
     },
@@ -1609,6 +1834,232 @@ export function useRemoveMember() {
       queryClient.invalidateQueries({
         queryKey: queryKeys.organizations.byId(variables.orgId),
       });
+    },
+  });
+}
+
+export function useLeaveOrganization() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationKey: ["organizations", "leave"],
+    mutationFn: (orgId: string) => dwctlApi.organizations.leave(orgId),
+    onSettled: () => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.organizations.all,
+      });
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.users.byId("current"),
+      });
+    },
+  });
+}
+
+// Support
+export function useSubmitSupportRequest() {
+  return useMutation({
+    mutationKey: ["support", "submit"],
+    mutationFn: (data: { subject: string; message: string }) =>
+      dwctlApi.support.submitRequest(data),
+  });
+}
+
+// ===== CONNECTION HOOKS =====
+
+export function useConnections(kind?: string) {
+  return useQuery({
+    queryKey: queryKeys.connections.list(kind),
+    queryFn: () => dwctlApi.connections.list(kind),
+    select: (data) => data.data,
+  });
+}
+
+export function useCreateConnection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationKey: ["connections", "create"],
+    mutationFn: (data: ConnectionCreateRequest) =>
+      dwctlApi.connections.create(data),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.connections.all });
+    },
+  });
+}
+
+export function useDeleteConnection() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationKey: ["connections", "delete"],
+    mutationFn: (connectionId: string) =>
+      dwctlApi.connections.delete(connectionId),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: queryKeys.connections.all });
+    },
+  });
+}
+
+export function useTestConnection() {
+  return useMutation({
+    mutationKey: ["connections", "test"],
+    mutationFn: (connectionId: string) =>
+      dwctlApi.connections.test(connectionId),
+  });
+}
+
+export function useTriggerSync() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationKey: ["connections", "sync"],
+    mutationFn: ({
+      connectionId,
+      data,
+    }: {
+      connectionId: string;
+      data: TriggerSyncRequest;
+    }) => dwctlApi.connections.triggerSync(connectionId, data),
+    onSuccess: (_data, variables) => {
+      queryClient.invalidateQueries({
+        queryKey: queryKeys.connections.syncs(variables.connectionId),
+      });
+      // Invalidate synced-keys so file browser refreshes status
+      queryClient.invalidateQueries({
+        queryKey: [...queryKeys.connections.all, variables.connectionId, "synced-keys"],
+      });
+    },
+  });
+}
+
+export function useSyncs(connectionId: string) {
+  return useQuery({
+    queryKey: queryKeys.connections.syncs(connectionId),
+    queryFn: () => dwctlApi.connections.listSyncs(connectionId),
+    select: (data) => data.data,
+    enabled: !!connectionId,
+  });
+}
+
+export function useSync(connectionId: string, syncId: string) {
+  return useQuery({
+    queryKey: queryKeys.connections.sync(connectionId, syncId),
+    queryFn: () => dwctlApi.connections.getSync(connectionId, syncId),
+    enabled: !!connectionId && !!syncId,
+    refetchInterval: (query) => {
+      const status = query.state.data?.status;
+      // Poll while sync is in progress
+      if (status && !["completed", "failed", "cancelled"].includes(status)) {
+        return 2000;
+      }
+      return false;
+    },
+  });
+}
+
+export function useSyncEntries(connectionId: string, syncId: string) {
+  return useQuery({
+    queryKey: queryKeys.connections.syncEntries(connectionId, syncId),
+    queryFn: () => dwctlApi.connections.listSyncEntries(connectionId, syncId),
+    enabled: !!connectionId && !!syncId,
+    refetchInterval: (query) => {
+      const entries = query.state.data?.data;
+      if (!entries) return 2000;
+      if (entries.some((e: { status: string }) => !["activated", "failed", "skipped"].includes(e.status))) {
+        return 2000;
+      }
+      return false;
+    },
+  });
+}
+
+export function useSyncedKeys(connectionId: string) {
+  return useQuery({
+    queryKey: [...queryKeys.connections.all, connectionId, "synced-keys"],
+    queryFn: () => dwctlApi.connections.listSyncedKeys(connectionId),
+    enabled: !!connectionId,
+    staleTime: 0, // Always refetch on mount (e.g. navigating back to the page)
+  });
+}
+
+export function useConnectionFiles(
+  connectionId: string,
+  options?: { search?: string; cursor?: string; limit?: number },
+) {
+  return useQuery({
+    queryKey: queryKeys.connections.files(connectionId, {
+      search: options?.search,
+      cursor: options?.cursor,
+      limit: options?.limit,
+    }),
+    queryFn: () => dwctlApi.connections.listFiles(connectionId, options),
+    enabled: !!connectionId,
+    staleTime: 0, // Always refetch on mount
+    placeholderData: keepPreviousData,
+  });
+}
+
+// === Batch Requests (individual requests within batches) ===
+
+export function useAsyncRequests(
+  options?: import("./types").AsyncRequestsListQuery & { enabled?: boolean },
+) {
+  const { enabled, ...queryOptions } = options || {};
+
+  return useQuery({
+    queryKey: ["asyncRequests", queryOptions],
+    queryFn: () => dwctlApi.asyncRequests.list(queryOptions),
+    enabled,
+    refetchOnMount: "always" as const,
+    refetchInterval: (query: {
+      state: {
+        data?: import("./types").PaginatedResponse<
+          import("./types").AsyncRequest
+        >;
+      };
+    }) => {
+      const requests = query.state.data?.data;
+      if (
+        requests?.some((r: import("./types").AsyncRequest) =>
+          ["pending", "claimed", "processing"].includes(r.status),
+        )
+      ) {
+        return 2000;
+      }
+      return false;
+    },
+  });
+}
+
+export function useDeleteAsyncRequest() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: (id: string) => dwctlApi.asyncRequests.delete(id),
+    onSuccess: (_, id) => {
+      // Drop any cached detail for this row so re-navigating doesn't hit a
+      // stale row, and refresh all list views (they're keyed by full query
+      // options, so we invalidate at the top of the namespace).
+      queryClient.removeQueries({ queryKey: ["asyncRequests", "detail", id] });
+      queryClient.invalidateQueries({ queryKey: ["asyncRequests"] });
+    },
+  });
+}
+
+export function useAsyncRequest(id: string | undefined) {
+  return useQuery({
+    queryKey: ["asyncRequests", "detail", id],
+    queryFn: () => dwctlApi.asyncRequests.get(id!),
+    enabled: !!id,
+    refetchOnMount: "always" as const,
+    refetchInterval: (query: {
+      state: { data?: import("./types").AsyncRequestDetail };
+    }) => {
+      const request = query.state.data;
+      if (
+        request &&
+        ["pending", "claimed", "processing"].includes(request.status)
+      ) {
+        return 2000;
+      }
+      return false;
     },
   });
 }

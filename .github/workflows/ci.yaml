@@ -4,11 +4,38 @@ on:
   pull_request:
     branches: [main]
   merge_group:
-  workflow_dispatch:
+    types: [checks_requested]
 
 jobs:
+  changes:
+    name: release-only changes
+    runs-on: ubuntu-latest
+    outputs:
+      run-ci: ${{ steps.classify.outputs.run-ci }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 2
+
+      - name: Classify changes
+        id: classify
+        shell: bash
+        run: |
+          run_ci=true
+          changed_files=$(git diff --name-only HEAD^1...HEAD) || changed_files=
+
+          if [[ -n "$changed_files" ]] && ! grep -Evq '^(\.release-please-manifest\.json|(.+/)?CHANGELOG\.md|(.+/)?Cargo\.(toml|lock))$' <<< "$changed_files"; then
+            run_ci=false
+          fi
+
+          echo "run-ci=$run_ci" >> "$GITHUB_OUTPUT"
+
   frontend-test:
-    if: (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-please--')) || github.event_name == 'merge_group'
+    if: needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: changes
+    name: dashboard / test
     runs-on: depot-ubuntu-24.04-8
 
     steps:
@@ -16,7 +43,7 @@ jobs:
         uses: actions/checkout@v6
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v5
         with:
           version: 10
 
@@ -33,6 +60,8 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@v3
+        with:
+          just-version: "1.46.0"
 
       - name: Run frontend CI pipeline
         id: ci-step
@@ -97,96 +126,384 @@ jobs:
           curl -X POST "https://charts.somnial.co/doubleword-control-layer/total-bundle-size?value=${TOTAL_SIZE}" || true
           curl -X POST "https://charts.somnial.co/doubleword-control-layer/gzipped-bundle-size?value=${GZIPPED_SIZE}" || true
 
-  backend-test:
-    if: (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-please--')) || github.event_name == 'merge_group'
+  backend-dwctl-test-shard:
+    if: needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: changes
+    name: dwctl / test (${{ matrix.partition }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3, 4]
     runs-on: depot-ubuntu-24.04-16
 
-    services:
-      postgres:
-        image: postgres:latest
-        env:
-          POSTGRES_DB: test
-          POSTGRES_USER: postgres
-          POSTGRES_PASSWORD: postgres
-          POSTGRES_HOST_AUTH_METHOD: trust
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 1s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
-
+    # Each partition has an isolated PostgreSQL instance. SQLx tests create
+    # their own databases, pools, and listeners, so retain the raised
+    # connection limit from the unpartitioned job.
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
+
+      - name: Start Postgres
+        run: |
+          docker run -d --name postgres \
+            -e POSTGRES_DB=test \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -p 5432:5432 \
+            postgres:latest \
+            -c max_connections=300
+          for _ in $(seq 1 30); do
+            docker exec postgres pg_isready -U postgres && break
+            sleep 1
+          done
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
 
-      # used only for caching binary installs
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: backend-test-dwctl-sharded
+          cache-on-failure: true
 
       - name: Install just
         uses: extractions/setup-just@v3
+        with:
+          just-version: "1.46.0"
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
 
       - name: Install sqlx-cli and cargo-llvm-cov
         run: |
-          cargo install sqlx-cli --no-default-features --features native-tls,postgres --locked
           cargo install cargo-llvm-cov --locked
+          cargo install sqlx-cli --version '^0.8' --no-default-features --features native-tls,postgres --locked
 
-      - name: Run backend CI pipeline
-        id: ci-step
+      - name: Set up test databases
         env:
           DB_PASS: postgres
+        run: just db-setup
+
+      - name: Compile and test dwctl partition ${{ matrix.partition }}/4
         run: |
           START_TIME=$(date +%s)
-          just ci rust -- -D warnings
+
+          cargo llvm-cov clean --workspace
+          # cargo-llvm-cov's wrapper includes the process ID in every profile
+          # filename. Nextest runs one process per test, so that creates
+          # thousands of files and makes profile merging the new bottleneck.
+          # LLVM's merge pool safely bounds concurrent writers instead.
+          # shellcheck disable=SC1090
+          source <(cargo llvm-cov show-env --export-prefix)
+          export LLVM_PROFILE_FILE="$PWD/target/dwctl-${{ matrix.partition }}-%32m.profraw"
+
+          cargo nextest run --package dwctl \
+            --cargo-profile ci \
+            --partition "count:${{ matrix.partition }}/4"
+          cargo llvm-cov report --profile ci \
+            --lcov \
+            --output-path "lcov-dwctl-${{ matrix.partition }}.info"
+
           END_TIME=$(date +%s)
           CI_DURATION=$((END_TIME - START_TIME))
-          echo "ci_duration=$CI_DURATION" >> $GITHUB_OUTPUT
-          echo "Rust CI pipeline completed in ${CI_DURATION}s"
+          echo "dwctl partition ${{ matrix.partition }}/4 completed in ${CI_DURATION}s"
+          curl -X POST \
+            "https://charts.somnial.co/doubleword-control-layer/backend-dwctl-partition-${{ matrix.partition }}-ci-duration?value=${CI_DURATION}" || true
 
-          # Report metrics to Somnial
-          curl -X POST "https://charts.somnial.co/doubleword-control-layer/backend-ci-duration?value=${CI_DURATION}" || true
+      - name: Upload dwctl partition ${{ matrix.partition }} coverage
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage-dwctl-${{ matrix.partition }}
+          path: lcov-dwctl-${{ matrix.partition }}.info
+          if-no-files-found: error
+          retention-days: 1
 
-      - name: Extract backend coverage metrics
-        id: coverage-step
-        working-directory: ./dwctl
+  backend-dwctl-test:
+    if: always() && needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: [changes, backend-dwctl-test-shard]
+    runs-on: ubuntu-latest
+    name: dwctl / test
+
+    steps:
+      - name: Require all dwctl test partitions
+        env:
+          DWCTL_TEST_RESULT: ${{ needs.backend-dwctl-test-shard.result }}
         run: |
-          # Extract coverage from already generated lcov.info file (from 'just ci rust')
-          echo "Checking for coverage files..."
-          ls -la lcov.info || echo "lcov.info not found"
-
-          if [ -f lcov.info ]; then
-            echo "Found lcov.info, parsing coverage data..."
-
-            # Parse lcov.info using awk (clean and always available)
-            COVERAGE=$(awk '
-              /^LF:/ { lf += $2 }
-              /^LH:/ { lh += $2 }
-              END {
-                if (lf > 0)
-                  printf "%.2f", (lh * 100) / lf
-                else
-                  print "0"
-              }
-            ' FS=: lcov.info)
-
-            echo "coverage=$COVERAGE" >> $GITHUB_OUTPUT
-            echo "Backend code coverage: ${COVERAGE}%"
-
-            # Report coverage to Somnial
-            curl -X POST "https://charts.somnial.co/doubleword-control-layer/backend-code-coverage?value=${COVERAGE}" || true
-          else
-            echo "No coverage report found at lcov.info - coverage may not have been generated"
-            echo "coverage=0" >> $GITHUB_OUTPUT
+          if [[ "$DWCTL_TEST_RESULT" != "success" ]]; then
+            echo "One or more dwctl test partitions failed: $DWCTL_TEST_RESULT" >&2
+            exit 1
           fi
 
-  build:
-    if: (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-please--')) || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch'
+  backend-crate-test:
+    if: always()
+    needs: changes
+    name: ${{ matrix.package }} / test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: fusillade
+            runner: depot-ubuntu-24.04-8
+            database: true
+          - package: fusillade-core
+            runner: depot-ubuntu-24.04-8
+            database: false
+          - package: fusillade-arsenal
+            runner: depot-ubuntu-24.04-8
+            database: true
+          - package: onwards
+            runner: depot-ubuntu-24.04-8
+            database: false
+            cargo_args: --all-features
+          - package: onwards-fusillade
+            runner: depot-ubuntu-24.04-8
+            database: false
+    runs-on: ${{ matrix.runner }}
+    env:
+      RUN_CI: ${{ needs.changes.outputs.run-ci }}
+
+    # Postgres is started manually below (not via `services:`) so we can pass
+    # `-c max_connections=300`. SQLx tests open their own pools and underway
+    # PgListener connections, so the default 100 is insufficient.
+
+    steps:
+      - name: Skip crate tests for release-only changes
+        if: env.RUN_CI != 'true'
+        run: echo "Skipping crate tests because this pull request only contains release metadata."
+
+      - name: Checkout code
+        if: env.RUN_CI == 'true'
+        uses: actions/checkout@v6
+
+      - name: Start Postgres
+        if: env.RUN_CI == 'true' && matrix.database
+        run: |
+          docker run -d --name postgres \
+            -e POSTGRES_DB=test \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -p 5432:5432 \
+            postgres:latest \
+            -c max_connections=300
+          for _ in $(seq 1 30); do
+            docker exec postgres pg_isready -U postgres && break
+            sleep 1
+          done
+
+      - name: Install Rust
+        if: env.RUN_CI == 'true'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - name: Cache Rust build
+        if: env.RUN_CI == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: backend-test-${{ matrix.package }}
+
+      - name: Install just
+        if: env.RUN_CI == 'true'
+        uses: extractions/setup-just@v3
+        with:
+          just-version: "1.46.0"
+
+      - name: Install sqlx-cli and cargo-llvm-cov
+        if: env.RUN_CI == 'true'
+        run: |
+          cargo install cargo-llvm-cov --locked
+          if [[ "${{ matrix.database }}" == "true" ]]; then
+            # Pin sqlx-cli to the 0.8.x line to match the library version.
+            cargo install sqlx-cli --version '^0.8' --no-default-features --features native-tls,postgres --locked
+          fi
+
+      - name: Set up test databases
+        if: env.RUN_CI == 'true' && matrix.database
+        env:
+          DB_PASS: postgres
+        run: just db-setup
+
+      - name: Compile and test ${{ matrix.package }}
+        if: env.RUN_CI == 'true'
+        run: |
+          START_TIME=$(date +%s)
+          cargo llvm-cov --package "${{ matrix.package }}" \
+            ${{ matrix.cargo_args }} \
+            --lcov \
+            --output-path "lcov-${{ matrix.package }}.info"
+          END_TIME=$(date +%s)
+          CI_DURATION=$((END_TIME - START_TIME))
+          echo "${{ matrix.package }} tests completed in ${CI_DURATION}s"
+          curl -X POST \
+            "https://charts.somnial.co/doubleword-control-layer/backend-${{ matrix.package }}-ci-duration?value=${CI_DURATION}" || true
+
+      - name: Upload ${{ matrix.package }} coverage
+        if: env.RUN_CI == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-coverage-${{ matrix.package }}
+          path: lcov-${{ matrix.package }}.info
+          if-no-files-found: error
+          retention-days: 1
+
+  backend-lint:
+    if: needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: changes
+    name: workspace / rust lint
+    runs-on: depot-ubuntu-24.04-16
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Start Postgres
+        run: |
+          docker run -d --name postgres \
+            -e POSTGRES_DB=test \
+            -e POSTGRES_USER=postgres \
+            -e POSTGRES_PASSWORD=postgres \
+            -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -p 5432:5432 \
+            postgres:latest \
+            -c max_connections=300
+          for _ in $(seq 1 30); do
+            docker exec postgres pg_isready -U postgres && break
+            sleep 1
+          done
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: backend-lint
+
+      - name: Install just
+        uses: extractions/setup-just@v3
+        with:
+          just-version: "1.46.0"
+
+      - name: Install sqlx-cli
+        run: cargo install sqlx-cli --version '^0.8' --no-default-features --features native-tls,postgres --locked
+
+      - name: Set up test databases
+        env:
+          DB_PASS: postgres
+        run: just db-setup
+
+      - name: Lint Rust workspace
+        run: just lint rust -- -D warnings
+
+      - name: Validate publishable Onwards package
+        run: cargo package --locked --package onwards --all-features
+
+  backend-test:
+    if: always() && needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: [changes, backend-crate-test, backend-dwctl-test, backend-lint, frontend-test, build]
+    runs-on: ubuntu-latest
+    name: workspace / rust gate
+    env:
+      MINIMUM_COVERAGE: "60"
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Validate preview workflow contract
+        run: ruby scripts/tests/preview_workflow_test.rb
+
+      - name: Require crate tests and lint
+        env:
+          CRATE_TEST_RESULT: ${{ needs.backend-crate-test.result }}
+          DWCTL_TEST_RESULT: ${{ needs.backend-dwctl-test.result }}
+          LINT_RESULT: ${{ needs.backend-lint.result }}
+        run: |
+          if [[ "$CRATE_TEST_RESULT" != "success" ]]; then
+            echo "One or more crate test jobs failed: $CRATE_TEST_RESULT" >&2
+            exit 1
+          fi
+          if [[ "$DWCTL_TEST_RESULT" != "success" ]]; then
+            echo "dwctl test partitions failed: $DWCTL_TEST_RESULT" >&2
+            exit 1
+          fi
+          if [[ "$LINT_RESULT" != "success" ]]; then
+            echo "Rust workspace lint failed: $LINT_RESULT" >&2
+            exit 1
+          fi
+
+      - name: Download per-crate coverage
+        uses: actions/download-artifact@v4
+        with:
+          pattern: rust-coverage-*
+          path: rust-coverage
+          merge-multiple: true
+
+      - name: Aggregate backend coverage
+        id: coverage-step
+        run: |
+          shopt -s nullglob
+          coverage_files=(rust-coverage/*.info)
+          if (( ${#coverage_files[@]} != 9 )); then
+            echo "Expected 9 coverage files, found ${#coverage_files[@]}" >&2
+            exit 1
+          fi
+
+          .github/scripts/aggregate-rust-coverage.py \
+            --minimum "$MINIMUM_COVERAGE" \
+            "${coverage_files[@]}" | tee coverage-summary.txt
+
+          COVERAGE=$(awk -F= '/^coverage=/ { print $2 }' coverage-summary.txt)
+          echo "coverage=$COVERAGE" >> "$GITHUB_OUTPUT"
+          echo "Backend code coverage: ${COVERAGE}%"
+          curl -X POST \
+            "https://charts.somnial.co/doubleword-control-layer/backend-code-coverage?value=${COVERAGE}" || true
+
+      - name: Publish preview artifact
+        if: >-
+          github.event_name == 'pull_request' &&
+          startsWith(github.head_ref, 'preview/') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          needs.frontend-test.result == 'success' &&
+          needs.build.result == 'success'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        env:
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.image-digest }}
+        with:
+          github-token: ${{ secrets.PREVIEW_DISPATCH_TOKEN }}
+          script: |
+            const sha = context.payload.pull_request.head.sha
+            const digest = process.env.ARTIFACT_DIGEST
+            if (!/^[0-9a-f]{40}$/.test(sha) || !/^sha256:[0-9a-f]{64}$/.test(digest)) {
+              core.setFailed('Preview artifact identity is invalid')
+              return
+            }
+            await github.rest.repos.createDispatchEvent({
+              owner: '${{ secrets.DEPLOY_TARGET_OWNER }}',
+              repo: '${{ secrets.DEPLOY_TARGET_REPO }}',
+              event_type: 'preview-artifact-published',
+              client_payload: {
+                repository: context.repo.owner + '/' + context.repo.repo,
+                pull_request: context.payload.pull_request.number,
+                branch: context.payload.pull_request.head.ref,
+                sha,
+                artifact_kind: 'image',
+                artifact_repository: 'ghcr.io/doublewordai/control-layer',
+                version: `sha-${sha}`,
+                digest
+              }
+            })
+
+  # Image builds are first-wave jobs after change classification. Both depend
+  # only on `changes`, so the independently published images build in parallel.
+  onwards-pr-image:
+    if: needs.changes.outputs.run-ci == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'
+    needs: changes
+    name: onwards / image
     runs-on: depot-ubuntu-24.04
 
     permissions:
@@ -205,17 +522,368 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Build and push Onwards image
+        uses: depot/build-push-action@v1
+        with:
+          context: .
+          file: ./onwards/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/doublewordai/onwards:sha-${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+          sbom: true
+          provenance: true
+
+  onwards-compliance-changes:
+    if: needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    needs: changes
+    name: onwards / compliance changes
+    runs-on: ubuntu-latest
+    outputs:
+      strict: ${{ steps.changes.outputs.strict }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Detect Onwards strict-mode changes
+        id: changes
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PULL_REQUEST_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MERGE_GROUP_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+        run: |
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            BASE_SHA="$PULL_REQUEST_BASE_SHA"
+            HEAD_SHA="$PULL_REQUEST_HEAD_SHA"
+          else
+            BASE_SHA="$MERGE_GROUP_BASE_SHA"
+            HEAD_SHA="$MERGE_GROUP_HEAD_SHA"
+          fi
+
+          if [[ -z "$BASE_SHA" || -z "$HEAD_SHA" ]]; then
+            echo "Unable to determine the commit range for $EVENT_NAME" >&2
+            exit 1
+          fi
+
+          if git diff --quiet "$BASE_SHA" "$HEAD_SHA" -- 'onwards/src/strict/**'; then
+            echo "strict=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "strict=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  onwards-openresponses-compliance:
+    if: always()
+    needs: [changes, onwards-compliance-changes]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [adapter, passthrough]
+    name: onwards / open responses (${{ matrix.mode }})
+
+    env:
+      RUN_STRICT_COMPLIANCE: ${{ needs.onwards-compliance-changes.outputs.strict == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]' }}
+      TEST_MODEL: gemini-2.5-flash
+      # Match the supported HTTP /responses coverage exercised through dwctl below.
+      OPENRESPONSES_COMPLIANCE_FILTER: basic-response,assistant-phase,response-output-phase-schema,streaming-response,system-prompt,tool-calling,image-input,multi-turn
+
+    steps:
+      - name: Skip strict compliance for untrusted or unchanged events
+        if: env.RUN_STRICT_COMPLIANCE != 'true'
+        run: echo "Skipping strict compliance because this event is untrusted or has no strict-mode changes."
+
+      - name: Checkout code
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        uses: actions/checkout@v6
+
+      - name: Require Gemini API key
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [[ -z "$GEMINI_API_KEY" ]]; then
+            echo "GEMINI_API_KEY repository secret is required for Onwards Open Responses compliance" >&2
+            exit 1
+          fi
+
+      - name: Install Rust
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Onwards
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        working-directory: onwards
+        run: cargo build --release --package onwards
+
+      - name: Install Bun
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        uses: oven-sh/setup-bun@v2
+
+      - name: Clone Open Responses
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        run: |
+          git clone --depth 1 https://github.com/openresponses/openresponses /tmp/openresponses
+          cd /tmp/openresponses
+          echo "Open Responses commit: $(git rev-parse HEAD)"
+          git log -1 --oneline
+
+      - name: Install Open Responses dependencies
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        run: cd /tmp/openresponses && bun install
+
+      - name: Write Gemini adapter config
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          cat > /tmp/onwards-gemini-adapter-config.json <<EOF
+          {
+            "strict_mode": true,
+            "targets": {
+              "$TEST_MODEL": {
+                "url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "onwards_key": "$GEMINI_API_KEY",
+                "onwards_model": "$TEST_MODEL",
+                "trusted": true,
+                "open_responses": {
+                  "adapter": true
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Start Gemini adapter upstream
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        run: |
+          ./target/release/onwards \
+            --port 3001 \
+            --metrics-port 9091 \
+            -f /tmp/onwards-gemini-adapter-config.json \
+            > /tmp/onwards-gemini-adapter.log 2>&1 &
+          echo "$!" > /tmp/onwards-gemini-adapter.pid
+
+          for attempt in $(seq 1 30); do
+            if curl -sf http://localhost:3001/v1/models > /dev/null 2>&1; then
+              echo "Gemini adapter upstream is ready"
+              exit 0
+            fi
+            echo "Waiting for Gemini adapter upstream (${attempt}/30)"
+            sleep 1
+          done
+
+          echo "Gemini adapter upstream failed to start" >&2
+          cat /tmp/onwards-gemini-adapter.log
+          exit 1
+
+      - name: Write Onwards config
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        env:
+          ADAPTER_FLAG: ${{ matrix.mode == 'adapter' && 'true' || 'false' }}
+        run: |
+          cat > /tmp/onwards-openresponses-config.json <<EOF
+          {
+            "strict_mode": true,
+            "targets": {
+              "$TEST_MODEL": {
+                "url": "http://127.0.0.1:3001/v1/",
+                "onwards_model": "$TEST_MODEL",
+                "trusted": true,
+                "open_responses": {
+                  "adapter": $ADAPTER_FLAG
+                }
+              }
+            }
+          }
+          EOF
+
+      - name: Start Onwards
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        run: |
+          ./target/release/onwards \
+            -f /tmp/onwards-openresponses-config.json \
+            > /tmp/onwards.log 2>&1 &
+          echo "$!" > /tmp/onwards.pid
+
+          for attempt in $(seq 1 30); do
+            if curl -sf http://localhost:3000/v1/models > /dev/null 2>&1; then
+              echo "Server is ready"
+              exit 0
+            fi
+            echo "Waiting for Onwards (${attempt}/30)"
+            sleep 1
+          done
+          echo "Server failed to start" >&2
+          cat /tmp/onwards.log
+          exit 1
+
+      - name: Run compliance tests
+        if: env.RUN_STRICT_COMPLIANCE == 'true'
+        env:
+          MODE: ${{ matrix.mode }}
+        run: |
+          cd /tmp/openresponses
+          echo "Open Responses commit: $(git rev-parse HEAD)"
+          echo "Mode: ${MODE}"
+          echo "Base URL: http://localhost:3000/v1"
+          echo "Model: ${TEST_MODEL}"
+          echo "Filter: ${OPENRESPONSES_COMPLIANCE_FILTER}"
+          echo
+
+          set +e
+          bun run bin/compliance-test.ts \
+            --base-url http://localhost:3000/v1 \
+            --api-key test \
+            --model "$TEST_MODEL" \
+            --filter "$OPENRESPONSES_COMPLIANCE_FILTER" \
+            --json > "/tmp/onwards-openresponses-${MODE}.json"
+          status=$?
+          set -e
+
+          if ! jq -e . "/tmp/onwards-openresponses-${MODE}.json" > /dev/null; then
+            echo "Compliance runner did not emit valid JSON. Raw output:"
+            cat "/tmp/onwards-openresponses-${MODE}.json"
+            # Malformed compliance output is always a failure.
+            exit 1
+          fi
+
+          jq -r '.results[] | "\(.status | ascii_upcase): \(.name)"' \
+            "/tmp/onwards-openresponses-${MODE}.json"
+          jq -r '
+            .results[]
+            | select(.status == "failed")
+            | "\n\(.name):\n" + ((.errors // []) | map("  - " + .) | join("\n"))
+          ' "/tmp/onwards-openresponses-${MODE}.json"
+          jq -r '
+            "Results: \(.summary.passed) passed, \(.summary.failed) failed, \(.summary.skipped) skipped, \(.summary.total) total"
+          ' "/tmp/onwards-openresponses-${MODE}.json"
+
+          if [[ "$status" -ne 0 ]]; then
+            failed_filters=$(
+              jq -r '
+                .results[]
+                | select(.status == "failed")
+                | .id
+              ' "/tmp/onwards-openresponses-${MODE}.json" | paste -sd, -
+            )
+
+            if [[ -n "$failed_filters" ]]; then
+              echo
+              echo "=== Retry failed test(s): ${failed_filters} ==="
+              set +e
+              bun run bin/compliance-test.ts \
+                --base-url http://localhost:3000/v1 \
+                --api-key test \
+                --model "$TEST_MODEL" \
+                --filter "$failed_filters" \
+                --json > "/tmp/onwards-openresponses-${MODE}-retry.json"
+              retry_status=$?
+              set -e
+
+              if jq -e . "/tmp/onwards-openresponses-${MODE}-retry.json" > /dev/null; then
+                jq -r '.results[] | "RETRY \(.status | ascii_upcase): \(.name)"' \
+                  "/tmp/onwards-openresponses-${MODE}-retry.json"
+                jq -r '
+                  .results[]
+                  | select(.status == "failed")
+                  | "\nRetry \(.name):\n" + ((.errors // []) | map("  - " + .) | join("\n"))
+                ' "/tmp/onwards-openresponses-${MODE}-retry.json"
+              else
+                echo "Compliance retry did not emit valid JSON. Raw output:"
+                cat "/tmp/onwards-openresponses-${MODE}-retry.json"
+                retry_status=1
+              fi
+
+              if [[ "$retry_status" -eq 0 ]]; then
+                echo
+                echo "Failed test(s) passed on retry; treating as a transient provider failure."
+                status=0
+              else
+                echo
+                echo "=== Verbose rerun of failed test(s): ${failed_filters} ==="
+                bun run bin/compliance-test.ts \
+                  --base-url http://localhost:3000/v1 \
+                  --api-key test \
+                  --model "$TEST_MODEL" \
+                  --filter "$failed_filters" \
+                  --verbose || true
+              fi
+            fi
+          fi
+
+          exit "$status"
+
+      - name: Show Onwards logs
+        if: always() && env.RUN_STRICT_COMPLIANCE == 'true'
+        run: |
+          echo "=== Onwards under test ==="
+          cat /tmp/onwards.log || echo "No Onwards log file found"
+          echo
+          echo "=== Gemini adapter upstream ==="
+          cat /tmp/onwards-gemini-adapter.log || echo "No upstream log file found"
+
+      - name: Upload Onwards compliance artifacts
+        if: always() && env.RUN_STRICT_COMPLIANCE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: onwards-openresponses-${{ matrix.mode }}
+          path: |
+            /tmp/onwards-openresponses-${{ matrix.mode }}.json
+            /tmp/onwards-openresponses-${{ matrix.mode }}-retry.json
+            /tmp/onwards.log
+            /tmp/onwards-gemini-adapter.log
+          if-no-files-found: ignore
+
+      - name: Stop Onwards processes
+        if: always() && env.RUN_STRICT_COMPLIANCE == 'true'
+        run: |
+          if [[ -f /tmp/onwards.pid ]]; then
+            kill "$(cat /tmp/onwards.pid)" || true
+          fi
+          if [[ -f /tmp/onwards-gemini-adapter.pid ]]; then
+            kill "$(cat /tmp/onwards-gemini-adapter.pid)" || true
+          fi
+
+  # Sibling image build to `onwards-pr-image`; both start after classification.
+  build:
+    if: needs.changes.outputs.run-ci == 'true' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]'
+    needs: changes
+    name: dwctl / image
+    runs-on: depot-ubuntu-24.04
+
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Extract metadata
         id: meta
         uses: docker/metadata-action@v6
         env:
           DOCKER_METADATA_PR_HEAD_SHA: true
+          DOCKER_METADATA_SHORT_SHA_LENGTH: 40
         with:
           images: ghcr.io/doublewordai/control-layer
           sep-tags: "\n"
           tags: |
             type=sha,prefix=sha-
-            type=raw,value=manual,enable=${{ github.event_name == 'workflow_dispatch' }}
 
       - name: Build and push all images
         id: build-step
@@ -225,6 +893,7 @@ jobs:
           echo "Starting Docker build at $(date)"
 
       - name: Build and push with Depot
+        id: preview-image
         uses: depot/build-push-action@v1
         with:
           context: .
@@ -248,11 +917,502 @@ jobs:
 
     outputs:
       image-tag: ${{ steps.meta.outputs.tags }}
+      image-digest: ${{ steps.preview-image.outputs.digest }}
+
+  openresponses-compliance:
+    if: needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    runs-on: ubuntu-latest
+    needs: [changes, build]
+    name: dwctl / open responses
+
+    permissions:
+      contents: read
+      packages: read
+
+    services:
+      postgres:
+        image: postgres:latest
+        env:
+          POSTGRES_DB: dwctl
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 1s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
+
+    env:
+      DATABASE_URL: postgres://postgres:postgres@localhost:5432/dwctl
+      TEST_API_KEY: sk-openresponses-compliance
+      TEST_MODEL: gemini-2.5-flash
+      # Run currently supported HTTP /responses tests. Remove this filter once
+      # WebSocket transport (#1178) and /responses/compact (#1179) are supported.
+      OPENRESPONSES_COMPLIANCE_FILTER: basic-response,assistant-phase,response-output-phase-schema,streaming-response,system-prompt,tool-calling,image-input,multi-turn
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Select built image
+        id: image
+        run: |
+          IMAGE_LIST="${{ needs.build.outputs.image-tag }}"
+          IMAGE=$(echo "$IMAGE_LIST" | head -n1)
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Using image: $IMAGE"
+
+      - name: Write config
+        run: |
+          cat > /tmp/dwctl-openresponses-compliance.yaml <<EOF
+          host: "0.0.0.0"
+          port: 3001
+          dashboard_url: "http://localhost:3001"
+          admin_email: "test@doubleword.ai"
+          admin_password: "hunter2"
+          secret_key: "insecure-openresponses-compliance"
+          enable_metrics: false
+          enable_request_logging: false
+          database:
+            type: external
+            url: "$DATABASE_URL"
+          auth:
+            native:
+              enabled: true
+              allow_registration: false
+            proxy_header:
+              enabled: false
+          batches:
+            enabled: false
+          background_services:
+            batch_daemon:
+              enabled: never
+            leader_election:
+              enabled: false
+            probe_scheduler:
+              enabled: false
+            notifications:
+              enabled: false
+              webhooks:
+                enabled: false
+            sync_workers:
+              enabled: false
+          onwards:
+            strict_mode: true
+          EOF
+
+      - name: Validate Gemini upstream
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "${GEMINI_API_KEY}" ]; then
+            echo "GEMINI_API_KEY repository secret is required for Open Responses compliance"
+            exit 1
+          fi
+
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --url https://generativelanguage.googleapis.com/v1beta/openai/chat/completions \
+            --header "Authorization: Bearer ${GEMINI_API_KEY}" \
+            --header "Content-Type: application/json" \
+            --data @- <<JSON
+          {
+            "model": "${TEST_MODEL}",
+            "messages": [
+              {
+                "role": "user",
+                "content": "Reply with ok."
+              }
+            ],
+            "max_tokens": 4
+          }
+          JSON
+
+      - name: Start dwctl
+        run: |
+          docker run \
+            --detach \
+            --name dwctl-openresponses-compliance \
+            --network host \
+            --volume /tmp/dwctl-openresponses-compliance.yaml:/app/config.yaml:ro \
+            "${{ steps.image.outputs.image }}" \
+            --config /app/config.yaml
+
+          for attempt in $(seq 1 60); do
+            if curl -sf http://localhost:3001/healthz > /dev/null 2>&1; then
+              echo "Server is ready"
+              exit 0
+            fi
+            echo "Waiting for dwctl (${attempt}/60)"
+            sleep 1
+          done
+          echo "Server failed to start"
+          docker logs dwctl-openresponses-compliance
+          exit 1
+
+      - name: Seed compliance fixture
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          if [ -z "${GEMINI_API_KEY}" ]; then
+            echo "GEMINI_API_KEY repository secret is required for Open Responses compliance"
+            exit 1
+          fi
+
+          psql \
+            -v ON_ERROR_STOP=1 \
+            -v gemini_api_key="${GEMINI_API_KEY}" \
+            -v test_api_key="${TEST_API_KEY}" \
+            -v test_model="${TEST_MODEL}" \
+            "$DATABASE_URL" <<'SQL'
+          INSERT INTO users (id, username, email, display_name, auth_source, verified)
+          VALUES (
+            '10000000-0000-0000-0000-000000000001',
+            'openresponses-compliance',
+            'openresponses-compliance@doubleword.ai',
+            'Open Responses Compliance',
+            'ci',
+            true
+          )
+          ON CONFLICT (id) DO UPDATE SET verified = EXCLUDED.verified;
+
+          INSERT INTO inference_endpoints (id, name, description, url, api_key, created_by)
+          VALUES (
+            '10000000-0000-0000-0000-000000000002',
+            'gemini-compliance',
+            'Gemini endpoint for Open Responses adapter compliance tests',
+            'https://generativelanguage.googleapis.com/v1beta/openai/',
+            :'gemini_api_key',
+            '10000000-0000-0000-0000-000000000001'
+          )
+          ON CONFLICT (id) DO UPDATE SET
+            url = EXCLUDED.url,
+            api_key = EXCLUDED.api_key,
+            updated_at = NOW();
+
+          INSERT INTO deployed_models (
+            id,
+            model_name,
+            alias,
+            description,
+            type,
+            capabilities,
+            created_by,
+            hosted_on,
+            trusted,
+            open_responses_adapter
+          )
+          VALUES (
+            '10000000-0000-0000-0000-000000000003',
+            :'test_model',
+            :'test_model',
+            'Open Responses adapter compliance model',
+            'standard',
+            ARRAY['chat'],
+            '10000000-0000-0000-0000-000000000001',
+            '10000000-0000-0000-0000-000000000002',
+            true,
+            true
+          )
+          ON CONFLICT (id) DO UPDATE SET
+            model_name = EXCLUDED.model_name,
+            alias = EXCLUDED.alias,
+            hosted_on = EXCLUDED.hosted_on,
+            trusted = EXCLUDED.trusted,
+            open_responses_adapter = EXCLUDED.open_responses_adapter,
+            deleted = FALSE,
+            updated_at = NOW();
+
+          INSERT INTO deployment_groups (deployment_id, group_id, granted_by)
+          VALUES (
+            '10000000-0000-0000-0000-000000000003',
+            '00000000-0000-0000-0000-000000000000',
+            '10000000-0000-0000-0000-000000000001'
+          )
+          ON CONFLICT (deployment_id, group_id) DO NOTHING;
+
+          INSERT INTO api_keys (
+            id,
+            name,
+            description,
+            secret,
+            purpose,
+            user_id,
+            created_by,
+            requests_per_second,
+            burst_size
+          )
+          VALUES (
+            '10000000-0000-0000-0000-000000000004',
+            'Open Responses compliance key',
+            'Realtime key for Open Responses compliance tests',
+            :'test_api_key',
+            'realtime',
+            '10000000-0000-0000-0000-000000000001',
+            '10000000-0000-0000-0000-000000000001',
+            100,
+            200
+          )
+          ON CONFLICT (id) DO UPDATE SET
+            secret = EXCLUDED.secret,
+            purpose = EXCLUDED.purpose,
+            requests_per_second = EXCLUDED.requests_per_second,
+            burst_size = EXCLUDED.burst_size,
+            is_deleted = FALSE;
+
+          INSERT INTO credits_transactions (
+            user_id,
+            transaction_type,
+            amount,
+            source_id,
+            description
+          )
+          VALUES (
+            '10000000-0000-0000-0000-000000000001',
+            'admin_grant',
+            1000,
+            'openresponses-compliance-credit',
+            'Credits for Open Responses compliance tests'
+          )
+          ON CONFLICT (source_id) DO NOTHING;
+
+          SELECT pg_sleep(0.2);
+          SELECT pg_notify(
+            'auth_config_changed',
+            'openresponses_compliance:' || (extract(epoch FROM clock_timestamp()) * 1000000)::bigint::text
+          );
+          SQL
+
+      - name: Wait for compliance fixture
+        run: |
+          for attempt in $(seq 1 30); do
+            models_response=$(curl -sf \
+              -H "Authorization: Bearer ${TEST_API_KEY}" \
+              http://localhost:3001/ai/v1/models 2>/dev/null || true)
+            if echo "$models_response" | jq -e --arg model "${TEST_MODEL}" '.data[]? | select(.id == $model)' > /dev/null; then
+              echo "Compliance fixture is ready"
+              exit 0
+            fi
+            echo "Waiting for compliance fixture (${attempt}/30)"
+            sleep 1
+          done
+          echo "Compliance fixture did not become available"
+          echo "Latest /models response:"
+          curl -sS -H "Authorization: Bearer ${TEST_API_KEY}" http://localhost:3001/ai/v1/models || true
+          echo
+          echo "Fixture database state:"
+          psql "$DATABASE_URL" <<SQL
+          WITH user_balances AS (
+            SELECT
+              u.id AS user_id,
+              COALESCE(c.balance, 0) + COALESCE(
+                (
+                  SELECT SUM(
+                    CASE WHEN ct.transaction_type IN ('purchase', 'admin_grant')
+                    THEN ct.amount ELSE -ct.amount END
+                  )
+                  FROM credits_transactions ct
+                  WHERE ct.user_id = u.id
+                    AND ct.seq > COALESCE(c.checkpoint_seq, 0)
+                ),
+                0
+              ) AS balance
+            FROM users u
+            LEFT JOIN user_balance_checkpoints c ON c.user_id = u.id
+          )
+          SELECT
+            dm.alias,
+            dg.group_id,
+            ak.secret,
+            ub.balance
+          FROM deployed_models dm
+          LEFT JOIN deployment_groups dg ON dg.deployment_id = dm.id
+          LEFT JOIN api_keys ak ON ak.user_id = '10000000-0000-0000-0000-000000000001'
+          LEFT JOIN user_balances ub ON ub.user_id = ak.user_id
+          WHERE dm.id = '10000000-0000-0000-0000-000000000003';
+          SQL
+          docker logs dwctl-openresponses-compliance
+          exit 1
+
+      - name: Install bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Clone openresponses
+        # Track upstream main so CI surfaces newly added compliance coverage.
+        run: |
+          git clone --depth 1 https://github.com/openresponses/openresponses /tmp/openresponses
+          cd /tmp/openresponses
+          echo "Open Responses commit: $(git rev-parse HEAD)"
+          git log -1 --oneline
+
+      - name: Install openresponses dependencies
+        run: cd /tmp/openresponses && bun install
+
+      - name: Run compliance tests
+        run: |
+          cd /tmp/openresponses
+          echo "Open Responses commit: $(git rev-parse HEAD)"
+          echo "Base URL: http://localhost:3001/ai/v1"
+          echo "Model: ${TEST_MODEL}"
+          echo "Filter: ${OPENRESPONSES_COMPLIANCE_FILTER}"
+          echo
+
+          set +e
+          bun run bin/compliance-test.ts \
+            --base-url http://localhost:3001/ai/v1 \
+            --api-key "${TEST_API_KEY}" \
+            --model "${TEST_MODEL}" \
+            --filter "${OPENRESPONSES_COMPLIANCE_FILTER}" \
+            --json > /tmp/openresponses-compliance-results.json
+          status=$?
+          set -e
+
+          if ! jq -e . /tmp/openresponses-compliance-results.json > /dev/null; then
+            echo "Compliance runner did not emit valid JSON. Raw output:"
+            cat /tmp/openresponses-compliance-results.json
+            exit "$status"
+          fi
+
+          echo "=== Open Responses compliance summary ==="
+          jq -r '
+            .results[] | "\(.status | ascii_upcase): \(.name)"
+          ' /tmp/openresponses-compliance-results.json
+          jq -r '
+            .results[]
+            | select(.status == "failed")
+            | "\n\(.name):\n" + ((.errors // []) | map("  - " + .) | join("\n"))
+          ' /tmp/openresponses-compliance-results.json
+          jq -r '
+            "Results: \(.summary.passed) passed, \(.summary.failed) failed, \(.summary.skipped) skipped, \(.summary.total) total"
+          ' /tmp/openresponses-compliance-results.json
+
+          if [ "$status" -ne 0 ]; then
+            echo
+            echo "=== Failed result payloads ==="
+            jq '
+              .results[]
+              | select(.status == "failed")
+            ' /tmp/openresponses-compliance-results.json
+
+            failed_filters=$(
+              jq -r '
+                .results[]
+                | select(.status == "failed")
+                | .id
+              ' /tmp/openresponses-compliance-results.json | paste -sd, -
+            )
+
+            retry_status=$status
+            if [ -n "$failed_filters" ]; then
+              echo
+              echo "=== Retry failed test(s): ${failed_filters} ==="
+              set +e
+              bun run bin/compliance-test.ts \
+                --base-url http://localhost:3001/ai/v1 \
+                --api-key "${TEST_API_KEY}" \
+                --model "${TEST_MODEL}" \
+                --filter "${failed_filters}" \
+                --json > /tmp/openresponses-compliance-retry-results.json
+              retry_status=$?
+              set -e
+
+              if jq -e . /tmp/openresponses-compliance-retry-results.json > /dev/null; then
+                jq -r '
+                  .results[] | "RETRY \(.status | ascii_upcase): \(.name)"
+                ' /tmp/openresponses-compliance-retry-results.json
+                jq -r '
+                  .results[]
+                  | select(.status == "failed")
+                  | "\nRetry \(.name):\n" + ((.errors // []) | map("  - " + .) | join("\n"))
+                ' /tmp/openresponses-compliance-retry-results.json
+                jq -r '
+                  "Retry results: \(.summary.passed) passed, \(.summary.failed) failed, \(.summary.skipped) skipped, \(.summary.total) total"
+                ' /tmp/openresponses-compliance-retry-results.json
+              else
+                echo "Compliance retry did not emit valid JSON. Raw output:"
+                cat /tmp/openresponses-compliance-retry-results.json
+              fi
+
+              if [ "$retry_status" -eq 0 ]; then
+                echo
+                echo "Failed test(s) passed on retry; treating as transient provider flake."
+                status=0
+              else
+                echo
+                echo "=== Verbose rerun of failed test(s): ${failed_filters} ==="
+                bun run bin/compliance-test.ts \
+                  --base-url http://localhost:3001/ai/v1 \
+                  --api-key "${TEST_API_KEY}" \
+                  --model "${TEST_MODEL}" \
+                  --filter "${failed_filters}" \
+                  --verbose || true
+              fi
+            fi
+
+            if [ "$status" -ne 0 ]; then
+              echo
+              echo "=== Current /models response ==="
+              curl -sS \
+                -H "Authorization: Bearer ${TEST_API_KEY}" \
+                http://localhost:3001/ai/v1/models | jq . || true
+
+              echo
+              echo "=== Compliance fixture database state ==="
+              psql "$DATABASE_URL" -c "
+                SELECT
+                  dm.alias,
+                  dm.model_name,
+                  dm.open_responses_adapter,
+                  dm.trusted,
+                  dm.deleted,
+                  ie.url AS endpoint_url,
+                  dg.group_id,
+                  ak.purpose,
+                  ak.is_deleted AS api_key_deleted
+                FROM deployed_models dm
+                LEFT JOIN inference_endpoints ie ON ie.id = dm.hosted_on
+                LEFT JOIN deployment_groups dg ON dg.deployment_id = dm.id
+                LEFT JOIN api_keys ak ON ak.user_id = '10000000-0000-0000-0000-000000000001'
+                WHERE dm.id = '10000000-0000-0000-0000-000000000003';
+              "
+            fi
+          fi
+
+          exit "$status"
+
+      - name: Show dwctl logs
+        if: always()
+        run: |
+          echo "=== dwctl Server Logs ==="
+          docker logs dwctl-openresponses-compliance 2>&1 | tee /tmp/dwctl-openresponses-compliance.log || echo "No dwctl container found"
+
+      - name: Upload Open Responses compliance artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openresponses-compliance-results
+          path: |
+            /tmp/openresponses-compliance-results.json
+            /tmp/openresponses-compliance-retry-results.json
+            /tmp/dwctl-openresponses-compliance.log
+          if-no-files-found: ignore
+
+      - name: Stop dwctl
+        if: always()
+        run: docker rm -f dwctl-openresponses-compliance || true
 
   security-scan:
-    if: (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-please--')) || github.event_name == 'merge_group'
+    if: needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    name: dwctl / security
     runs-on: depot-ubuntu-24.04
-    needs: build
+    needs: [changes, build]
 
     permissions:
       contents: read
@@ -325,9 +1485,10 @@ jobs:
           curl -X POST "https://charts.somnial.co/doubleword-control-layer/high-vulnerabilities?value=${HIGH}" || echo "Failed to report high vulnerabilities"
 
   e2e-test-docker:
-    if: (github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release-please--')) || github.event_name == 'merge_group'
+    if: needs.changes.outputs.run-ci == 'true' && (github.event_name == 'pull_request' || github.event_name == 'merge_group')
+    name: workspace / e2e
     runs-on: depot-ubuntu-24.04
-    needs: build
+    needs: [changes, build]
 
     permissions:
       contents: read
@@ -339,9 +1500,11 @@ jobs:
 
       - name: Install just
         uses: extractions/setup-just@v3
+        with:
+          just-version: "1.46.0"
 
       - name: Install pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v5
         with:
           version: 10
 
@@ -356,12 +1519,24 @@ jobs:
         working-directory: ./dashboard
         run: pnpm install --frozen-lockfile
 
-      - name: Install Playwright browsers
-        working-directory: ./dashboard
-        run: npx playwright install chromium --only-shell
+      # DISABLED: `npx playwright install chromium` hangs at 100% download due to an upstream
+      # Playwright CDN issue (recurs across versions — not resolved by pinning). Safe to skip
+      # for now: the docker e2e job runs hurl API tests only; the Playwright E2E block in the
+      # justfile is commented out, so no browser is needed. Re-enable (uncomment) once the
+      # Playwright CDN download recovers AND the justfile E2E block is restored.
+      # - name: Install Playwright browsers
+      #   working-directory: ./dashboard
+      #   run: npx playwright install chromium --only-shell
 
       - name: Install hurl
+        # Pinned: hurl 8.0.0 (2026-04-27) ships an RFC 9535 JSONPath rewrite
+        # that breaks our existing `count` / `nth` patterns on filter results
+        # that yield 0 or 1 items (see tests/perms/{models,users,requests,
+        # transactions}.hurl and tests/authenticated/admin-crud-group.hurl).
+        # Hold at 7.x until the assertions are migrated to RFC 9535 semantics.
         uses: gacts/install-hurl@v1
+        with:
+          version: 7.1.0
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@v4

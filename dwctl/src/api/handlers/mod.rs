@@ -31,22 +31,33 @@
 //! appropriate HTTP status codes and JSON error responses. See [`crate::errors`]
 //! for details on error types and HTTP status mappings.
 
+pub mod ai_models;
 pub mod api_keys;
 pub mod auth;
+pub mod batch_requests;
 pub mod batches;
+pub mod cache_pricing;
 pub mod config;
+pub mod connections;
 pub mod daemons;
 pub mod deployments;
 pub mod files;
 pub mod groups;
+pub mod images;
 pub mod inference_endpoints;
+pub mod openapi_docs;
 pub mod organizations;
 pub mod payments;
 pub mod probes;
+pub mod provider_display_configs;
 pub mod queue;
+pub mod recompute;
 pub mod requests;
 pub mod sla_capacity;
 pub mod static_assets;
+pub mod support;
+pub mod tool_sources;
 pub mod transactions;
+pub mod unverified_volume;
 pub mod users;
 pub mod webhooks;

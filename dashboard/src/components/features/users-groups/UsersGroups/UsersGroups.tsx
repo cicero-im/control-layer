@@ -276,6 +276,7 @@ const UsersGroups: React.FC = () => {
         onView: (org) => navigate(`/organizations/${org.id}`),
         onEdit: (org) => setEditingOrg(org),
         onDelete: (org) => setDeletingOrg(org),
+        onManageBilling: (org) => navigate(`/cost-management?user=${org.id}`),
         canDelete: isPlatformManager,
       }),
     [navigate, isPlatformManager],
@@ -747,7 +748,9 @@ const UsersGroups: React.FC = () => {
             username: activeUser.username,
             avatar: activeUser.avatar,
             roles: activeUser.roles,
+            zero_data_retention: activeUser.zero_data_retention,
           }}
+          canEditZdr={isPlatformManager}
         />
       )}
       {activeGroup && (
@@ -778,6 +781,7 @@ const UsersGroups: React.FC = () => {
         isOpen={!!editingOrg}
         onClose={() => setEditingOrg(null)}
         organization={editingOrg}
+        canEditZdr={isPlatformManager}
       />
       <Dialog
         open={!!deletingOrg}

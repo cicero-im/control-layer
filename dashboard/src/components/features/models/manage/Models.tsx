@@ -57,13 +57,13 @@ const Models: React.FC = () => {
   const showPricing = true;
   const canManageModels = hasPermission("manage-models");
 
-  const [filterProvider, setFilterProvider] = usePersistedFilter("endpoint", "all");
-  const [filterGroups, setFilterGroups] = usePersistedFilter("groups", EMPTY_GROUPS);
-  const [rawModelType, setFilterModelType] = usePersistedFilter("type", "all");
+  const [filterProvider, setFilterProvider] = usePersistedFilter("models", "endpoint", "all");
+  const [filterGroups, setFilterGroups] = usePersistedFilter("models", "groups", EMPTY_GROUPS);
+  const [rawModelType, setFilterModelType] = usePersistedFilter("models", "type", "all");
   const filterModelType: ModelType = (MODEL_TYPES as readonly string[]).includes(rawModelType)
     ? (rawModelType as ModelType)
     : "all";
-  const [accessibleOnly, setAccessibleOnly] = usePersistedFilter("accessible", "false");
+  const [accessibleOnly, setAccessibleOnly] = usePersistedFilter("models", "accessible", "false");
   const showAccessibleOnly = accessibleOnly === "true";
 
   const [searchQuery, setSearchQuery] = useState(
@@ -91,6 +91,13 @@ const Models: React.FC = () => {
     filterGroups.length > 0 ? filterGroups.join(",") : undefined;
 
   const groups = groupsData?.data || [];
+  const groupFilterDescription =
+    filterGroups.length === 0
+      ? "No groups selected"
+      : `Selected groups: ${filterGroups
+          .map((groupId) => groups.find((group) => group.id === groupId)?.name)
+          .filter(Boolean)
+          .join(", ")}`;
 
   // Sync search query to URL params
   useEffect(() => {
@@ -130,7 +137,7 @@ const Models: React.FC = () => {
 
   const handleClearFilters = () => {
     setSearchQuery("");
-    clearPersistedFilters(setSearchParams, FILTER_PARAM_NAMES);
+    clearPersistedFilters("models", setSearchParams, FILTER_PARAM_NAMES);
   };
 
   return (
@@ -227,11 +234,21 @@ const Models: React.FC = () => {
                       )}
                       {canManageGroups && (
                         <div className="space-y-2">
-                          <Label htmlFor="group-filter">Groups</Label>
+                          <Label id="group-filter-label" htmlFor="group-filter">
+                            Groups
+                          </Label>
+                          <span
+                            id="group-filter-description"
+                            className="sr-only"
+                          >
+                            {groupFilterDescription}
+                          </span>
                           <Popover>
                             <PopoverTrigger asChild>
                               <button
                                 id="group-filter"
+                                aria-labelledby="group-filter-label"
+                                aria-describedby="group-filter-description"
                                 className="w-full inline-flex items-center justify-between rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus:outline-none focus:ring-2 focus:ring-ring focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
                                 style={{ whiteSpace: "nowrap" }}
                               >

@@ -1,12 +1,14 @@
 //! Request logging utility functions.
 
+use crate::inference::translation::anthropic::model::MessagesResponse;
+use crate::inference::translation::responses::types::{ResponsesResponse, ResponsesStreamingEvent};
 use crate::request_logging::models::AiResponse;
-use async_openai::types::responses::{Response, ResponseStreamEvent};
 use outlet_postgres::SerializationError;
+use serde_json::Value;
 use std::io::Read as _;
 use tracing::instrument;
 
-use super::models::{ChatCompletionChunk, SseParseError};
+use super::models::{ChatCompletionChunk, CompletionChunk, SseParseError};
 
 /// Parse a Server-Sent Events string into a vector of data chunks
 ///
@@ -52,6 +54,22 @@ fn parse_sse_chunks(body_str: &str) -> Result<Vec<String>, SseParseError> {
     Ok(chunks)
 }
 
+/// Converts JSON strings to CompletionChunk objects and wraps in AiResponse
+fn process_completion_sse_chunks(chunks: Vec<String>) -> AiResponse {
+    let chunks = chunks
+        .into_iter()
+        .filter_map(|x| {
+            if x.trim() == "[DONE]" {
+                Some(CompletionChunk::Done)
+            } else {
+                serde_json::from_str::<CompletionChunk>(&x).ok()
+            }
+        })
+        .collect::<Vec<_>>();
+
+    AiResponse::CompletionsStream(chunks)
+}
+
 /// Converts JSON strings to ChatCompletionChunk objects and wraps in AiResponse
 fn process_sse_chunks(chunks: Vec<String>) -> AiResponse {
     let chunks = chunks
@@ -70,11 +88,20 @@ fn process_sse_chunks(chunks: Vec<String>) -> AiResponse {
     AiResponse::ChatCompletionsStream(chunks)
 }
 
+/// Parses legacy /v1/completions streaming response body, trying SSE first then JSON fallback
+#[instrument(skip_all, name = "dwctl.parse_completions_streaming_response")]
+pub(crate) fn parse_completions_streaming_response(body_str: &str) -> Result<AiResponse, Box<dyn std::error::Error>> {
+    parse_sse_chunks(body_str)
+        .map(process_completion_sse_chunks)
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+        .or_else(|_| serde_json::from_str(body_str).map_err(|e| Box::new(e) as Box<dyn std::error::Error>))
+}
+
 /// Parses streaming response body, trying SSE first then JSON fallback
 ///
 /// # Errors
 /// Returns error if both SSE parsing and JSON deserialization fail
-#[instrument(skip_all)]
+#[instrument(skip_all, name = "dwctl.parse_streaming_response")]
 pub(crate) fn parse_streaming_response(body_str: &str) -> Result<AiResponse, Box<dyn std::error::Error>> {
     // Streaming: expect SSE, fallback to JSON
     parse_sse_chunks(body_str)
@@ -87,18 +114,22 @@ pub(crate) fn parse_streaming_response(body_str: &str) -> Result<AiResponse, Box
 ///
 /// # Errors
 /// Returns error if JSON deserialization fails
-#[instrument(skip_all)]
+#[instrument(skip_all, name = "dwctl.parse_non_streaming_response")]
 pub(crate) fn parse_non_streaming_response(body_str: &str) -> Result<AiResponse, Box<dyn std::error::Error>> {
     serde_json::from_str(body_str).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
 
-/// Parses a non-streaming /v1/responses response body.
+/// Parses a non-streaming /v1/responses response body into dwctl's own
+/// [`ResponsesResponse`] - the exact type dwctl's edge translator produces (the
+/// translator sits inside the outlet, so the captured body is always the
+/// backfilled dwctl shape). Error/off-spec bodies fail here and the caller falls
+/// back to [`AiResponse::Other`].
 ///
 /// # Errors
-/// Returns error if JSON deserialization into [`Response`] fails.
-#[instrument(skip_all)]
+/// Returns error if the body does not deserialize as a `ResponsesResponse`.
+#[instrument(skip_all, name = "dwctl.parse_responses_non_streaming")]
 pub(crate) fn parse_responses_non_streaming_response(body_str: &str) -> Result<AiResponse, Box<dyn std::error::Error>> {
-    serde_json::from_str::<Response>(body_str)
+    serde_json::from_str::<ResponsesResponse>(body_str)
         .map(AiResponse::Responses)
         .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
 }
@@ -107,18 +138,19 @@ pub(crate) fn parse_responses_non_streaming_response(body_str: &str) -> Result<A
 ///
 /// The Responses API streaming format uses named SSE events (`event: response.completed`, etc.)
 /// with a JSON payload on each `data:` line. This parser collects all the SSE data chunks,
-/// deserializes each as a [`ResponseStreamEvent`], and returns the full collection so that the
-/// caller (e.g. [`TokenMetrics`]) can extract usage from the final `response.completed` event.
+/// deserializes each as a [`ResponsesStreamingEvent`] (dwctl's own type), and returns the full
+/// collection so that the caller (e.g. `TokenMetrics`) can extract usage from the final
+/// `response.completed` event.
 ///
 /// # Errors
 /// Returns error if no valid SSE data fields are found or all chunks fail to parse.
-#[instrument(skip_all)]
+#[instrument(skip_all, name = "dwctl.parse_responses_streaming")]
 pub(crate) fn parse_responses_streaming_response(body_str: &str) -> Result<AiResponse, Box<dyn std::error::Error>> {
     let chunks = parse_sse_chunks(body_str).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
 
-    let events: Vec<ResponseStreamEvent> = chunks
+    let events: Vec<ResponsesStreamingEvent> = chunks
         .into_iter()
-        .filter_map(|chunk| serde_json::from_str::<ResponseStreamEvent>(&chunk).ok())
+        .filter_map(|chunk| serde_json::from_str::<ResponsesStreamingEvent>(&chunk).ok())
         .collect();
 
     if events.is_empty() {
@@ -128,11 +160,50 @@ pub(crate) fn parse_responses_streaming_response(body_str: &str) -> Result<AiRes
     Ok(AiResponse::ResponsesStream(events))
 }
 
+/// Parses a non-streaming /v1/messages (Anthropic) response body into dwctl's own
+/// [`MessagesResponse`] - the exact type dwctl's edge translator produces. Error
+/// envelopes and off-spec bodies fail here and the caller falls back to
+/// [`AiResponse::Other`].
+///
+/// # Errors
+/// Returns error if the body does not deserialize as a `MessagesResponse`.
+#[instrument(skip_all, name = "dwctl.parse_anthropic_non_streaming")]
+pub(crate) fn parse_anthropic_non_streaming_response(body_str: &str) -> Result<AiResponse, Box<dyn std::error::Error>> {
+    serde_json::from_str::<MessagesResponse>(body_str)
+        .map(AiResponse::Anthropic)
+        .map_err(|e| Box::new(e) as Box<dyn std::error::Error>)
+}
+
+/// Parses a streaming /v1/messages (Anthropic) SSE body into its raw event frames.
+///
+/// Anthropic streams a lifecycle of typed events (`message_start`, `content_block_delta`,
+/// `message_delta`, …) that dwctl emits ad-hoc rather than as typed structs, so we collect
+/// each `data:` frame as a [`Value`]. Usage lives on `message_start` (input) and `message_delta`
+/// (final counts); the caller (`TokenMetrics`) scans the frames for it.
+///
+/// # Errors
+/// Returns error if no valid SSE data fields are found or no frame parses as JSON.
+#[instrument(skip_all, name = "dwctl.parse_anthropic_streaming")]
+pub(crate) fn parse_anthropic_streaming_response(body_str: &str) -> Result<AiResponse, Box<dyn std::error::Error>> {
+    let chunks = parse_sse_chunks(body_str).map_err(|e| Box::new(e) as Box<dyn std::error::Error>)?;
+
+    let events: Vec<Value> = chunks
+        .into_iter()
+        .filter_map(|chunk| serde_json::from_str::<Value>(&chunk).ok())
+        .collect();
+
+    if events.is_empty() {
+        return Err(Box::new(SseParseError::InvalidFormat));
+    }
+
+    Ok(AiResponse::AnthropicStream(events))
+}
+
 /// Decompress response body if it's compressed according to headers
 ///
 /// # Errors
 /// Returns `SerializationError` if brotli decompression fails
-#[instrument(skip_all, name = "decompress_response")]
+#[instrument(skip_all, name = "dwctl.decompress_response")]
 pub(crate) fn decompress_response_if_needed(
     bytes: &[u8],
     headers: &std::collections::HashMap<String, Vec<bytes::Bytes>>,
@@ -146,6 +217,16 @@ pub(crate) fn decompress_response_if_needed(
         .map(|s| s.trim().to_lowercase());
 
     match content_encoding.as_deref() {
+        Some("gzip") => {
+            let mut decompressed = Vec::new();
+            flate2::read::GzDecoder::new(bytes)
+                .read_to_end(&mut decompressed)
+                .map_err(|e| SerializationError {
+                    fallback_data: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes),
+                    error: Box::new(e),
+                })?;
+            Ok(decompressed)
+        }
         Some("br") | Some("brotli") => {
             let mut decompressed = Vec::new();
             brotli::Decompressor::new(bytes, 4096)
@@ -197,7 +278,7 @@ pub(crate) fn extract_header_as_string(request_data: &outlet::RequestData, heade
         .map(|s| s.to_string())
 }
 
-// Mylena & Sebastien 2026 <3
+// Mylena & Sebastien 2026 <3 :^) <3
 
 #[cfg(test)]
 mod tests {
@@ -206,7 +287,6 @@ mod tests {
         parse_responses_streaming_response, parse_sse_chunks, parse_streaming_response, process_sse_chunks,
     };
     use crate::request_logging::models::{AiResponse, ChatCompletionChunk, SseParseError};
-    use async_openai::types::responses::ResponseStreamEvent;
     use axum::http::{Method, Uri};
     use bytes::Bytes;
     use outlet::RequestData;
@@ -322,6 +402,34 @@ mod tests {
     }
 
     #[test]
+    fn test_process_sse_chunks_error_frame() {
+        // Provider crashed mid-stream: 200 OK headers were sent, then an error frame
+        // arrived in place of the terminal usage chunk + [DONE]. We must capture the
+        // error chunk so analytics can reclassify the request as failed.
+        let chunks = vec![
+            r#"{"id":"chatcmpl-1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"hi"}}]}"#
+                .to_string(),
+            r#"{"error":{"message":"Engine was shut down during token generation","type":"internal_server_error","code":500}}"#.to_string(),
+        ];
+
+        let result = process_sse_chunks(chunks);
+
+        match result {
+            AiResponse::ChatCompletionsStream(parsed_chunks) => {
+                assert_eq!(parsed_chunks.len(), 2);
+                assert!(matches!(parsed_chunks[0], ChatCompletionChunk::Chunk(_)));
+                match &parsed_chunks[1] {
+                    ChatCompletionChunk::Error(e) => {
+                        assert_eq!(e.error.get("code").and_then(|v| v.as_i64()), Some(500));
+                    }
+                    other => panic!("Expected Error chunk, got {:?}", other),
+                }
+            }
+            _ => panic!("Expected ChatCompletionsStream variant"),
+        }
+    }
+
+    #[test]
     fn test_process_sse_chunks_done_marker() {
         let chunks = vec!["[DONE]".to_string()];
 
@@ -406,12 +514,42 @@ mod tests {
     fn test_decompress_response_unknown_encoding() {
         let data = b"hello world";
         let mut headers = HashMap::new();
-        headers.insert("content-encoding".to_string(), vec![Bytes::from("gzip")]);
+        headers.insert("content-encoding".to_string(), vec![Bytes::from("deflate")]);
 
         let result = decompress_response_if_needed(data, &headers).unwrap();
 
         // Unknown encoding should pass through unchanged
         assert_eq!(result, data);
+    }
+
+    #[test]
+    fn test_decompress_response_gzip() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+
+        let original = b"hello world";
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(original).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let mut headers = HashMap::new();
+        headers.insert("content-encoding".to_string(), vec![Bytes::from("gzip")]);
+
+        let result = decompress_response_if_needed(&compressed, &headers).unwrap();
+
+        assert_eq!(result, original);
+    }
+
+    #[test]
+    fn test_decompress_response_gzip_invalid_data() {
+        let data = b"not valid gzip";
+        let mut headers = HashMap::new();
+        headers.insert("content-encoding".to_string(), vec![Bytes::from("gzip")]);
+
+        let result = decompress_response_if_needed(data, &headers);
+
+        assert!(result.is_err());
     }
 
     // ===== Fusillade Request ID Tests =====
@@ -430,6 +568,8 @@ mod tests {
             uri: "/test".parse::<Uri>().unwrap(),
             headers,
             body: None,
+            trace_id: None,
+            span_id: None,
         };
 
         let result = extract_header_as_string(&request_data, "x-fusillade-request-id").and_then(|s| uuid::Uuid::parse_str(&s).ok());
@@ -450,6 +590,8 @@ mod tests {
             uri: "/test".parse::<Uri>().unwrap(),
             headers,
             body: None,
+            trace_id: None,
+            span_id: None,
         };
 
         let result = extract_header_as_string(&request_data, "x-fusillade-request-id");
@@ -470,6 +612,8 @@ mod tests {
             uri: "/test".parse::<Uri>().unwrap(),
             headers,
             body: None,
+            trace_id: None,
+            span_id: None,
         };
 
         let result = extract_header_as_string(&request_data, "x-fusillade-request-id");
@@ -490,6 +634,8 @@ mod tests {
             uri: "/test".parse::<Uri>().unwrap(),
             headers,
             body: None,
+            trace_id: None,
+            span_id: None,
         };
 
         // String extraction succeeds
@@ -514,6 +660,8 @@ mod tests {
             uri: "/test".parse::<Uri>().unwrap(),
             headers,
             body: None,
+            trace_id: None,
+            span_id: None,
         };
 
         let result = extract_header_as_string(&request_data, "x-fusillade-request-id");
@@ -537,6 +685,8 @@ mod tests {
             uri: "/test".parse::<Uri>().unwrap(),
             headers,
             body: None,
+            trace_id: None,
+            span_id: None,
         };
 
         let result = extract_header_as_string(&request_data, "x-fusillade-request-id").and_then(|s| uuid::Uuid::parse_str(&s).ok());
@@ -546,14 +696,17 @@ mod tests {
         assert_eq!(uuid.to_string(), "00000000-0000-0000-0000-000000000000");
     }
 
-    // Minimal valid Response JSON (only the non-Option required fields).
+    // A full dwctl `ResponsesResponse` body (all required fields), matching what
+    // dwctl's edge translator produces and the logging/billing parse expects.
     fn minimal_response_json(with_usage: bool) -> String {
         let usage = if with_usage {
             r#","usage":{"input_tokens":15,"input_tokens_details":{"cached_tokens":0},"output_tokens":25,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":40}"#
         } else {
             ""
         };
-        format!(r#"{{"id":"resp_1","object":"response","created_at":1000,"model":"gpt-4o","status":"completed","output":[]{usage}}}"#)
+        format!(
+            r#"{{"id":"resp_1","object":"response","created_at":1000,"status":"completed","model":"gpt-4o","output":[],"tools":[],"tool_choice":"auto","truncation":"disabled","parallel_tool_calls":true,"text":{{"format":{{"type":"text"}}}},"top_p":1.0,"presence_penalty":0.0,"frequency_penalty":0.0,"top_logprobs":0,"temperature":1.0,"reasoning":null,"store":false,"background":false,"service_tier":"default"{usage}}}"#
+        )
     }
 
     #[test]
@@ -592,15 +745,13 @@ mod tests {
         match result {
             AiResponse::ResponsesStream(events) => {
                 assert!(!events.is_empty());
-                let completed = events.iter().find(|e| matches!(e, ResponseStreamEvent::ResponseCompleted(_)));
-                assert!(completed.is_some(), "should contain a ResponseCompleted event");
+                let completed = events.iter().find(|e| e.event_type == "response.completed");
+                assert!(completed.is_some(), "should contain a response.completed event");
 
-                if let ResponseStreamEvent::ResponseCompleted(ev) = completed.unwrap() {
-                    let usage = ev.response.usage.as_ref().unwrap();
-                    assert_eq!(usage.input_tokens, 15);
-                    assert_eq!(usage.output_tokens, 25);
-                    assert_eq!(usage.total_tokens, 40);
-                }
+                let usage = completed.unwrap().response.as_ref().unwrap().usage.as_ref().unwrap();
+                assert_eq!(usage.input_tokens, 15);
+                assert_eq!(usage.output_tokens, 25);
+                assert_eq!(usage.total_tokens, 40);
             }
             _ => panic!("expected AiResponse::ResponsesStream"),
         }

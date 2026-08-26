@@ -9,9 +9,53 @@ export interface PaginatedResponse<T> {
 }
 
 export type ModelType = "CHAT" | "EMBEDDINGS" | "RERANKER";
+export type ModelDisplayCategory = "generation" | "embedding" | "ocr";
 
 // Virtual model types (virtual models route requests across multiple hosted models)
 export type LoadBalancingStrategy = "weighted_random" | "priority";
+
+export type JitterStrategy = "none" | "full";
+
+export type ReasoningEffort =
+  | "none"
+  | "minimal"
+  | "low"
+  | "medium"
+  | "high"
+  | "xhigh"
+  | "max";
+
+export interface ReasoningWrite {
+  target_path: string;
+  values: Partial<Record<ReasoningEffort, unknown>>;
+}
+
+export interface ReasoningTranslation {
+  unsupported_efforts: ReasoningEffort[];
+  writes: ReasoningWrite[];
+}
+
+export interface ReasoningTranslationConfig {
+  chat_completions?: ReasoningTranslation;
+  responses?: ReasoningTranslation;
+}
+
+export type ReasoningSurfaceOverride =
+  | { mode: "inherit" }
+  | { mode: "disabled" }
+  | { mode: "override"; translation: ReasoningTranslation };
+
+export interface ReasoningTranslationOverrides {
+  chat_completions: ReasoningSurfaceOverride;
+  responses: ReasoningSurfaceOverride;
+}
+
+export interface BackoffConfig {
+  initial_ms: number;
+  max_ms: number;
+  factor: number;
+  jitter: JitterStrategy;
+}
 
 export interface FallbackConfig {
   enabled: boolean;
@@ -19,6 +63,10 @@ export interface FallbackConfig {
   on_status: number[];
   with_replacement: boolean;
   max_attempts: number | null;
+  /** Inter-attempt exponential backoff. `null` (or omitted) = no delay between retries. */
+  backoff?: BackoffConfig | null;
+  /** Cumulative inter-attempt sleep budget, in milliseconds. `null` = no budget cap. */
+  max_total_backoff_ms?: number | null;
 }
 
 export interface ComponentEndpointSummary {
@@ -63,7 +111,8 @@ export type Role =
   | "RequestViewer"
   | "StandardUser"
   | "BillingManager"
-  | "BatchAPIUser";
+  | "BatchAPIUser"
+  | "ConnectionsUser";
 export type ApiKeyPurpose = "platform" | "realtime" | "batch" | "playground";
 export type TariffApiKeyPurpose = "realtime" | "batch" | "playground";
 
@@ -89,8 +138,12 @@ export interface ConfigResponse {
   docs_url: string;
   batches?: {
     enabled: boolean;
-    allowed_completion_windows: string[]; // Raw completion windows like ["24h", "1h"]
-    allowed_url_paths: string[]; // Allowed endpoint paths like ["/v1/chat/completions", "/v1/responses"]
+    allowed_completion_windows: string[];
+    allowed_url_paths: string[];
+    async_requests: {
+      enabled: boolean;
+      completion_window: string; // e.g., "1h"
+    };
   };
   /** Base URL for AI API endpoints (files, batches, daemons). If not set, use relative paths. */
   ai_api_base_url?: string;
@@ -141,6 +194,28 @@ export interface ModelTariff {
   is_active: boolean;
 }
 
+// Cache pricing (Anthropic-style prompt-cache multipliers). Multipliers are decimal
+// strings to preserve precision, like the normal price fields.
+export interface CachePricing {
+  enabled: boolean;
+  write_multiplier_5m: string | null;
+  write_multiplier_1h: string | null;
+  write_multiplier_24h: string | null;
+  read_multiplier: string | null;
+  min_prefix_tokens: number | null;
+  valid_from: string | null;
+  valid_until: string | null;
+}
+
+// Body for enabling/re-pricing cache pricing. Omitted fields use the global defaults.
+export interface CachePricingUpdate {
+  write_multiplier_5m?: string;
+  write_multiplier_1h?: string;
+  write_multiplier_24h?: string;
+  read_multiplier?: string;
+  min_prefix_tokens?: number;
+}
+
 // Tariff definition for model create/update
 export interface TariffDefinition {
   name: string;
@@ -153,21 +228,83 @@ export interface TariffDefinition {
 // Model metadata (enriched model information from provider data)
 export interface ModelMetadata {
   provider?: string;
+  display_category?: ModelDisplayCategory;
   intelligence_index?: number;
   context_window?: number;
   released_at?: string; // ISO date string (YYYY-MM-DD)
   attribution?: string;
+  quantization?: string; // e.g. "FP8", "FP16", "INT4"
   extra?: {
     evaluations?: Record<string, number>;
     summary?: string; // Short one-line description for catalog views
     use_cases?: string[]; // e.g., ["Research & analysis", "High volume tasks"]
+    model_order?: number;
+    deployment_providers?: string[]; // e.g., ["snowflake", "onwards"]
   };
+}
+
+export interface ProviderDisplayConfig {
+  provider_key: string;
+  display_name: string;
+  icon?: string | null;
+  model_count: number;
+  configured: boolean;
+  created_by?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+/**
+ * Resolve a provider config's `icon` field to a value safe to render in
+ * `<CatalogIcon icon=...>`.
+ *
+ * - `https://…` URLs (operator-set, point at npmmirror / wikipedia /
+ *   simpleicons / GitHub avatars / arbitrary CDNs) are routed through
+ *   the server-side icon proxy
+ *   (`GET /admin/api/v1/provider-display-configs/{providerKey}/icon`,
+ *   added in control-layer 8.54.0) so the browser only ever loads
+ *   provider logos from the same origin as the dashboard. Lets us keep
+ *   the deployed `img-src 'self' data: blob:` CSP regardless of which
+ *   CDN an admin pastes.
+ * - Root-relative paths (`/endpoints/anthropic.svg`) pass through —
+ *   already same-origin.
+ * - Registry keys (`anthropic`, `google`, `openai`, `onwards`,
+ *   `snowflake`) pass through — `CatalogIcon`'s built-in `ICON_REGISTRY`
+ *   maps them to bundled assets client-side.
+ * - Empty/whitespace/null → `undefined` so `CatalogIcon` falls back.
+ *
+ * Takes `providerKey` separately because the deployment-providers chip
+ * mapping (`providerConfigMap.get(dp)` in ModelCatalog) uses slim configs
+ * keyed by the same `dp` string we already have to hand.
+ */
+export function providerIconUrl(
+  providerKey: string,
+  iconValue: string | null | undefined,
+): string | undefined {
+  const icon = iconValue?.trim();
+  if (!icon) return undefined;
+  if (icon.startsWith("https://")) {
+    return `/admin/api/v1/provider-display-configs/${encodeURIComponent(providerKey)}/icon`;
+  }
+  return icon;
+}
+
+export interface ProviderDisplayConfigCreateRequest {
+  provider_key: string;
+  display_name?: string;
+  icon?: string;
+}
+
+export interface ProviderDisplayConfigUpdateRequest {
+  display_name?: string;
+  icon?: string | null;
 }
 
 // Base model types
 export interface Model {
   id: string;
   alias: string;
+  display_name?: string | null;
   model_name: string;
   description?: string | null;
   model_type?: ModelType | null;
@@ -191,6 +328,7 @@ export interface Model {
   sanitize_responses?: boolean | null; // only present for virtual models
   trusted?: boolean; // Mark provider as trusted in strict mode (bypasses error sanitization)
   open_responses_adapter?: boolean; // Enable adapter that converts /v1/responses to /v1/chat/completions
+  reasoning_translation_overrides?: ReasoningTranslationOverrides | null;
   traffic_routing_rules?: TrafficRoutingRule[] | null;
   allowed_batch_completion_windows?: string[] | null;
   metadata?: ModelMetadata | null;
@@ -201,6 +339,7 @@ export interface StandardModelCreate {
   type: "standard";
   model_name: string;
   alias?: string;
+  display_name?: string;
   hosted_on: string; // endpoint ID (UUID)
   description?: string;
   model_type?: ModelType;
@@ -212,6 +351,7 @@ export interface StandardModelCreate {
   throughput?: number;
   trusted?: boolean;
   open_responses_adapter?: boolean;
+  reasoning_translation_overrides?: ReasoningTranslationOverrides;
   traffic_routing_rules?: TrafficRoutingRule[];
   allowed_batch_completion_windows?: string[];
 }
@@ -222,6 +362,7 @@ export interface VirtualModelCreate {
   type: "composite" | "virtual"; // API accepts "composite", UI uses "virtual"
   model_name: string;
   alias?: string;
+  display_name?: string;
   description?: string;
   model_type?: ModelType;
   capabilities?: string[];
@@ -236,6 +377,13 @@ export interface VirtualModelCreate {
   fallback_on_status?: number[];
   fallback_with_replacement?: boolean;
   fallback_max_attempts?: number | null;
+  /** Inter-attempt backoff toggle; defaults to false (legacy zero-delay retry). */
+  backoff_enabled?: boolean;
+  backoff_initial_ms?: number;
+  backoff_max_ms?: number;
+  backoff_factor?: number;
+  backoff_jitter?: JitterStrategy;
+  backoff_max_total_ms?: number | null;
   sanitize_responses?: boolean;
   traffic_routing_rules?: TrafficRoutingRule[];
   allowed_batch_completion_windows?: string[];
@@ -258,6 +406,7 @@ export interface Endpoint {
   model_filter?: string[] | null; // Optional list of models to sync
   auth_header_name: string;
   auth_header_prefix: string;
+  reasoning_translation?: ReasoningTranslationConfig | null;
 }
 
 export interface EndpointSyncResponse {
@@ -305,27 +454,52 @@ export interface User {
   auto_topup_threshold: number | null; // Balance threshold that triggers auto top-up (null = disabled)
   has_auto_topup_payment_method: boolean; // Whether user has a saved payment method for auto top-up
   auto_topup_monthly_limit: number | null; // Monthly spending limit for auto top-ups (null = no limit)
+  zero_data_retention: boolean; // Account-wide zero-data-retention flag
   user_type?: "individual" | "organization"; // User type
   organizations?: OrganizationSummary[]; // only present when include=organizations or for current user
   active_organization_id?: string; // only present for /users/current
+  last_login?: string | null; // ISO 8601 timestamp, null if user has never logged in
+  onboarding_redirect_url?: string; // only present for /users/current when last_login is null
 }
+
+// Spending-cap reset period. Windows are CALENDAR-ALIGNED (UTC) — a daily cap
+// resets at UTC midnight, weekly at the ISO week boundary, monthly on the 1st.
+// They are NOT rolling windows. null = one-off cap (counts spend since the cap
+// was set/reset, never resets automatically).
+export type SpendLimitInterval = "daily" | "weekly" | "monthly";
 
 export interface ApiKey {
   id: string;
   name: string;
   description?: string;
-  purpose: ApiKeyPurpose; // Purpose of the key: platform (for /admin/api/*) or inference (for /ai/*)
+  purpose: ApiKeyPurpose; // Purpose of the key; see ApiKeyPurpose for allowed values
   created_at: string; // ISO 8601 timestamp
   last_used?: string; // ISO 8601 timestamp
   requests_per_second?: number | null; // Rate limiting: requests per second
   burst_size?: number | null; // Rate limiting: burst capacity
-  created_by?: string; // UUID of the user who created the key
+  created_by: string; // UUID of the user who created the key (always present in API responses)
+  spend_limit?: string | null; // Spending cap in credits (decimal string); null = no cap
+  spend_limit_interval?: SpendLimitInterval | null; // null = one-off cap
+  spend?: string | null; // Spend counted against the cap in the current window (decimal string; null when uncapped)
+  total_spend?: string | null; // Lifetime tracked spend for the cap scope (null when uncapped)
+  resets_at?: string | null; // ISO 8601: next calendar reset (null for one-off caps / uncapped)
+  // When the HOLDER first fetched the secret. null = an issued key whose
+  // one-off reveal is still pending; self-created keys are born revealed.
+  // Rotation never changes this. Admins render it as "opened at".
+  secret_revealed_at?: string | null;
   // Note: actual key value only returned on creation
 }
 
 // Response type for API key creation (includes the actual key)
 export interface ApiKeyCreateResponse extends ApiKey {
   key: string; // The actual API key - only returned on creation
+}
+
+// Response of the dedicated secret-fetch and rotate endpoints. The only
+// places (besides creation) a secret ever appears — every fetch is audited
+// server-side.
+export interface ApiKeySecretResponse {
+  key: string;
 }
 
 // Request payload types for CRUD operations Certain endpoints can have query
@@ -420,11 +594,29 @@ export interface ApiKeyCreateRequest {
   purpose: ApiKeyPurpose; // Required: purpose of the key
   requests_per_second?: number | null;
   burst_size?: number | null;
+  spend_limit?: string | null; // Spending cap in credits (decimal string)
+  spend_limit_interval?: SpendLimitInterval | null; // Requires spend_limit; null = one-off
+  // Issue the key to another org member (org targets only; PlatformManager or
+  // org owner/admin). The key is attributed to — and visible to — the member.
+  member_id?: string;
+}
+
+// PATCH /users/{id}/api-keys/{keyId}. Cap fields are tri-state: omit the field
+// to leave it unchanged, send null to remove, send a value to set.
+export interface ApiKeyUpdateRequest {
+  name?: string;
+  description?: string;
+  spend_limit?: string | null;
+  spend_limit_interval?: SpendLimitInterval | null;
+  reset_window?: boolean; // Re-arm the cap now: zero the counted window spend
 }
 
 export interface ApiKeysQuery {
   skip?: number;
   limit?: number;
+  // Server-side holder filter (org managers/PMs only): pagination and
+  // total_count then cover just that member's keys.
+  created_by?: string;
 }
 
 // Update endpoint bodies
@@ -437,6 +629,7 @@ export interface UserUpdateRequest {
   auto_topup_amount?: number | null; // Set an amount to enable, null to disable
   auto_topup_threshold?: number | null; // Set a threshold to enable, null to disable
   auto_topup_monthly_limit?: number | null; // Set a limit to cap, null to remove limit
+  zero_data_retention?: boolean; // Users may update this for their own account
 }
 
 export interface GroupUpdateRequest {
@@ -446,6 +639,7 @@ export interface GroupUpdateRequest {
 
 export interface ModelUpdateRequest {
   alias?: string;
+  display_name?: string | null;
   description?: string | null;
   model_type?: ModelType | null;
   capabilities?: string[] | null;
@@ -462,9 +656,18 @@ export interface ModelUpdateRequest {
   fallback_on_status?: number[] | null;
   fallback_with_replacement?: boolean | null;
   fallback_max_attempts?: number | null;
+  /** Inter-attempt backoff toggle. `null` (or omitted) = no change. */
+  backoff_enabled?: boolean | null;
+  backoff_initial_ms?: number | null;
+  backoff_max_ms?: number | null;
+  backoff_factor?: number | null;
+  backoff_jitter?: JitterStrategy | null;
+  /** Three-state: omitted = no change, null = clear cap, number = set cap. */
+  backoff_max_total_ms?: number | null;
   sanitize_responses?: boolean | null;
   trusted?: boolean | null;
   open_responses_adapter?: boolean | null;
+  reasoning_translation_overrides?: ReasoningTranslationOverrides | null;
   traffic_routing_rules?: TrafficRoutingRule[] | null;
   allowed_batch_completion_windows?: string[] | null;
   metadata?: ModelMetadata | null;
@@ -482,6 +685,7 @@ export interface EndpointCreateRequest {
   auth_header_prefix?: string; // Prefix for authorization header value (defaults to "Bearer ")
   sync?: boolean; // Whether to sync models during creation (defaults to true)
   skip_fetch?: boolean; // Create deployments directly from model_filter without fetching (defaults to false)
+  reasoning_translation?: ReasoningTranslationConfig;
 }
 
 export interface EndpointUpdateRequest {
@@ -493,6 +697,7 @@ export interface EndpointUpdateRequest {
   alias_mapping?: Record<string, string>;
   auth_header_name?: string;
   auth_header_prefix?: string;
+  reasoning_translation?: ReasoningTranslationConfig | null;
 }
 
 export type EndpointValidateRequest =
@@ -569,6 +774,7 @@ export interface AnalyticsEntry {
   duration_ms?: number;
   prompt_tokens?: number;
   completion_tokens?: number;
+  reasoning_tokens?: number;
   total_tokens?: number;
   response_type?: string;
   fusillade_batch_id?: string;
@@ -782,7 +988,13 @@ export interface RequestsAggregateResponse {
   time_series: TimeSeriesPoint[];
 }
 
-// Monitoring: pending request counts grouped by model and completion window (priority)
+export interface PendingRequestCountsQuery {
+  /** Comma-separated deadline windows, e.g. "1h,24h" (default). */
+  window?: string;
+  service_tiers?: string;
+}
+
+// Monitoring: pending request counts grouped by model and completion window
 export type PendingRequestCountsByModelAndWindow = Record<
   string,
   Record<string, number>
@@ -899,10 +1111,8 @@ export interface Transaction {
   source_id: string;
   description?: string;
   created_at: string; // ISO 8601 timestamp
-  /** Request origin: "api" (direct API), "frontend" (playground), or "fusillade" (batch) */
-  request_origin?: string;
-  /** Batch completion window: "1h", "24h", or empty string for non-batch */
-  batch_sla?: string;
+  /** Service tier: "realtime", "flex", "async", "batch", or "background" */
+  service_tier?: string;
   /** Number of requests in this batch (only present for batch transactions) */
   batch_request_count?: number;
 }
@@ -914,9 +1124,8 @@ export interface BalanceResponse {
 
 export interface TransactionsListResponse {
   data: Transaction[];
-  total_count: number;
-  limit: number;
-  skip: number;
+  /** Whether more transactions exist beyond this page (there is no total count). */
+  has_more: boolean;
   /** Current user balance when skip=0, or balance at the pagination point when skip>0.
    * Frontend can compute each row's balance by subtracting signed amounts from this value. */
   page_start_balance: number;
@@ -1009,6 +1218,16 @@ export interface FileObject {
     | "vision"
     | "user_data"
     | "evals";
+  /** Email of the individual who created this file */
+  created_by_email?: string;
+  /** "Personal" or org name */
+  context_name?: string;
+  /** "personal" or "organization" */
+  context_type?: string;
+  /** "sync" if ingested from an external connection */
+  source?: string;
+  /** Name of the source connection */
+  source_name?: string;
 }
 
 export interface FileListResponse {
@@ -1042,6 +1261,8 @@ export interface FilesListQuery {
   purpose?: string;
   search?: string;
   own?: boolean;
+  /** Filter by member user ID (for per-member filtering within orgs) */
+  member_id?: string;
 }
 
 export interface ModelCostBreakdown {
@@ -1129,6 +1350,21 @@ export interface Batch {
   usage?: BatchUsage;
   /** Included when requesting with include=analytics */
   analytics?: BatchAnalytics;
+  /** Doubleword-specific extensions (source provenance, etc.) */
+  dwext?: BatchDwExt;
+}
+
+export interface BatchDwExt {
+  /** How the batch was created: "api", "frontend", or "sync" */
+  source?: string;
+  /** Name of the source connection (when source = "sync") */
+  source_name?: string;
+  /** Source connection ID */
+  source_id?: string;
+  /** Original external file key */
+  source_file?: string;
+  /** Sync operation ID */
+  sync_id?: string;
 }
 
 export interface BatchListResponse {
@@ -1144,6 +1380,10 @@ export interface BatchCreateRequest {
   endpoint: string;
   completion_window: string; // Completion window like "24h", "1h"
   metadata?: Record<string, string>;
+  // Attribute the batch to a specific API key (org context only). Spend
+  // counts against the key's usage limit; usage is attributed to the key's
+  // holder. Required for members of managed-keys orgs.
+  api_key_id?: string;
   output_expires_after?: {
     anchor: "created_at";
     seconds: number;
@@ -1156,6 +1396,21 @@ export interface BatchesListQuery {
   search?: string;
   /** Comma-separated list of related resources to include. Supported: "analytics" */
   include?: string;
+  /** Filter by member user ID (for per-member filtering within orgs) */
+  member_id?: string;
+  /** Filter by batch status (e.g. "completed", "in_progress", "failed") */
+  status?: string;
+  /** Only return batches created after this ISO 8601 timestamp */
+  created_after?: string;
+  /** Only return batches created before this ISO 8601 timestamp */
+  created_before?: string;
+  /** When true, sort active (non-terminal) batches before terminal ones */
+  active_first?: boolean;
+  /** Comma-separated completion windows to include — typical values: "24h"
+   *  (batch), "1h" (flex), "0s" (realtime tracking). Omit for no filter. The
+   *  dashboard sends "24h" by default so realtime tracking rows don't pollute
+   *  the Batches view. */
+  completion_window?: string;
 }
 
 // ===== BATCH REQUESTS (Custom endpoints beyond OpenAI spec) =====
@@ -1233,6 +1488,7 @@ export interface BatchAnalytics {
   total_requests: number;
   total_prompt_tokens: number;
   total_completion_tokens: number;
+  total_reasoning_tokens?: number | null;
   total_tokens: number;
   avg_duration_ms?: number | null;
   avg_ttfb_ms?: number | null;
@@ -1285,11 +1541,14 @@ export interface DaemonConfig {
   backoff_ms: number;
   backoff_factor: number;
   max_backoff_ms: number;
-  timeout_ms: number;
+  first_chunk_timeout_ms: number;
+  chunk_timeout_ms: number;
+  body_timeout_ms: number;
   status_log_interval_ms?: number | null;
   heartbeat_interval_ms: number;
   claim_timeout_ms: number;
   processing_timeout_ms: number;
+  pending_request_counts_timeout_ms: number;
 }
 
 export interface Daemon {
@@ -1315,6 +1574,8 @@ export interface DaemonsQuery {
 
 // ===== WEBHOOK TYPES =====
 
+export type WebhookScope = "own" | "platform";
+
 export interface Webhook {
   id: string;
   user_id: string;
@@ -1322,6 +1583,7 @@ export interface Webhook {
   enabled: boolean;
   event_types?: string[] | null;
   description?: string | null;
+  scope: WebhookScope;
   created_at: string;
   updated_at: string;
   disabled_at?: string | null;
@@ -1335,6 +1597,7 @@ export interface WebhookCreateRequest {
   url: string;
   event_types?: string[];
   description?: string;
+  scope?: WebhookScope;
 }
 
 export interface WebhookUpdateRequest {
@@ -1342,6 +1605,98 @@ export interface WebhookUpdateRequest {
   enabled?: boolean;
   event_types?: string[] | null;
   description?: string | null;
+}
+
+// ===== CONNECTION TYPES =====
+
+export interface Connection {
+  id: string;
+  kind: string;
+  provider: string;
+  name: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ConnectionCreateRequest {
+  provider: string;
+  name: string;
+  config: Record<string, unknown>;
+  kind?: string;
+}
+
+export interface ConnectionTestResponse {
+  ok: boolean;
+  provider: string;
+  message?: string | null;
+  scope?: Record<string, unknown> | null;
+}
+
+export interface SyncOperation {
+  id: string;
+  connection_id: string;
+  status: string;
+  strategy: string;
+  files_found: number;
+  files_skipped: number;
+  files_ingested: number;
+  files_failed: number;
+  batches_created: number;
+  error_summary?: unknown | null;
+  started_at?: number | null;
+  completed_at?: number | null;
+  created_at: number;
+}
+
+export interface SyncEntry {
+  id: string;
+  external_key: string;
+  external_size_bytes?: number | null;
+  status: string;
+  file_id?: string | null;
+  batch_id?: string | null;
+  template_count?: number | null;
+  error?: string | null;
+  /** Lines that couldn't be parsed as JSON (garbled) */
+  skipped_lines?: number;
+  /** Per-line validation errors for parseable-but-invalid lines (capped at 1000) */
+  validation_errors?: Array<{
+    /** 0-based index into ingested templates (internal use) */
+    template_index: number;
+    /** 1-based source file line number */
+    line: number;
+    error: string;
+  }> | null;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ExternalFileListResponse {
+  data: ExternalFile[];
+  has_more: boolean;
+  next_cursor?: string | null;
+}
+
+export interface ExternalFile {
+  key: string;
+  size_bytes?: number | null;
+  last_modified?: number | null;
+  display_name?: string | null;
+}
+
+export interface TriggerSyncRequest {
+  strategy?: string;
+  file_keys?: string[];
+  endpoint?: string;
+  completion_window?: string;
+  force?: boolean;
+}
+
+export interface SyncedKey {
+  key: string;
+  last_modified?: number | null;
+  /** "activated" or "failed" */
+  status: string;
 }
 
 // ===== ORGANIZATION TYPES =====
@@ -1352,6 +1707,11 @@ export interface OrganizationSummary {
   id: string;
   name: string;
   role: string;
+  zero_data_retention: boolean; // Whether the organization has zero data retention enabled
+  // Effective key-creation capability in this org: owners/admins always true;
+  // members true only with the additive 'manage_keys' org role. Drives the
+  // API-keys create/edit affordances and the batch key selection requirement.
+  can_manage_keys: boolean;
 }
 
 /** Organization response — flattened User with org-specific fields */
@@ -1366,6 +1726,8 @@ export interface OrganizationMember {
   status: "active" | "pending";
   created_at: string;
   invite_email?: string;
+  // Effective key-creation capability (owners/admins implicitly true).
+  can_manage_keys: boolean;
 }
 
 export interface OrganizationCreateRequest {
@@ -1378,11 +1740,17 @@ export interface OrganizationCreateRequest {
 export interface OrganizationUpdateRequest {
   display_name?: string;
   email?: string;
+  batch_notifications_enabled?: boolean;
+  low_balance_threshold?: number | null;
+  zero_data_retention?: boolean; // Account-wide zero-data-retention flag (admin-only)
 }
 
 export interface InviteMemberRequest {
   email: string;
   role?: OrgMemberRole;
+  // For role 'member': may they create their own API keys? Defaults to
+  // FALSE server-side (new members are strict until opted in).
+  can_manage_keys?: boolean;
 }
 
 export interface InviteMemberResponse {
@@ -1403,6 +1771,9 @@ export interface InviteDetailsResponse {
 
 export interface UpdateMemberRoleRequest {
   role: OrgMemberRole;
+  // Grant/revoke the 'manage_keys' org role. Absent = unchanged; only
+  // meaningful for role 'member' (owners/admins are implicitly true).
+  can_manage_keys?: boolean;
 }
 
 export interface OrganizationsQuery {
@@ -1418,4 +1789,52 @@ export interface SetActiveOrganizationRequest {
 
 export interface SetActiveOrganizationResponse {
   active_organization_id: string | null;
+}
+
+// === Async Requests (individual requests within batches, for async page) ===
+
+export type AsyncRequestStatus =
+  | "pending"
+  | "claimed"
+  | "processing"
+  | "completed"
+  | "failed"
+  | "canceled";
+
+export interface AsyncRequest {
+  id: string;
+  batch_id: string | null;
+  model: string;
+  status: AsyncRequestStatus;
+  created_at: string;
+  completed_at: string | null;
+  failed_at: string | null;
+  duration_ms: number | null;
+  response_status: number | null;
+  service_tier: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  reasoning_tokens: number | null;
+  total_tokens: number | null;
+  total_cost: number | null;
+  created_by_email: string | null;
+}
+
+export interface AsyncRequestDetail extends AsyncRequest {
+  body: string;
+  response_body: string | null;
+  error: string | null;
+  created_by: string | null;
+}
+
+export interface AsyncRequestsListQuery {
+  skip?: number;
+  limit?: number;
+  service_tiers?: string;
+  status?: string;
+  model?: string;
+  member_id?: string;
+  created_after?: string;
+  created_before?: string;
+  active_first?: boolean;
 }

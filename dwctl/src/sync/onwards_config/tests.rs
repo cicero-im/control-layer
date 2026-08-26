@@ -8,7 +8,23 @@ use onwards::{
 use tokio::{sync::mpsc, time::timeout};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::RateLimitTiersConfig;
 use crate::sync::onwards_config::{OnwardsTarget, SyncConfig, convert_to_config_file, parse_notify_payload};
+
+#[test]
+fn test_balance_eligibility_reads_read_model_and_filters_deleted_users() {
+    let source = include_str!("mod.rs");
+
+    // Both eligibility queries (regular + composite models) read the total
+    // user_balance_checkpoints read model as a point lookup - never the
+    // credits_transactions ledger.
+    assert_eq!(source.matches("FROM user_balance_checkpoints ub").count(), 2);
+    assert_eq!(source.matches("credits_transactions").count(), 0);
+
+    // Key deletion is not implied by user deletion, so the deleted-user guard
+    // on the balance arm is load-bearing in both queries.
+    assert_eq!(source.matches("u.is_deleted = false AND EXISTS").count(), 2);
+}
 
 // Helper function to create a test target
 fn create_test_target(model_name: &str, alias: &str, endpoint_url: &str) -> OnwardsTarget {
@@ -21,8 +37,20 @@ fn create_test_target(model_name: &str, alias: &str, endpoint_url: &str) -> Onwa
         sanitize_responses: true,
         trusted: false,
         open_responses_adapter: true,
+        reasoning_translation: None,
         endpoint_url: url::Url::parse(endpoint_url).unwrap(),
         routing_rules: Vec::new(),
+        fallback_enabled: false,
+        fallback_on_rate_limit: false,
+        fallback_on_status: Vec::new(),
+        fallback_with_replacement: false,
+        fallback_max_attempts: None,
+        backoff_enabled: false,
+        backoff_initial_ms: 100,
+        backoff_max_ms: 5_000,
+        backoff_factor: 2.0,
+        backoff_jitter: "full".to_string(),
+        backoff_max_total_ms: None,
         endpoint_api_key: None,
         auth_header_name: "Authorization".to_string(),
         auth_header_prefix: "Bearer ".to_string(),
@@ -51,7 +79,7 @@ fn test_convert_to_config_file() {
     let target2 = create_test_target("claude-3", "claude-alias", "https://api.anthropic.com");
 
     let targets = vec![target1, target2];
-    let config = convert_to_config_file(targets, vec![], false);
+    let config = convert_to_config_file(targets, vec![], false, &RateLimitTiersConfig::default());
 
     // Verify the config
     assert_eq!(config.targets.len(), 2);
@@ -86,7 +114,7 @@ fn test_convert_to_config_file_with_single_target() {
     let target = create_test_target("valid-model", "valid-alias", "https://api.valid.com");
 
     let targets = vec![target];
-    let config = convert_to_config_file(targets, vec![], false);
+    let config = convert_to_config_file(targets, vec![], false, &RateLimitTiersConfig::default());
 
     // Should have exactly one target
     assert_eq!(config.targets.len(), 1);
@@ -131,7 +159,9 @@ fn test_parse_notify_payload() {
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
 async fn test_cache_shape_regular_public_and_private_access(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
 
     let public = targets.targets.get("regular-public").expect("regular-public should exist");
     let public_pool = public.value();
@@ -165,9 +195,365 @@ async fn test_cache_shape_regular_public_and_private_access(pool: sqlx::PgPool) 
     );
 }
 
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_endpoint_reasoning_default_reaches_standard_provider(pool: sqlx::PgPool) {
+    let endpoint_config = serde_json::json!({
+        "chat_completions": {
+            "unsupported_efforts": ["minimal", "xhigh", "max"],
+            "writes": [{
+                "target_path": "/chat_template_kwargs/thinking",
+                "values": {"none": false, "low": true, "medium": true, "high": true}
+            }]
+        }
+    });
+    sqlx::query("UPDATE inference_endpoints SET reasoning_translation = $1 WHERE id = '30000000-0000-0000-0000-000000000002'")
+        .bind(endpoint_config)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+    let target = targets.targets.get("regular-private").unwrap();
+    let provider = &target.value().providers()[0];
+    assert_eq!(
+        provider
+            .target
+            .reasoning_translation
+            .as_ref()
+            .unwrap()
+            .chat_completions
+            .as_ref()
+            .unwrap()
+            .writes[0]
+            .target_path,
+        "/chat_template_kwargs/thinking"
+    );
+}
+
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_chat_override_preserves_endpoint_responses_default(pool: sqlx::PgPool) {
+    let endpoint_config = serde_json::json!({
+        "chat_completions": {
+            "unsupported_efforts": ["minimal", "xhigh", "max"],
+            "writes": [{
+                "target_path": "/chat_template_kwargs/thinking",
+                "values": {"none": false, "low": true, "medium": true, "high": true}
+            }]
+        },
+        "responses": {
+            "unsupported_efforts": [],
+            "writes": [{
+                "target_path": "/reasoning/effort",
+                "values": {
+                    "none": "none", "minimal": "minimal", "low": "low", "medium": "medium",
+                    "high": "high", "xhigh": "xhigh", "max": "max"
+                }
+            }]
+        }
+    });
+    sqlx::query("UPDATE inference_endpoints SET reasoning_translation = $1 WHERE id = '30000000-0000-0000-0000-000000000002'")
+        .bind(endpoint_config)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let model_override = serde_json::json!({
+        "chat_completions": {
+            "mode": "override",
+            "translation": {
+                "unsupported_efforts": ["minimal", "xhigh", "max"],
+                "writes": [{
+                    "target_path": "/thinking/type",
+                    "values": {"none": "disabled", "low": "enabled", "medium": "enabled", "high": "enabled"}
+                }]
+            }
+        },
+        "responses": {"mode": "inherit"}
+    });
+    sqlx::query("UPDATE deployed_models SET reasoning_translation_overrides = $1 WHERE alias = 'regular-private'")
+        .bind(model_override)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+    let target = targets.targets.get("regular-private").unwrap();
+    let provider = &target.value().providers()[0];
+    assert_eq!(
+        provider
+            .target
+            .reasoning_translation
+            .as_ref()
+            .unwrap()
+            .chat_completions
+            .as_ref()
+            .unwrap()
+            .writes[0]
+            .target_path,
+        "/thinking/type"
+    );
+    assert_eq!(
+        provider
+            .target
+            .reasoning_translation
+            .as_ref()
+            .unwrap()
+            .responses
+            .as_ref()
+            .unwrap()
+            .writes[0]
+            .target_path,
+        "/reasoning/effort"
+    );
+}
+
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_disabling_one_reasoning_surface_preserves_the_other(pool: sqlx::PgPool) {
+    let endpoint_config = serde_json::json!({
+        "chat_completions": {
+            "unsupported_efforts": ["minimal", "xhigh", "max"],
+            "writes": [{
+                "target_path": "/chat_template_kwargs/thinking",
+                "values": {"none": false, "low": true, "medium": true, "high": true}
+            }]
+        },
+        "responses": {
+            "unsupported_efforts": [],
+            "writes": [{
+                "target_path": "/reasoning/effort",
+                "values": {
+                    "none": "none", "minimal": "minimal", "low": "low", "medium": "medium",
+                    "high": "high", "xhigh": "xhigh", "max": "max"
+                }
+            }]
+        }
+    });
+    sqlx::query("UPDATE inference_endpoints SET reasoning_translation = $1 WHERE id = '30000000-0000-0000-0000-000000000002'")
+        .bind(endpoint_config)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let model_overrides = serde_json::json!({
+        "chat_completions": {"mode": "disabled"},
+        "responses": {"mode": "inherit"}
+    });
+    sqlx::query("UPDATE deployed_models SET reasoning_translation_overrides = $1 WHERE alias = 'regular-private'")
+        .bind(model_overrides)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+    let target = targets.targets.get("regular-private").unwrap();
+    let pool = target.value();
+    let provider = &pool.providers()[0];
+    let config = provider.target.reasoning_translation.as_ref().unwrap();
+    assert!(config.chat_completions.is_none());
+    assert!(config.responses.is_some());
+}
+
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_disabling_both_reasoning_surfaces_removes_provider_config(pool: sqlx::PgPool) {
+    let endpoint_config = serde_json::json!({
+        "chat_completions": {
+            "unsupported_efforts": ["minimal", "xhigh", "max"],
+            "writes": [{
+                "target_path": "/chat_template_kwargs/thinking",
+                "values": {"none": false, "low": true, "medium": true, "high": true}
+            }]
+        },
+        "responses": {
+            "unsupported_efforts": [],
+            "writes": [{
+                "target_path": "/reasoning/effort",
+                "values": {
+                    "none": "none", "minimal": "minimal", "low": "low", "medium": "medium",
+                    "high": "high", "xhigh": "xhigh", "max": "max"
+                }
+            }]
+        }
+    });
+    sqlx::query("UPDATE inference_endpoints SET reasoning_translation = $1 WHERE id = '30000000-0000-0000-0000-000000000002'")
+        .bind(endpoint_config)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let model_overrides = serde_json::json!({
+        "chat_completions": {"mode": "disabled"},
+        "responses": {"mode": "disabled"}
+    });
+    sqlx::query("UPDATE deployed_models SET reasoning_translation_overrides = $1 WHERE alias = 'regular-private'")
+        .bind(model_overrides)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+    let target = targets.targets.get("regular-private").unwrap();
+    let pool = target.value();
+    let provider = &pool.providers()[0];
+    assert!(provider.target.reasoning_translation.is_none());
+}
+
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_token_budget_multi_write_survives_provider_sync(pool: sqlx::PgPool) {
+    let endpoint_config = serde_json::json!({
+        "chat_completions": {
+            "unsupported_efforts": ["none", "minimal", "low", "medium", "xhigh", "max"],
+            "writes": [
+                {"target_path": "/reasoning_effort", "values": {"high": "high"}},
+                {"target_path": "/thinking_token_budget", "values": {"high": 8192}}
+            ]
+        }
+    });
+    sqlx::query("UPDATE inference_endpoints SET reasoning_translation = $1 WHERE id = '30000000-0000-0000-0000-000000000002'")
+        .bind(endpoint_config)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+    let target = targets.targets.get("regular-private").unwrap();
+    let pool = target.value();
+    let provider = &pool.providers()[0];
+    let writes = &provider
+        .target
+        .reasoning_translation
+        .as_ref()
+        .unwrap()
+        .chat_completions
+        .as_ref()
+        .unwrap()
+        .writes;
+    assert_eq!(writes.len(), 2);
+    assert_eq!(writes[0].target_path, "/reasoning_effort");
+    assert_eq!(writes[1].target_path, "/thinking_token_budget");
+    assert_eq!(
+        writes[1].values[&onwards::reasoning::ReasoningEffort::High],
+        serde_json::json!(8192)
+    );
+}
+
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_composite_components_keep_distinct_effective_reasoning_translations(pool: sqlx::PgPool) {
+    let endpoint_a = serde_json::json!({
+        "chat_completions": {
+            "unsupported_efforts": ["minimal", "xhigh", "max"],
+            "writes": [{
+                "target_path": "/chat_template_kwargs/thinking",
+                "values": {"none": false, "low": true, "medium": true, "high": true}
+            }]
+        }
+    });
+    let endpoint_b = serde_json::json!({
+        "chat_completions": {
+            "unsupported_efforts": [],
+            "writes": [{
+                "target_path": "/reasoning_effort",
+                "values": {
+                    "none": "none", "minimal": "minimal", "low": "low", "medium": "medium",
+                    "high": "high", "xhigh": "xhigh", "max": "max"
+                }
+            }]
+        }
+    });
+    sqlx::query("UPDATE inference_endpoints SET reasoning_translation = CASE id WHEN '30000000-0000-0000-0000-000000000001' THEN $1::jsonb ELSE $2::jsonb END WHERE id IN ('30000000-0000-0000-0000-000000000001', '30000000-0000-0000-0000-000000000002')")
+        .bind(endpoint_a)
+        .bind(endpoint_b)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let component_b_override = serde_json::json!({
+        "chat_completions": {
+            "mode": "override",
+            "translation": {
+                "unsupported_efforts": ["minimal", "xhigh", "max"],
+                "writes": [{
+                    "target_path": "/thinking/type",
+                    "values": {"none": "disabled", "low": "enabled", "medium": "enabled", "high": "enabled"}
+                }]
+            }
+        }
+    });
+    sqlx::query("UPDATE deployed_models SET reasoning_translation_overrides = $1 WHERE alias = 'component-b'")
+        .bind(component_b_override)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+    let target = targets.targets.get("composite-priority").unwrap();
+    let pool = target.value();
+    let providers = pool.providers();
+    let paths = providers
+        .iter()
+        .map(|provider| {
+            let path = provider
+                .target
+                .reasoning_translation
+                .as_ref()
+                .unwrap()
+                .chat_completions
+                .as_ref()
+                .unwrap()
+                .writes[0]
+                .target_path
+                .as_str();
+            (provider.target.onwards_model.as_deref().unwrap(), path)
+        })
+        .collect::<std::collections::HashMap<_, _>>();
+
+    assert_eq!(paths["component-a-model"], "/chat_template_kwargs/thinking");
+    assert_eq!(paths["component-b-model"], "/thinking/type");
+}
+
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_cache_shape_zero_data_retention_label_reflects_owner(pool: sqlx::PgPool) {
+    // User A opts into zero data retention; User B does not. The onwards sync
+    // must surface the owning user's flag as a per-key "zdr" label so onwards
+    // can act on it later. The label is always emitted ("true"/"false").
+    sqlx::query!("UPDATE users SET zero_data_retention = true WHERE id = '00000000-0000-0000-0000-0000000000a1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+
+    let key_a_labels = targets.key_labels.get(KEY_A_SECRET).expect("user A's key should carry labels");
+    assert_eq!(
+        key_a_labels.get("zdr"),
+        Some(&"true".to_string()),
+        "ZDR-enabled owner's key must be labelled true"
+    );
+    assert_eq!(key_a_labels.get("purpose"), Some(&"realtime".to_string()));
+
+    let key_b_labels = targets.key_labels.get(KEY_B_SECRET).expect("user B's key should carry labels");
+    assert_eq!(
+        key_b_labels.get("zdr"),
+        Some(&"false".to_string()),
+        "non-ZDR owner's key must still carry an explicit false label"
+    );
+}
+
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_tariff_metered", "cache_balance_user_a_positive")))]
 async fn test_cache_shape_metered_model_requires_positive_balance(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let metered = targets.targets.get("metered-public").expect("metered-public should exist");
     let metered_pool = metered.value();
 
@@ -182,11 +568,132 @@ async fn test_cache_shape_metered_model_requires_positive_balance(pool: sqlx::Pg
     assert!(!pool_has_key(metered_pool, KEY_BATCH_SECRET));
 }
 
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_tariff_metered", "cache_balance_user_a_positive")))]
+async fn test_balance_change_toggles_paid_access_on_reload(pool: sqlx::PgPool) {
+    let user_a: uuid::Uuid = "00000000-0000-0000-0000-0000000000a1".parse().unwrap();
+    let tiers = RateLimitTiersConfig::default();
+
+    // Baseline: user A has positive balance, so their key is in the metered pool.
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+    assert!(pool_has_key(targets.targets.get("metered-public").unwrap().value(), KEY_A_SECRET));
+
+    // Deplete user A in the read model, as a usage fold would; the next
+    // (crossing-triggered) reload drops their key from paid pools only.
+    sqlx::query("UPDATE user_balance_checkpoints SET balance = -1 WHERE user_id = $1")
+        .bind(user_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+    assert!(
+        !pool_has_key(targets.targets.get("metered-public").unwrap().value(), KEY_A_SECRET),
+        "depleted user must lose paid-model access"
+    );
+    assert!(
+        pool_has_key(targets.targets.get("regular-public").unwrap().value(), KEY_A_SECRET),
+        "free-model access survives depletion"
+    );
+    assert!(
+        pool_has_key(targets.targets.get("composite-priority").unwrap().value(), KEY_A_SECRET),
+        "free composite access survives depletion"
+    );
+
+    // Restore the balance: paid access returns on the next reload.
+    sqlx::query("UPDATE user_balance_checkpoints SET balance = 50 WHERE user_id = $1")
+        .bind(user_a)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+    assert!(
+        pool_has_key(targets.targets.get("metered-public").unwrap().value(), KEY_A_SECRET),
+        "restored user regains paid-model access"
+    );
+}
+
+/// Spending-cap gate: an exhausted scope loses paid-model access as a unit
+/// (capped root AND its hidden batch child), free models stay usable, one-off
+/// caps never self-heal, and a windowed cap readmits at the calendar boundary
+/// with no fold or traffic required (the lazy-readmission path the fallback
+/// sync provides).
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_tariff_metered", "cache_balance_user_a_positive")))]
+async fn test_spend_cap_toggles_scope_access_on_reload(pool: sqlx::PgPool) {
+    use crate::db::handlers::api_keys::ApiKeys;
+
+    let tiers = RateLimitTiersConfig::default();
+    let key_a_id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM api_keys WHERE secret = $1")
+        .bind(KEY_A_SECRET)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+    // Cap key A (one-off, $10) and mint its cap-scope child.
+    sqlx::query("UPDATE api_keys SET spend_limit = 10 WHERE id = $1")
+        .bind(key_a_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let child_secret = {
+        let mut conn = pool.acquire().await.unwrap();
+        let (secret, _) = ApiKeys::new(&mut conn).get_or_create_child_hidden_key(key_a_id).await.unwrap();
+        secret
+    };
+
+    // Under the cap: both scope keys are eligible for the paid pool.
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+    let metered = targets.targets.get("metered-public").unwrap();
+    assert!(pool_has_key(metered.value(), KEY_A_SECRET));
+    assert!(pool_has_key(metered.value(), &child_secret), "child shares the scope's eligibility");
+
+    // Exhaust the scope: window_spend reaches the limit.
+    sqlx::query("INSERT INTO api_key_spend_checkpoints (api_key_id, total_spend, window_spend) VALUES ($1, 10, 10)")
+        .bind(key_a_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+    let metered = targets.targets.get("metered-public").unwrap();
+    assert!(!pool_has_key(metered.value(), KEY_A_SECRET), "exhausted scope loses the paid pool");
+    assert!(!pool_has_key(metered.value(), &child_secret), "the child is yanked with its root");
+    assert!(
+        pool_has_key(targets.targets.get("regular-public").unwrap().value(), KEY_A_SECRET),
+        "free models stay usable on an exhausted scope, like the balance gate"
+    );
+
+    // One-off caps never roll over: an arbitrarily old window stays exhausted.
+    sqlx::query("UPDATE api_key_spend_checkpoints SET window_started_at = now() - interval '40 days' WHERE api_key_id = $1")
+        .bind(key_a_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+    assert!(
+        !pool_has_key(targets.targets.get("metered-public").unwrap().value(), KEY_A_SECRET),
+        "one-off cap must not self-heal"
+    );
+
+    // Windowed cap: the same stale window is no longer current, so the next
+    // reload readmits the whole scope — no fold, no traffic, no reset job.
+    sqlx::query("UPDATE api_keys SET spend_limit_interval = 'daily' WHERE id = $1")
+        .bind(key_a_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+    let metered = targets.targets.get("metered-public").unwrap();
+    assert!(pool_has_key(metered.value(), KEY_A_SECRET), "rolled window readmits the root");
+    assert!(pool_has_key(metered.value(), &child_secret), "rolled window readmits the child");
+}
+
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
 async fn test_cache_shape_batch_escalation_access_for_private_alias(pool: sqlx::PgPool) {
     let alias = "escalation-private".to_string();
 
-    let without_escalation = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let without_escalation = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let pool_without = without_escalation.targets.get(&alias).expect("target should exist");
     assert_eq!(
         pool_keys_len(pool_without.value()),
@@ -196,7 +703,9 @@ async fn test_cache_shape_batch_escalation_access_for_private_alias(pool: sqlx::
     assert!(pool_has_key(pool_without.value(), SYSTEM_KEY_SECRET));
     assert!(!pool_has_key(pool_without.value(), KEY_BATCH_SECRET));
 
-    let with_escalation = super::load_targets_from_db(&pool, &[alias.clone()], false).await.unwrap();
+    let with_escalation = super::load_targets_from_db(&pool, std::slice::from_ref(&alias), false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let pool_with = with_escalation.targets.get(&alias).expect("target should exist");
     assert_eq!(pool_keys_len(pool_with.value()), 2, "with escalation batch key should be added");
     assert!(pool_has_key(pool_with.value(), SYSTEM_KEY_SECRET));
@@ -205,7 +714,9 @@ async fn test_cache_shape_batch_escalation_access_for_private_alias(pool: sqlx::
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
 async fn test_cache_shape_composite_pool_strategy_and_fallback(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let composite = targets.targets.get("composite-priority").expect("composite-priority should exist");
     let composite_pool = composite.value();
 
@@ -214,18 +725,27 @@ async fn test_cache_shape_composite_pool_strategy_and_fallback(pool: sqlx::PgPoo
     assert!(composite_pool.fallback_enabled());
     assert!(!composite_pool.should_fallback_on_rate_limit());
     assert!(composite_pool.should_fallback_on_status(429));
+    assert!(!composite_pool.should_fallback_on_status(499));
     assert!(composite_pool.should_fallback_on_status(503));
     assert!(!composite_pool.should_fallback_on_status(500));
 
-    // Current behavior: composite models require positive balance for non-system keys.
-    // With this fixture (no credits), only the system key is included.
+    let fallback = composite_pool.fallback().expect("fallback should be set");
+    assert_eq!(
+        fallback.on_status,
+        vec![429, 503],
+        "explicit stored statuses must remain authoritative"
+    );
+
+    // Composite model has no tariff in this fixture, so it's free.
+    // Free models allow group-authorized keys regardless of balance.
+    // User A is in group cache-private-a which has access to this composite.
     assert_eq!(
         pool_keys_len(composite_pool),
-        1,
-        "composite access currently requires positive balance"
+        2,
+        "free composite should include system key and group-authorized keys"
     );
     assert!(pool_has_key(composite_pool, SYSTEM_KEY_SECRET));
-    assert!(!pool_has_key(composite_pool, KEY_A_SECRET));
+    assert!(pool_has_key(composite_pool, KEY_A_SECRET));
     assert!(!pool_has_key(composite_pool, KEY_B_SECRET));
     assert!(!pool_has_key(composite_pool, KEY_BATCH_SECRET));
 
@@ -236,24 +756,88 @@ async fn test_cache_shape_composite_pool_strategy_and_fallback(pool: sqlx::PgPoo
     assert_eq!(providers[1].weight, 70);
     assert!(providers[0].target.sanitize_response);
     assert!(providers[1].target.sanitize_response);
+
+    // Default migration state: no backoff configured. The fallback config
+    // surfaces to onwards with `backoff: None`, which preserves the legacy
+    // zero-delay retry behavior for composites that haven't opted in.
+    assert!(fallback.backoff.is_none(), "backoff should default to None");
+    assert!(fallback.max_total_backoff_ms.is_none());
+}
+
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_cache_shape_null_composite_uses_application_fallback_status_default(pool: sqlx::PgPool) {
+    sqlx::query("UPDATE deployed_models SET fallback_on_status = NULL WHERE alias = 'composite-priority'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+    let composite = targets.targets.get("composite-priority").expect("composite-priority should exist");
+    let fallback = composite.value().fallback().expect("fallback should be set");
+
+    assert_eq!(fallback.on_status, vec![429, 499, 500, 502, 503, 504]);
+}
+
+/// When an admin sets the per-model backoff knobs on a composite, the values
+/// round-trip from the deployed_models row through the sync layer into the
+/// in-memory `onwards::FallbackConfig.backoff`. The migration's DB CHECK
+/// constraints reject silly values, so the conversion can trust them.
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_cache_shape_composite_backoff_round_trips(pool: sqlx::PgPool) {
+    sqlx::query!(
+        r#"
+        UPDATE deployed_models
+           SET backoff_enabled = TRUE,
+               backoff_initial_ms = 250,
+               backoff_max_ms = 4000,
+               backoff_factor = 3.0,
+               backoff_jitter = 'none',
+               backoff_max_total_ms = 6000
+         WHERE alias = 'composite-priority'
+        "#
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
+    let composite = targets.targets.get("composite-priority").expect("composite-priority should exist");
+    let fallback = composite.value().fallback().expect("fallback should be present");
+
+    let backoff = fallback.backoff.as_ref().expect("backoff should be Some");
+    assert_eq!(backoff.initial_ms, 250);
+    assert_eq!(backoff.max_ms, 4_000);
+    assert!((backoff.factor - 3.0).abs() < f64::EPSILON);
+    assert_eq!(backoff.jitter, onwards::target::JitterStrategy::None);
+    assert_eq!(fallback.max_total_backoff_ms, Some(6_000));
 }
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_balance_batch_owner_positive")))]
 async fn test_cache_shape_composite_batch_escalation_access(pool: sqlx::PgPool) {
     let alias = "composite-priority".to_string();
 
-    let without_escalation = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let without_escalation = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let pool_without = without_escalation.targets.get(&alias).expect("target should exist");
     assert!(!pool_has_key(pool_without.value(), KEY_BATCH_SECRET));
 
-    let with_escalation = super::load_targets_from_db(&pool, &[alias], false).await.unwrap();
+    let with_escalation = super::load_targets_from_db(&pool, &[alias], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let pool_with = with_escalation.targets.get("composite-priority").expect("target should exist");
     assert!(pool_has_key(pool_with.value(), KEY_BATCH_SECRET));
 }
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_components_all_disabled")))]
 async fn test_cache_shape_composite_with_all_components_disabled(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let pool_entry = targets
         .targets
         .get("composite-priority")
@@ -266,7 +850,9 @@ async fn test_cache_shape_composite_with_all_components_disabled(pool: sqlx::PgP
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_regular_public_extra_group_assignment")))]
 async fn test_cache_shape_duplicate_access_paths_do_not_duplicate_keys(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let public = targets.targets.get("regular-public").expect("regular-public should exist");
     assert_eq!(
         pool_keys_len(public.value()),
@@ -277,16 +863,22 @@ async fn test_cache_shape_duplicate_access_paths_do_not_duplicate_keys(pool: sql
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
 async fn test_cache_shape_strict_mode_flag_propagates(pool: sqlx::PgPool) {
-    let strict_targets = super::load_targets_from_db(&pool, &[], true).await.unwrap();
+    let strict_targets = super::load_targets_from_db(&pool, &[], true, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     assert!(strict_targets.strict_mode, "strict_mode=true should propagate to Targets");
 
-    let lax_targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let lax_targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     assert!(!lax_targets.strict_mode, "strict_mode=false should propagate to Targets");
 }
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_user_b_in_private_group")))]
 async fn test_cache_shape_overlapping_group_memberships_expand_access(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let private = targets.targets.get("regular-private").expect("regular-private should exist");
     let private_pool = private.value();
 
@@ -302,7 +894,9 @@ async fn test_cache_shape_overlapping_group_memberships_expand_access(pool: sqlx
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_delete_regular_public")))]
 async fn test_cache_shape_deleted_regular_model_is_excluded(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     assert!(
         targets.targets.get("regular-public").is_none(),
         "deleted regular model should be excluded from cache"
@@ -311,7 +905,9 @@ async fn test_cache_shape_deleted_regular_model_is_excluded(pool: sqlx::PgPool) 
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_delete_component_a_model")))]
 async fn test_cache_shape_deleted_component_model_is_excluded_from_composite(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let composite = targets.targets.get("composite-priority").expect("composite-priority should exist");
     let providers = composite.value().providers();
     assert_eq!(
@@ -324,7 +920,9 @@ async fn test_cache_shape_deleted_component_model_is_excluded_from_composite(poo
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_traffic_routing_rules")))]
 async fn test_cache_shape_regular_model_routing_rules(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let regular_private = targets.targets.get("regular-private").expect("regular-private should exist");
     let rules = regular_private.value().routing_rules();
 
@@ -342,7 +940,9 @@ async fn test_cache_shape_regular_model_routing_rules(pool: sqlx::PgPool) {
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base", "cache_traffic_routing_rules")))]
 async fn test_cache_shape_composite_model_routing_rules(pool: sqlx::PgPool) {
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let composite = targets.targets.get("composite-priority").expect("composite-priority should exist");
     let rules = composite.value().routing_rules();
 
@@ -370,27 +970,136 @@ async fn test_known_issue_composite_invalid_component_endpoint_should_be_skipped
     // - Regular-model path uses Url::parse(...).expect(...), which panics on invalid DB URL.
     // - Because endpoints are shared across deployments in this fixture, regular loading panics
     //   before we can assert composite skip behavior.
-    let _ = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+    let _ = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
 }
 
 #[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
-#[ignore = "Known issue: composite key visibility lacks the unmetered-model bypass used by regular models"]
-async fn test_known_issue_composite_unmetered_access_should_match_regular_model_policy(pool: sqlx::PgPool) {
-    // Expected behavior:
-    // - For unmetered aliases (no active non-zero tariff), group-authorized keys are allowed
-    //   even when user balance is non-positive.
-    // - Composite and regular aliases follow the same key visibility policy.
-    //
-    // Bug outline:
-    // - Regular-model query includes an "unmetered bypass" for non-positive balances.
-    // - Composite query currently requires positive balance for non-system users.
-    // - This creates policy mismatch: keys visible for regular aliases may be hidden for composites.
-    let targets = super::load_targets_from_db(&pool, &[], false).await.unwrap();
+async fn test_composite_unmetered_access_matches_regular_model_policy(pool: sqlx::PgPool) {
+    // For unmetered aliases (no active non-zero tariff), group-authorized keys are allowed
+    // even when user balance is non-positive. Composite and regular aliases follow the same
+    // key visibility policy.
+    let targets = super::load_targets_from_db(&pool, &[], false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
     let composite = targets.targets.get("composite-priority").expect("composite-priority should exist");
     let composite_pool = composite.value();
 
     assert!(pool_has_key(composite_pool, SYSTEM_KEY_SECRET));
     assert!(pool_has_key(composite_pool, KEY_A_SECRET));
+}
+
+/// End-to-end check that the verified/unverified tier reaches the onwards
+/// limiter for a real key loaded from the DB. Exercises the full path: the
+/// `JOIN users` that fetches `verified`, `resolve_key_rate_limit`, and
+/// `Targets::from_config` building the governor limiter. We assert behaviour
+/// (burst enforcement) rather than the configured numbers because governor
+/// does not expose the quota once built.
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_unverified_key_gets_tier_limiter_verified_key_does_not(pool: sqlx::PgPool) {
+    use crate::config::RateLimitTierConfig;
+
+    // User A (KEY_A_SECRET) starts unverified (column default) and owns a key
+    // with no per-key override, with access to the unmetered `regular-private`
+    // model. Configure an unverified tier and leave the verified tier unset.
+    let tiers = RateLimitTiersConfig {
+        verified: None,
+        unverified: Some(RateLimitTierConfig {
+            requests_per_second: 1.0,
+            burst_size: Some(3),
+        }),
+    };
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+
+    // The unverified user's key has a limiter, and it enforces burst = 3:
+    // three immediate checks pass, the fourth is throttled. All four run
+    // back-to-back so no replenishment happens between them.
+    {
+        let limiter = targets
+            .key_rate_limiters
+            .get(KEY_A_SECRET)
+            .expect("unverified user's key should have a rate limiter");
+        assert!(limiter.check().is_ok(), "1st request within burst");
+        assert!(limiter.check().is_ok(), "2nd request within burst");
+        assert!(limiter.check().is_ok(), "3rd request within burst");
+        assert!(limiter.check().is_err(), "4th request exceeds burst of 3");
+    }
+
+    // Flip the user to verified. With the verified tier unset, the key should
+    // now have no limiter at all (unlimited).
+    sqlx::query!("UPDATE users SET verified = true WHERE id = '00000000-0000-0000-0000-0000000000a1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+    assert!(
+        targets.key_rate_limiters.get(KEY_A_SECRET).is_none(),
+        "verified user with an unset verified tier should have no limiter"
+    );
+}
+
+/// The system key (nil UUID) carries internal traffic (DB probes, deployment
+/// access) and must never be subject to a tier limit, even when both tiers are
+/// configured restrictively.
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_system_key_is_immune_to_rate_limit_tiers(pool: sqlx::PgPool) {
+    use crate::config::RateLimitTierConfig;
+
+    let restrictive = RateLimitTierConfig {
+        requests_per_second: 1.0,
+        burst_size: Some(1),
+    };
+    let tiers = RateLimitTiersConfig {
+        verified: Some(restrictive),
+        unverified: Some(restrictive),
+    };
+
+    let targets = super::load_targets_from_db(&pool, &[], false, &tiers).await.unwrap();
+
+    assert!(
+        targets.key_rate_limiters.get(SYSTEM_KEY_SECRET).is_none(),
+        "system key must never receive a tier rate limiter"
+    );
+}
+
+/// Endpoint defaults are consumed directly by the Onwards provider cache, so
+/// changing one must wake the listener even when no deployment row changes.
+#[sqlx::test(fixtures(path = "fixtures", scripts("cache_base")))]
+async fn test_endpoint_reasoning_update_notifies_onwards_config_listener(pool: sqlx::PgPool) {
+    use crate::config::ONWARDS_CONFIG_CHANGED_CHANNEL;
+    use sqlx::postgres::PgListener;
+
+    let mut listener = PgListener::connect_with(&pool).await.unwrap();
+    listener.listen(ONWARDS_CONFIG_CHANGED_CHANNEL).await.unwrap();
+
+    let endpoint_id = uuid::Uuid::parse_str("30000000-0000-0000-0000-000000000002").unwrap();
+    let reasoning_translation = serde_json::json!({
+        "chat_completions": {
+            "unsupported_efforts": ["minimal", "xhigh", "max"],
+            "writes": [{
+                "target_path": "/chat_template_kwargs/thinking",
+                "values": {"none": false, "low": true, "medium": true, "high": true}
+            }]
+        }
+    });
+    let result = sqlx::query("UPDATE inference_endpoints SET reasoning_translation = $1 WHERE id = $2")
+        .bind(reasoning_translation)
+        .bind(endpoint_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(result.rows_affected(), 1);
+
+    let notification = timeout(Duration::from_secs(1), listener.recv())
+        .await
+        .expect("endpoint reasoning update should notify Onwards")
+        .unwrap();
+    assert_eq!(notification.channel(), ONWARDS_CONFIG_CHANGED_CHANNEL);
+    let (table, _) = parse_notify_payload(notification.payload()).expect("timestamped notify payload");
+    assert_eq!(table, "inference_endpoints");
 }
 
 /// Test that tariff changes trigger onwards config reload via Postgres NOTIFY
@@ -424,6 +1133,7 @@ async fn test_onwards_config_reloads_on_tariff_change(pool: sqlx::PgPool) {
             model_filter: None,
             auth_header_name: Some("Authorization".to_string()),
             auth_header_prefix: Some("Bearer ".to_string()),
+            reasoning_translation: None,
         })
         .await
         .unwrap();
@@ -437,6 +1147,7 @@ async fn test_onwards_config_reloads_on_tariff_change(pool: sqlx::PgPool) {
             created_by: test_user.id,
             model_name: "test-model".to_string(),
             alias: "test-alias".to_string(),
+            display_name: None,
             description: None,
             model_type: None,
             capabilities: None,
@@ -455,9 +1166,16 @@ async fn test_onwards_config_reloads_on_tariff_change(pool: sqlx::PgPool) {
             fallback_on_status: None,
             fallback_with_replacement: None,
             fallback_max_attempts: None,
+            backoff_enabled: false,
+            backoff_initial_ms: 100,
+            backoff_max_ms: 5_000,
+            backoff_factor: 2.0,
+            backoff_jitter: "full".to_string(),
+            backoff_max_total_ms: None,
             sanitize_responses: true,
             trusted: false,
             open_responses_adapter: true,
+            reasoning_translation_overrides: None,
             allowed_batch_completion_windows: None,
             metadata: None,
         })
@@ -498,6 +1216,100 @@ async fn test_onwards_config_reloads_on_tariff_change(pool: sqlx::PgPool) {
     assert!(
         notification.payload().contains("model_tariffs"),
         "Notification should reference model_tariffs table"
+    );
+}
+
+/// Regression test for the api_keys NOTIFY storm.
+///
+/// `get_or_create_hidden_key` runs `INSERT ... ON CONFLICT DO NOTHING` ~15k+
+/// times/day. On the common "key already exists" path it changes nothing, so it
+/// must NOT trigger a full onwards config reload. The statement-level NOTIFY
+/// triggers use transition tables and notify only when rows were actually
+/// inserted/deleted or an auth-relevant column changed, so a no-op upsert
+/// (empty NEW transition table) stays silent.
+///
+/// Covers: no-op upsert (silent), real insert (notify), metadata-only update
+/// (silent), auth-relevant update (notify).
+#[sqlx::test]
+async fn test_api_keys_noop_upsert_does_not_trigger_notify(pool: sqlx::PgPool) {
+    use sqlx::postgres::PgListener;
+
+    use crate::Role;
+    use crate::db::handlers::api_keys::ApiKeys;
+    use crate::db::models::api_keys::ApiKeyPurpose;
+
+    let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+
+    let mut listener = PgListener::connect_with(&pool).await.unwrap();
+    listener.listen("auth_config_changed").await.unwrap();
+
+    // First call actually inserts the hidden key -> must notify.
+    let key_id = {
+        let mut tx = pool.begin().await.unwrap();
+        let mut repo = ApiKeys::new(&mut tx);
+        let (_secret, id) = repo
+            .get_or_create_hidden_key_with_id(user.id, ApiKeyPurpose::Realtime, user.id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    };
+    let first = timeout(Duration::from_secs(2), listener.recv())
+        .await
+        .expect("first get_or_create_hidden_key (real insert) should notify")
+        .expect("failed to receive notification");
+    assert!(
+        first.payload().contains("api_keys"),
+        "insert notification should reference api_keys, got: {}",
+        first.payload()
+    );
+
+    // Drain anything still pending from the first insert. Loop only while an actual
+    // notification is received -- `.is_ok()` would also be true for Ok(None) (no
+    // notification / closed connection) and could spin.
+    while let Ok(Ok(Some(_))) = timeout(Duration::from_millis(50), listener.try_recv()).await {}
+
+    // Second call hits ON CONFLICT DO NOTHING (0 rows written) -> must NOT notify.
+    {
+        let mut tx = pool.begin().await.unwrap();
+        let mut repo = ApiKeys::new(&mut tx);
+        repo.get_or_create_hidden_key(user.id, ApiKeyPurpose::Realtime, user.id)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    match timeout(Duration::from_millis(750), listener.recv()).await {
+        Err(_) => {} // timed out waiting for a notification -> correct: no-op did not notify
+        Ok(Ok(n)) => panic!("no-op upsert must NOT trigger a config-change notification, got: {}", n.payload()),
+        Ok(Err(e)) => panic!("listener error: {e}"),
+    }
+
+    // Metadata-only UPDATE (name) is not consumed by onwards -> must NOT notify.
+    sqlx::query("UPDATE api_keys SET name = 'renamed' WHERE id = $1")
+        .bind(key_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    match timeout(Duration::from_millis(500), listener.recv()).await {
+        Err(_) => {} // correct: metadata-only update did not notify
+        Ok(Ok(n)) => panic!("metadata-only update must NOT notify, got: {}", n.payload()),
+        Ok(Err(e)) => panic!("listener error: {e}"),
+    }
+
+    // Auth-relevant UPDATE (requests_per_second) -> must notify.
+    sqlx::query("UPDATE api_keys SET requests_per_second = 5 WHERE id = $1")
+        .bind(key_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let updated = timeout(Duration::from_secs(2), listener.recv())
+        .await
+        .expect("auth-relevant update should notify")
+        .expect("failed to receive notification");
+    assert!(
+        updated.payload().contains("api_keys"),
+        "update notification should reference api_keys, got: {}",
+        updated.payload()
     );
 }
 
@@ -544,6 +1356,7 @@ async fn test_batch_api_key_access_to_composite_escalation_target(pool: sqlx::Pg
             model_filter: None,
             auth_header_name: Some("Authorization".to_string()),
             auth_header_prefix: Some("Bearer ".to_string()),
+            reasoning_translation: None,
         })
         .await
         .unwrap();
@@ -557,6 +1370,7 @@ async fn test_batch_api_key_access_to_composite_escalation_target(pool: sqlx::Pg
             created_by: test_user.id,
             model_name: "gpt-4".to_string(),
             alias: "gpt-4-component".to_string(),
+            display_name: None,
             description: None,
             model_type: None,
             capabilities: None,
@@ -574,11 +1388,18 @@ async fn test_batch_api_key_access_to_composite_escalation_target(pool: sqlx::Pg
             fallback_on_status: None,
             fallback_with_replacement: None,
             fallback_max_attempts: None,
+            backoff_enabled: false,
+            backoff_initial_ms: 100,
+            backoff_max_ms: 5_000,
+            backoff_factor: 2.0,
+            backoff_jitter: "full".to_string(),
+            backoff_max_total_ms: None,
             allowed_batch_completion_windows: None,
             metadata: None,
             sanitize_responses: true,
             trusted: false,
             open_responses_adapter: true,
+            reasoning_translation_overrides: None,
         })
         .await
         .unwrap();
@@ -593,6 +1414,7 @@ async fn test_batch_api_key_access_to_composite_escalation_target(pool: sqlx::Pg
             created_by: test_user.id,
             model_name: "composite-model".to_string(),
             alias: composite_alias.clone(),
+            display_name: None,
             description: Some("Composite escalation target".to_string()),
             model_type: None,
             capabilities: None,
@@ -607,14 +1429,21 @@ async fn test_batch_api_key_access_to_composite_escalation_target(pool: sqlx::Pg
             lb_strategy: Some(LoadBalancingStrategy::WeightedRandom),
             fallback_enabled: Some(true),
             fallback_on_rate_limit: Some(true),
-            fallback_on_status: Some(vec![429, 500, 502, 503, 504]),
+            fallback_on_status: Some(vec![429, 499, 500, 502, 503, 504]),
             fallback_with_replacement: None,
             allowed_batch_completion_windows: None,
             fallback_max_attempts: None,
+            backoff_enabled: false,
+            backoff_initial_ms: 100,
+            backoff_max_ms: 5_000,
+            backoff_factor: 2.0,
+            backoff_jitter: "full".to_string(),
+            backoff_max_total_ms: None,
             metadata: None,
             sanitize_responses: true,
             trusted: false,
             open_responses_adapter: true,
+            reasoning_translation_overrides: None,
         })
         .await
         .unwrap();
@@ -645,6 +1474,8 @@ async fn test_batch_api_key_access_to_composite_escalation_target(pool: sqlx::Pg
             requests_per_second: None,
             burst_size: None,
             created_by: test_user.id,
+            spend_limit: None,
+            spend_limit_interval: None,
         })
         .await
         .unwrap();
@@ -652,7 +1483,9 @@ async fn test_batch_api_key_access_to_composite_escalation_target(pool: sqlx::Pg
 
     // Load targets with composite alias in escalation_models
     let escalation_models = vec![composite_alias.clone()];
-    let targets = super::load_targets_from_db(&pool, &escalation_models, false).await.unwrap();
+    let targets = super::load_targets_from_db(&pool, &escalation_models, false, &RateLimitTiersConfig::default())
+        .await
+        .unwrap();
 
     // Find the composite model in targets (DashMap)
     let composite_target = targets.targets.get(&composite_alias).expect("Composite model should be in targets");
@@ -815,4 +1648,62 @@ async fn test_fallback_sync_triggers_without_notifications(pool: sqlx::PgPool) {
     // Cleanup
     shutdown_token.cancel();
     let _ = timeout(Duration::from_secs(1), sync_handle).await;
+}
+
+#[cfg(test)]
+mod resolve_key_rate_limit_tests {
+    use super::*;
+    use crate::config::RateLimitTierConfig;
+    use std::num::NonZeroU32;
+
+    fn tiers(verified: Option<(f32, Option<i32>)>, unverified: Option<(f32, Option<i32>)>) -> RateLimitTiersConfig {
+        let make = |t: (f32, Option<i32>)| RateLimitTierConfig {
+            requests_per_second: t.0,
+            burst_size: t.1,
+        };
+        RateLimitTiersConfig {
+            verified: verified.map(make),
+            unverified: unverified.map(make),
+        }
+    }
+
+    #[test]
+    fn per_key_override_beats_tier() {
+        let t = tiers(Some((1.0, None)), Some((2.0, None)));
+        let rl = super::super::resolve_key_rate_limit(Some(10.0), Some(20), true, &t).unwrap();
+        assert_eq!(rl.requests_per_second, NonZeroU32::new(10).unwrap());
+        assert_eq!(rl.burst_size, Some(NonZeroU32::new(20).unwrap()));
+    }
+
+    #[test]
+    fn unverified_user_with_no_override_gets_unverified_tier() {
+        let t = tiers(Some((100.0, None)), Some((5.0, Some(10))));
+        let rl = super::super::resolve_key_rate_limit(None, None, false, &t).unwrap();
+        assert_eq!(rl.requests_per_second, NonZeroU32::new(5).unwrap());
+        assert_eq!(rl.burst_size, Some(NonZeroU32::new(10).unwrap()));
+    }
+
+    #[test]
+    fn verified_user_with_no_override_gets_verified_tier() {
+        let t = tiers(Some((100.0, None)), Some((5.0, None)));
+        let rl = super::super::resolve_key_rate_limit(None, None, true, &t).unwrap();
+        assert_eq!(rl.requests_per_second, NonZeroU32::new(100).unwrap());
+    }
+
+    #[test]
+    fn no_tier_configured_and_no_override_means_no_limit() {
+        let t = tiers(None, None);
+        assert!(super::super::resolve_key_rate_limit(None, None, false, &t).is_none());
+        assert!(super::super::resolve_key_rate_limit(None, None, true, &t).is_none());
+    }
+
+    #[test]
+    fn only_one_tier_configured_other_tier_unrestricted() {
+        let t = tiers(None, Some((5.0, None)));
+        // Verified user falls through to None because verified tier is unset.
+        assert!(super::super::resolve_key_rate_limit(None, None, true, &t).is_none());
+        // Unverified user gets the configured tier.
+        let rl = super::super::resolve_key_rate_limit(None, None, false, &t).unwrap();
+        assert_eq!(rl.requests_per_second, NonZeroU32::new(5).unwrap());
+    }
 }

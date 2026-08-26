@@ -5,11 +5,14 @@
 //! Only `user_organizations`-specific logic (membership CRUD) and org-specific mutations
 //! (create/update/delete with different column sets or safety guards) live here.
 
+use crate::api::models::users::Role;
 use crate::db::{
     errors::{DbError, Result},
     handlers::users::{UserFilter, Users},
     models::{
-        organizations::{OrganizationCreateDBRequest, OrganizationMemberDBResponse, OrganizationUpdateDBRequest},
+        organizations::{
+            OrganizationCreateDBRequest, OrganizationMemberDBResponse, OrganizationUpdateDBRequest, PendingOrgEmailChangeDBResponse,
+        },
         users::UserDBResponse,
     },
 };
@@ -88,11 +91,150 @@ impl<'c> Organizations<'c> {
         Self { db }
     }
 
-    /// Create a new organization. The creator is automatically added as owner.
-    #[instrument(skip(self, request), fields(name = %request.name), err)]
-    pub async fn create(&mut self, request: &OrganizationCreateDBRequest) -> Result<UserDBResponse> {
-        use crate::api::models::users::Role;
+    /// Returns `true` if a non-deleted organization with the given ID exists.
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&id)), err)]
+    pub async fn exists(&mut self, id: UserId) -> Result<bool> {
+        let exists = sqlx::query_scalar!(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND user_type = 'organization' AND is_deleted = false) as \"exists!\"",
+            id
+        )
+        .fetch_one(&mut *self.db)
+        .await?;
+        Ok(exists)
+    }
 
+    /// Find an organization by its domain (stored as username).
+    /// Returns `None` if no active (non-deleted) organization exists with that domain.
+    #[instrument(skip(self), fields(domain = %domain), err)]
+    /// The organization a join request for `domain` should go to.
+    ///
+    /// Organization usernames are `{domain}~{suffix}`, so one company can hold
+    /// several workspaces - prod and dev being the obvious pair - while
+    /// `users.username` stays unique. The bare `username = $1` arm matches
+    /// organizations created before the suffix existed, whose username is the
+    /// domain alone.
+    ///
+    /// `~` is the separator precisely because it can't occur in a domain, so
+    /// the prefix match is exact: "acme.com" cannot match an organization for
+    /// "acme.com.au", which a plain `LIKE 'acme.com%'` would have done and
+    /// routed a join request to the wrong company.
+    ///
+    /// Several may match; the oldest surviving one wins. That's the workspace a
+    /// colleague signing up is most likely to mean, and it stays stable as
+    /// later ones come and go.
+    pub async fn find_by_domain(&mut self, domain: &str) -> Result<Option<UserDBResponse>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT id, username, email, display_name, avatar_url, auth_source, created_at, updated_at,
+                   is_admin, password_hash, external_user_id, payment_provider_id,
+                   is_deleted, is_internal, batch_notifications_enabled, first_batch_email_sent,
+                   low_balance_notification_sent, low_balance_threshold,
+                   auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit, user_type, verified, invoicing_enabled, zero_data_retention
+            FROM users
+            WHERE (username = $1 OR username LIKE $1 || '~%')
+              AND user_type = 'organization'
+              -- A soft-deleted workspace must never receive join requests:
+              -- nobody is left to approve them, so the requester would sit on a
+              -- queue no one can see.
+              AND is_deleted = false
+            ORDER BY created_at ASC
+            LIMIT 1
+            "#,
+            domain
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        match row {
+            Some(r) => {
+                let roles = sqlx::query_scalar!(r#"SELECT role as "role!: Role" FROM user_roles WHERE user_id = $1"#, r.id)
+                    .fetch_all(&mut *self.db)
+                    .await?;
+
+                Ok(Some(UserDBResponse {
+                    id: r.id,
+                    username: r.username,
+                    email: r.email,
+                    display_name: r.display_name,
+                    avatar_url: r.avatar_url,
+                    created_at: r.created_at,
+                    updated_at: r.updated_at,
+                    last_login: None,
+                    auth_source: r.auth_source,
+                    is_admin: r.is_admin,
+                    roles,
+                    password_hash: r.password_hash,
+                    external_user_id: r.external_user_id,
+                    payment_provider_id: r.payment_provider_id,
+                    batch_notifications_enabled: r.batch_notifications_enabled,
+                    first_batch_email_sent: r.first_batch_email_sent,
+                    low_balance_notification_sent: r.low_balance_notification_sent,
+                    low_balance_threshold: r.low_balance_threshold,
+                    auto_topup_amount: r.auto_topup_amount,
+                    auto_topup_threshold: r.auto_topup_threshold,
+                    auto_topup_monthly_limit: r.auto_topup_monthly_limit,
+                    user_type: r.user_type,
+                    verified: r.verified,
+                    invoicing_enabled: r.invoicing_enabled,
+                    zero_data_retention: r.zero_data_retention,
+                }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Whether this organization admits signups from its claimed domain
+    /// automatically, rather than offering them the choice to ask.
+    ///
+    /// Read separately rather than carried on [`UserDBResponse`] deliberately:
+    /// the flag is consulted in exactly two places — the domain match at signup
+    /// and the organization's own settings — so threading it through every
+    /// query that materialises a user row would cost far more than the extra
+    /// statement. Both callers already hold the organization id.
+    ///
+    /// Returns `false` for a row that doesn't exist or isn't an organization,
+    /// which is the safe direction: unknown means "do not admit".
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id)), err)]
+    pub async fn auto_join_enabled(&mut self, org_id: UserId) -> Result<bool> {
+        let enabled = sqlx::query_scalar!(
+            r#"
+            SELECT auto_join_enabled
+            FROM users
+            WHERE id = $1 AND user_type = 'organization' AND is_deleted = false
+            "#,
+            org_id,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        Ok(enabled.unwrap_or(false))
+    }
+
+    /// Turn domain auto-join on or off. Returns false if there is no such
+    /// organization to change.
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id), enabled), err)]
+    pub async fn set_auto_join_enabled(&mut self, org_id: UserId, enabled: bool) -> Result<bool> {
+        let result = sqlx::query!(
+            r#"
+            UPDATE users SET auto_join_enabled = $2, updated_at = NOW()
+            WHERE id = $1 AND user_type = 'organization' AND is_deleted = false
+            "#,
+            org_id,
+            enabled,
+        )
+        .execute(&mut *self.db)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Create a new organization. The creator is automatically added as owner.
+    ///
+    /// `default_roles` specifies which roles to assign to the org user entity.
+    /// These roles determine what API keys scoped to the org can do (e.g. BatchAPIUser
+    /// for file/batch operations). StandardUser is always included.
+    #[instrument(skip(self, request, default_roles), fields(name = %request.name), err)]
+    pub async fn create(&mut self, request: &OrganizationCreateDBRequest, default_roles: &[Role]) -> Result<UserDBResponse> {
         let org_id = Uuid::new_v4();
         let mut tx = self.db.begin().await?;
 
@@ -105,7 +247,7 @@ impl<'c> Organizations<'c> {
                       is_admin, password_hash, external_user_id, payment_provider_id,
                       is_deleted, is_internal, batch_notifications_enabled, first_batch_email_sent,
                       low_balance_notification_sent, low_balance_threshold,
-                      auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit, user_type
+                      auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit, user_type, verified, invoicing_enabled, zero_data_retention
             "#,
             org_id,
             request.name,
@@ -115,6 +257,19 @@ impl<'c> Organizations<'c> {
         )
         .fetch_one(&mut *tx)
         .await?;
+
+        // Assign roles to the org user entity so API keys linked to the org have
+        // the necessary permissions (e.g. BatchAPIUser for file/batch operations).
+        // Ensure StandardUser is always present.
+        let mut org_roles: Vec<Role> = default_roles.to_vec();
+        if !org_roles.iter().any(|r| matches!(r, Role::StandardUser)) {
+            org_roles.push(Role::StandardUser);
+        }
+        for role in &org_roles {
+            sqlx::query!("INSERT INTO user_roles (user_id, role) VALUES ($1, $2)", org_id, role as &Role)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         // Add creator as owner
         sqlx::query!(
@@ -135,9 +290,10 @@ impl<'c> Organizations<'c> {
             avatar_url: row.avatar_url,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            last_login: None,
             auth_source: row.auth_source,
             is_admin: row.is_admin,
-            roles: vec![Role::StandardUser],
+            roles: org_roles,
             password_hash: row.password_hash,
             external_user_id: row.external_user_id,
             payment_provider_id: row.payment_provider_id,
@@ -149,6 +305,9 @@ impl<'c> Organizations<'c> {
             auto_topup_threshold: row.auto_topup_threshold,
             auto_topup_monthly_limit: row.auto_topup_monthly_limit,
             user_type: row.user_type,
+            verified: row.verified,
+            invoicing_enabled: row.invoicing_enabled,
+            zero_data_retention: row.zero_data_retention,
         })
     }
 
@@ -170,30 +329,46 @@ impl<'c> Organizations<'c> {
     /// Update an organization's details
     #[instrument(skip(self, request), fields(org_id = %abbrev_uuid(&id)), err)]
     pub async fn update(&mut self, id: UserId, request: &OrganizationUpdateDBRequest) -> Result<UserDBResponse> {
-        use crate::api::models::users::Role;
-
         let row = sqlx::query!(
             r#"
             UPDATE users SET
                 display_name = COALESCE($2, display_name),
                 avatar_url = COALESCE($3, avatar_url),
                 email = COALESCE($4, email),
+                batch_notifications_enabled = COALESCE($5, batch_notifications_enabled),
+                low_balance_threshold = CASE
+                    WHEN $6::boolean THEN $7
+                    ELSE low_balance_threshold
+                END,
+                low_balance_notification_sent = CASE
+                    WHEN $6::boolean THEN false
+                    ELSE low_balance_notification_sent
+                END,
+                zero_data_retention = COALESCE($8, zero_data_retention),
                 updated_at = NOW()
             WHERE id = $1 AND user_type = 'organization' AND is_deleted = false
             RETURNING id, username, email, display_name, avatar_url, auth_source, created_at, updated_at,
                       is_admin, password_hash, external_user_id, payment_provider_id,
                       batch_notifications_enabled, first_batch_email_sent,
                       low_balance_notification_sent, low_balance_threshold,
-                      auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit, user_type
+                      auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit, user_type, verified, invoicing_enabled, zero_data_retention
             "#,
             id,
             request.display_name,
             request.avatar_url,
             request.email,
+            request.batch_notifications_enabled,
+            request.low_balance_threshold.is_some() as bool,
+            request.low_balance_threshold.flatten(),
+            request.zero_data_retention,
         )
         .fetch_optional(&mut *self.db)
         .await?
         .ok_or(DbError::NotFound)?;
+
+        let roles: Vec<Role> = sqlx::query_scalar!(r#"SELECT role as "role: Role" FROM user_roles WHERE user_id = $1"#, id)
+            .fetch_all(&mut *self.db)
+            .await?;
 
         Ok(UserDBResponse {
             id: row.id,
@@ -203,9 +378,10 @@ impl<'c> Organizations<'c> {
             avatar_url: row.avatar_url,
             created_at: row.created_at,
             updated_at: row.updated_at,
+            last_login: None,
             auth_source: row.auth_source,
             is_admin: row.is_admin,
-            roles: vec![Role::StandardUser],
+            roles,
             password_hash: row.password_hash,
             external_user_id: row.external_user_id,
             payment_provider_id: row.payment_provider_id,
@@ -217,6 +393,9 @@ impl<'c> Organizations<'c> {
             auto_topup_threshold: row.auto_topup_threshold,
             auto_topup_monthly_limit: row.auto_topup_monthly_limit,
             user_type: row.user_type,
+            verified: row.verified,
+            invoicing_enabled: row.invoicing_enabled,
+            zero_data_retention: row.zero_data_retention,
         })
     }
 
@@ -269,6 +448,77 @@ impl<'c> Organizations<'c> {
         Ok(row.into())
     }
 
+    /// Grant or revoke the additive 'manage_keys' org role on a membership
+    /// row (organization_member_roles). Only meaningful for base role
+    /// 'member' — owners/admins hold the capability implicitly.
+    #[instrument(skip(self), fields(membership_id = %abbrev_uuid(&membership_id)), err)]
+    pub async fn set_membership_manage_keys(&mut self, membership_id: Uuid, granted: bool) -> Result<()> {
+        if granted {
+            sqlx::query!(
+                "INSERT INTO organization_member_roles (user_organization_id, role) VALUES ($1, 'manage_keys') ON CONFLICT DO NOTHING",
+                membership_id
+            )
+            .execute(&mut *self.db)
+            .await?;
+        } else {
+            sqlx::query!(
+                "DELETE FROM organization_member_roles WHERE user_organization_id = $1 AND role = 'manage_keys'",
+                membership_id
+            )
+            .execute(&mut *self.db)
+            .await?;
+        }
+        Ok(())
+    }
+
+    /// Does this membership row carry the 'manage_keys' org role?
+    #[instrument(skip(self), fields(membership_id = %abbrev_uuid(&membership_id)), err)]
+    pub async fn membership_has_manage_keys(&mut self, membership_id: Uuid) -> Result<bool> {
+        let exists = sqlx::query_scalar!(
+            r#"SELECT EXISTS(SELECT 1 FROM organization_member_roles WHERE user_organization_id = $1 AND role = 'manage_keys') AS "exists!""#,
+            membership_id
+        )
+        .fetch_one(&mut *self.db)
+        .await?;
+        Ok(exists)
+    }
+
+    /// Membership row ids in this org that carry the 'manage_keys' role
+    /// (one query for member-list rendering).
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id)), err)]
+    pub async fn list_manage_keys_membership_ids(&mut self, org_id: UserId) -> Result<std::collections::HashSet<Uuid>> {
+        let ids = sqlx::query_scalar!(
+            r#"
+            SELECT omr.user_organization_id
+            FROM organization_member_roles omr
+            JOIN user_organizations uo ON uo.id = omr.user_organization_id
+            WHERE uo.organization_id = $1 AND omr.role = 'manage_keys'
+            "#,
+            org_id
+        )
+        .fetch_all(&mut *self.db)
+        .await?;
+        Ok(ids.into_iter().collect())
+    }
+
+    /// Org ids where this user's membership carries the 'manage_keys' role
+    /// (one query for the session's org-context capabilities).
+    #[instrument(skip(self), fields(user_id = %abbrev_uuid(&user_id)), err)]
+    pub async fn user_manage_keys_org_ids(&mut self, user_id: UserId) -> Result<std::collections::HashSet<UserId>> {
+        let ids = sqlx::query_scalar!(
+            r#"
+            SELECT uo.organization_id
+            FROM user_organizations uo
+            JOIN organization_member_roles omr ON omr.user_organization_id = uo.id
+            WHERE uo.user_id = $1 AND omr.role = 'manage_keys'
+            "#,
+            user_id
+        )
+        .fetch_all(&mut *self.db)
+        .await?;
+        Ok(ids.into_iter().collect())
+    }
+
     /// Remove a member from an organization
     #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id), user_id = %abbrev_uuid(&user_id)), err)]
     pub async fn remove_member(&mut self, org_id: UserId, user_id: UserId) -> Result<bool> {
@@ -316,6 +566,7 @@ impl<'c> Organizations<'c> {
             FROM user_organizations uo
             LEFT JOIN users u ON u.id = uo.user_id
             WHERE uo.organization_id = $1
+              AND uo.status <> 'requested'
               AND (uo.user_id IS NULL OR u.is_deleted = false)
             ORDER BY uo.status ASC, uo.created_at ASC
             "#,
@@ -325,6 +576,154 @@ impl<'c> Organizations<'c> {
         .await?;
 
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Record a request to join an organization, awaiting owner/admin approval.
+    ///
+    /// The mirror of an invite: same table, same lifecycle, opposite direction.
+    ///
+    /// Idempotent. `UNIQUE (user_id, organization_id)` means a second request
+    /// while one is outstanding — or while the user is already a member —
+    /// collides rather than duplicating, and the whole point of this call is a
+    /// button a user can press twice. On collision the **existing** row comes
+    /// back rather than an error, so the caller reads `status` to tell the
+    /// cases apart: `requested` is "you already asked", `active` is "you are
+    /// already in", `pending` is "you were invited and haven't accepted".
+    /// Every one of those is a state the caller must describe, not a failure.
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id), user_id = %abbrev_uuid(&user_id)), err)]
+    pub async fn create_join_request(&mut self, org_id: UserId, user_id: UserId) -> Result<OrganizationMemberDBResponse> {
+        let inserted = sqlx::query_as!(
+            MemberRow,
+            r#"
+            INSERT INTO user_organizations (user_id, organization_id, role, status)
+            VALUES ($1, $2, 'member', 'requested')
+            ON CONFLICT (user_id, organization_id) DO NOTHING
+            RETURNING id, user_id, organization_id, role, status, created_at,
+                      invite_email, invited_by, expires_at
+            "#,
+            user_id,
+            org_id,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        if let Some(row) = inserted {
+            return Ok(row.into());
+        }
+
+        let existing = sqlx::query_as!(
+            MemberRow,
+            r#"
+            SELECT id, user_id, organization_id, role, status, created_at,
+                   invite_email, invited_by, expires_at
+            FROM user_organizations
+            WHERE user_id = $1 AND organization_id = $2
+            "#,
+            user_id,
+            org_id,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?
+        .ok_or(DbError::NotFound)?;
+
+        Ok(existing.into())
+    }
+
+    /// A user's own outstanding join requests, oldest first.
+    ///
+    /// The mirror of [`Self::list_join_requests`], which answers "who wants
+    /// into my organization" for an owner. This one answers "what have I asked
+    /// to join" for the requester, who is by definition not a member yet and so
+    /// cannot read the organization-scoped queue.
+    ///
+    /// Deleted organizations are excluded for the same reason they don't match
+    /// on signup: nobody is left to approve the request, so surfacing it would
+    /// promise an outcome that can never arrive.
+    #[instrument(skip(self), fields(user_id = %abbrev_uuid(&user_id)), err)]
+    pub async fn list_user_join_requests(&mut self, user_id: UserId) -> Result<Vec<OrganizationMemberDBResponse>> {
+        let rows = sqlx::query_as!(
+            MemberRow,
+            r#"
+            SELECT uo.id, uo.user_id, uo.organization_id, uo.role, uo.status,
+                   uo.created_at, uo.invite_email, uo.invited_by, uo.expires_at
+            FROM user_organizations uo
+            INNER JOIN users o ON o.id = uo.organization_id
+            WHERE uo.user_id = $1
+              AND uo.status = 'requested'
+              AND o.is_deleted = false
+            ORDER BY uo.created_at ASC
+            "#,
+            user_id
+        )
+        .fetch_all(&mut *self.db)
+        .await?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Outstanding join requests for an organization, oldest first.
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id)), err)]
+    pub async fn list_join_requests(&mut self, org_id: UserId) -> Result<Vec<OrganizationMemberDBResponse>> {
+        let rows = sqlx::query_as!(
+            MemberRow,
+            r#"
+            SELECT uo.id, uo.user_id, uo.organization_id, uo.role, uo.status,
+                   uo.created_at, uo.invite_email, uo.invited_by, uo.expires_at
+            FROM user_organizations uo
+            INNER JOIN users u ON u.id = uo.user_id
+            WHERE uo.organization_id = $1
+              AND uo.status = 'requested'
+              AND u.is_deleted = false
+            ORDER BY uo.created_at ASC
+            "#,
+            org_id
+        )
+        .fetch_all(&mut *self.db)
+        .await?;
+
+        Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Approve a join request: the requester becomes an active member.
+    ///
+    /// Scoped to `org_id` as well as the request id so a caller who can manage
+    /// one organization can't approve a request belonging to another. Returns
+    /// false if the request no longer exists or was already decided, which
+    /// makes concurrent approvals a no-op rather than a double-add.
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id), request_id = %abbrev_uuid(&request_id)), err)]
+    pub async fn approve_join_request(&mut self, org_id: UserId, request_id: Uuid, role: &str) -> Result<bool> {
+        let result = sqlx::query!(
+            r#"
+            UPDATE user_organizations
+            SET status = 'active', role = $3
+            WHERE id = $1 AND organization_id = $2 AND status = 'requested'
+            "#,
+            request_id,
+            org_id,
+            role,
+        )
+        .execute(&mut *self.db)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Decline a join request, removing the row.
+    ///
+    /// Deleted rather than kept in a `declined` state so the user can ask again
+    /// later - a permanent tombstone would silently block them forever via the
+    /// unique constraint.
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id), request_id = %abbrev_uuid(&request_id)), err)]
+    pub async fn decline_join_request(&mut self, org_id: UserId, request_id: Uuid) -> Result<bool> {
+        let result = sqlx::query!(
+            "DELETE FROM user_organizations WHERE id = $1 AND organization_id = $2 AND status = 'requested'",
+            request_id,
+            org_id,
+        )
+        .execute(&mut *self.db)
+        .await?;
+
+        Ok(result.rows_affected() > 0)
     }
 
     /// List organizations a user belongs to (active memberships only)
@@ -346,6 +745,24 @@ impl<'c> Organizations<'c> {
         .await?;
 
         Ok(rows.into_iter().map(Into::into).collect())
+    }
+
+    /// Count the number of active organizations a user belongs to.
+    #[instrument(skip(self), fields(user_id = %abbrev_uuid(&user_id)), err)]
+    pub async fn count_user_organizations(&mut self, user_id: UserId) -> Result<i64> {
+        let count = sqlx::query_scalar!(
+            r#"
+            SELECT COUNT(*) as "count!"
+            FROM user_organizations uo
+            INNER JOIN users u ON u.id = uo.organization_id
+            WHERE uo.user_id = $1 AND uo.status = 'active' AND u.is_deleted = false
+            "#,
+            user_id
+        )
+        .fetch_one(&mut *self.db)
+        .await?;
+
+        Ok(count)
     }
 
     /// Get a user's role in an organization (active memberships only, None if not a member)
@@ -397,6 +814,72 @@ impl<'c> Organizations<'c> {
         Ok(row.into())
     }
 
+    /// The pending invite addressed to `email`, if one is outstanding.
+    ///
+    /// The token-hash lookup above answers "who is this link for"; this one
+    /// answers "has anyone invited *me*", which is the question onboarding has
+    /// to ask. A user who signed up without ever opening the invitation mail —
+    /// or who lost it — has no token, and the stored hash is one-way, so the
+    /// link cannot be reconstructed to hand back to them.
+    ///
+    /// Matched on the address rather than `user_id` because an invite raised
+    /// before the invitee had an account carries no `user_id` at all; that
+    /// column is only filled in on acceptance. Compared case-insensitively for
+    /// the same reason the token path does: mailbox addresses are routinely
+    /// capitalised differently by the sender and the identity provider.
+    ///
+    /// Expired invites and invites into deleted organizations are excluded:
+    /// both would offer the user a door that cannot open.
+    #[instrument(skip(self), err)]
+    pub async fn find_pending_invite_for_email(&mut self, email: &str) -> Result<Option<OrganizationMemberDBResponse>> {
+        let row = sqlx::query_as!(
+            MemberRow,
+            r#"
+            SELECT uo.id, uo.user_id, uo.organization_id, uo.role, uo.status,
+                   uo.created_at, uo.invite_email, uo.invited_by, uo.expires_at
+            FROM user_organizations uo
+            INNER JOIN users o ON o.id = uo.organization_id
+            WHERE LOWER(uo.invite_email) = LOWER($1)
+              AND uo.status = 'pending'
+              AND o.is_deleted = false
+              AND (uo.expires_at IS NULL OR uo.expires_at > NOW())
+            ORDER BY uo.created_at ASC
+            LIMIT 1
+            "#,
+            email,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        Ok(row.map(Into::into))
+    }
+
+    /// A pending invite by row id, scoped to its organization.
+    ///
+    /// The by-id counterpart to [`Self::find_invite_by_token_hash`], for the
+    /// invitee who reached the invite through onboarding rather than through
+    /// the emailed link. Possession of the token is what proves the mailbox on
+    /// the link path; here the caller's own authenticated address does, so
+    /// callers MUST compare `invite_email` against it before acting.
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id), invite_id = %abbrev_uuid(&invite_id)), err)]
+    pub async fn find_invite_by_id(&mut self, org_id: UserId, invite_id: Uuid) -> Result<Option<OrganizationMemberDBResponse>> {
+        let row = sqlx::query_as!(
+            MemberRow,
+            r#"
+            SELECT id, user_id, organization_id, role, status, created_at,
+                   invite_email, invited_by, expires_at
+            FROM user_organizations
+            WHERE id = $1 AND organization_id = $2 AND status = 'pending'
+            "#,
+            invite_id,
+            org_id,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        Ok(row.map(Into::into))
+    }
+
     /// Find a pending invite by token hash
     #[instrument(skip(self, token_hash), err)]
     pub async fn find_invite_by_token_hash(&mut self, token_hash: &str) -> Result<Option<OrganizationMemberDBResponse>> {
@@ -417,7 +900,11 @@ impl<'c> Organizations<'c> {
     }
 
     /// Accept an invite: set status to active, set user_id, clear token
-    #[instrument(skip(self), fields(invite_id = %abbrev_uuid(&invite_id), user_id = %abbrev_uuid(&user_id)), err)]
+    ///
+    /// Errors here are expected client conditions (UniqueViolation means already a member,
+    /// a 409; NotFound means invite not pending, a 404), so log at warn rather than error. A
+    /// genuine server error still pages via the 5xx route metric regardless of this log level.
+    #[instrument(skip(self), fields(invite_id = %abbrev_uuid(&invite_id), user_id = %abbrev_uuid(&user_id)), err(level = "warn"))]
     pub async fn accept_invite(&mut self, invite_id: UserId, user_id: UserId) -> Result<OrganizationMemberDBResponse> {
         let row = sqlx::query_as!(
             MemberRow,
@@ -436,6 +923,41 @@ impl<'c> Organizations<'c> {
         .ok_or(DbError::NotFound)?;
 
         Ok(row.into())
+    }
+
+    /// Re-issue a pending invite: new token, fresh expiry.
+    ///
+    /// The original token is only stored as a hash, so it can't be recovered to
+    /// re-send - a resend necessarily mints a new one. That also invalidates
+    /// the old link, which is the behaviour you want if the first was sent to
+    /// the wrong place or has leaked.
+    ///
+    /// Returns the invite's email and role so the caller can send the mail,
+    /// or None if there's no pending invite by that id in this organization.
+    #[instrument(skip(self, token_hash), fields(org_id = %abbrev_uuid(&org_id), invite_id = %abbrev_uuid(&invite_id)), err)]
+    pub async fn refresh_invite_token(
+        &mut self,
+        org_id: UserId,
+        invite_id: Uuid,
+        token_hash: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<Option<(String, String)>> {
+        let row = sqlx::query!(
+            r#"
+            UPDATE user_organizations
+            SET invite_token_hash = $3, expires_at = $4
+            WHERE id = $1 AND organization_id = $2 AND status = 'pending'
+            RETURNING invite_email, role
+            "#,
+            invite_id,
+            org_id,
+            token_hash,
+            expires_at,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        Ok(row.and_then(|r| r.invite_email.map(|email| (email, r.role))))
     }
 
     /// Cancel (delete) a pending invite by row ID
@@ -464,6 +986,189 @@ impl<'c> Organizations<'c> {
 
         Ok(count.unwrap_or(0))
     }
+
+    /// Look up the current pending email-change row for an org, if any.
+    ///
+    /// Intended for audit-logging just before [`Self::upsert_pending_email_change`]
+    /// supersedes the row — callers can capture the prior `requested_by` and
+    /// `new_email` for the audit trail, since the UPSERT will overwrite them.
+    #[instrument(skip(self), fields(org_id = %abbrev_uuid(&org_id)), err)]
+    pub async fn find_pending_email_change_for_org(&mut self, org_id: UserId) -> Result<Option<PendingOrgEmailChangeDBResponse>> {
+        let row = sqlx::query!(
+            r#"
+            SELECT id, organization_id, new_email, requested_by,
+                   new_email_confirmed_at, old_email_confirmed_at,
+                   created_at, expires_at
+            FROM pending_org_email_changes
+            WHERE organization_id = $1
+            "#,
+            org_id,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        Ok(row.map(|r| PendingOrgEmailChangeDBResponse {
+            id: r.id,
+            organization_id: r.organization_id,
+            new_email: r.new_email,
+            requested_by: r.requested_by,
+            new_email_confirmed_at: r.new_email_confirmed_at,
+            old_email_confirmed_at: r.old_email_confirmed_at,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+        }))
+    }
+
+    /// Atomically insert or replace the pending email-change row for an org.
+    ///
+    /// The `pending_org_email_changes.organization_id` column has a UNIQUE
+    /// constraint, so `ON CONFLICT` ensures that at most one pending change
+    /// exists per org and that older verification tokens are invalidated the
+    /// instant a new one is accepted — without a read-then-write race
+    /// window. The `created_at` reset and the cleared `*_confirmed_at`
+    /// columns guarantee that a superseded change never finalizes using a
+    /// confirmation that was recorded against the previous (now-replaced)
+    /// row.
+    #[instrument(
+        skip(self, new_email_token_hash, old_email_token_hash),
+        fields(org_id = %abbrev_uuid(&org_id)),
+        err,
+    )]
+    pub async fn upsert_pending_email_change(
+        &mut self,
+        org_id: UserId,
+        new_email: &str,
+        requested_by: UserId,
+        new_email_token_hash: &str,
+        old_email_token_hash: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<PendingOrgEmailChangeDBResponse> {
+        let row = sqlx::query!(
+            r#"
+            INSERT INTO pending_org_email_changes
+                (organization_id, new_email, requested_by, new_email_token_hash, old_email_token_hash, expires_at)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            ON CONFLICT (organization_id) DO UPDATE SET
+                new_email = EXCLUDED.new_email,
+                requested_by = EXCLUDED.requested_by,
+                new_email_token_hash = EXCLUDED.new_email_token_hash,
+                old_email_token_hash = EXCLUDED.old_email_token_hash,
+                new_email_confirmed_at = NULL,
+                old_email_confirmed_at = NULL,
+                expires_at = EXCLUDED.expires_at,
+                created_at = NOW()
+            RETURNING id, organization_id, new_email, requested_by,
+                      new_email_confirmed_at, old_email_confirmed_at,
+                      created_at, expires_at
+            "#,
+            org_id,
+            new_email,
+            requested_by,
+            new_email_token_hash,
+            old_email_token_hash,
+            expires_at,
+        )
+        .fetch_one(&mut *self.db)
+        .await?;
+
+        Ok(PendingOrgEmailChangeDBResponse {
+            id: row.id,
+            organization_id: row.organization_id,
+            new_email: row.new_email,
+            requested_by: row.requested_by,
+            new_email_confirmed_at: row.new_email_confirmed_at,
+            old_email_confirmed_at: row.old_email_confirmed_at,
+            created_at: row.created_at,
+            expires_at: row.expires_at,
+        })
+    }
+
+    /// Mark the new-email side of the pending change as confirmed.
+    ///
+    /// Atomic update with the same hardening as the confirm-side lookups:
+    /// joins `users` and requires `is_deleted = false`, blocks
+    /// already-confirmed and expired tokens. Returns the freshly-updated row
+    /// (including both `*_confirmed_at` timestamps so the caller can check
+    /// if the change is now ready to apply), or `None` if no row matched.
+    #[instrument(skip(self, token_hash), err)]
+    pub async fn confirm_new_email_side(&mut self, token_hash: &str) -> Result<Option<PendingOrgEmailChangeDBResponse>> {
+        let row = sqlx::query!(
+            r#"
+            UPDATE pending_org_email_changes p
+            SET new_email_confirmed_at = NOW()
+            FROM users u
+            WHERE p.new_email_token_hash = $1
+              AND p.new_email_confirmed_at IS NULL
+              AND p.expires_at > NOW()
+              AND p.organization_id = u.id
+              AND u.is_deleted = false
+            RETURNING p.id, p.organization_id, p.new_email, p.requested_by,
+                      p.new_email_confirmed_at, p.old_email_confirmed_at,
+                      p.created_at, p.expires_at
+            "#,
+            token_hash,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        Ok(row.map(|r| PendingOrgEmailChangeDBResponse {
+            id: r.id,
+            organization_id: r.organization_id,
+            new_email: r.new_email,
+            requested_by: r.requested_by,
+            new_email_confirmed_at: r.new_email_confirmed_at,
+            old_email_confirmed_at: r.old_email_confirmed_at,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+        }))
+    }
+
+    /// Mark the old-email side of the pending change as confirmed.
+    /// Symmetric to [`Self::confirm_new_email_side`].
+    #[instrument(skip(self, token_hash), err)]
+    pub async fn confirm_old_email_side(&mut self, token_hash: &str) -> Result<Option<PendingOrgEmailChangeDBResponse>> {
+        let row = sqlx::query!(
+            r#"
+            UPDATE pending_org_email_changes p
+            SET old_email_confirmed_at = NOW()
+            FROM users u
+            WHERE p.old_email_token_hash = $1
+              AND p.old_email_confirmed_at IS NULL
+              AND p.expires_at > NOW()
+              AND p.organization_id = u.id
+              AND u.is_deleted = false
+            RETURNING p.id, p.organization_id, p.new_email, p.requested_by,
+                      p.new_email_confirmed_at, p.old_email_confirmed_at,
+                      p.created_at, p.expires_at
+            "#,
+            token_hash,
+        )
+        .fetch_optional(&mut *self.db)
+        .await?;
+
+        Ok(row.map(|r| PendingOrgEmailChangeDBResponse {
+            id: r.id,
+            organization_id: r.organization_id,
+            new_email: r.new_email,
+            requested_by: r.requested_by,
+            new_email_confirmed_at: r.new_email_confirmed_at,
+            old_email_confirmed_at: r.old_email_confirmed_at,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+        }))
+    }
+
+    /// Delete a pending email change row by id. Used by the confirm
+    /// handler once both sides are confirmed and the change has been
+    /// applied to `users.email` — both operations must run inside the
+    /// same transaction so a failure in either rolls back the other.
+    #[instrument(skip(self), err)]
+    pub async fn delete_pending_email_change(&mut self, id: Uuid) -> Result<bool> {
+        let result = sqlx::query!("DELETE FROM pending_org_email_changes WHERE id = $1", id)
+            .execute(&mut *self.db)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 #[cfg(test)]
@@ -475,6 +1180,9 @@ mod tests {
     use crate::db::models::organizations::{OrganizationCreateDBRequest, OrganizationUpdateDBRequest};
     use crate::db::models::users::UserCreateDBRequest;
     use sqlx::PgPool;
+
+    /// Default roles used in tests — mirrors the default config.yaml
+    const TEST_DEFAULT_ROLES: &[Role] = &[Role::StandardUser, Role::BatchAPIUser];
 
     /// Helper: create a regular individual user and return their id
     async fn create_individual(pool: &PgPool, username: &str, email: &str) -> UserId {
@@ -504,13 +1212,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: Some("Acme Corporation".to_string()),
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: Some("Acme Corporation".to_string()),
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -520,6 +1231,15 @@ mod tests {
         assert_eq!(org.user_type, "organization");
         assert_eq!(org.auth_source, "organization");
         assert!(!org.is_admin);
+
+        // Verify roles are persisted in user_roles (org gets the configured default roles)
+        let mut persisted_roles: Vec<String> =
+            sqlx::query_scalar!(r#"SELECT role::text as "role!" FROM user_roles WHERE user_id = $1"#, org.id)
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        persisted_roles.sort();
+        assert_eq!(persisted_roles, vec!["BATCHAPIUSER", "STANDARDUSER"]);
     }
 
     #[sqlx::test]
@@ -531,13 +1251,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -560,23 +1283,29 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
 
-        orgs.create(&OrganizationCreateDBRequest {
-            name: "acme-corp".to_string(),
-            email: "billing@acme.example.com".to_string(),
-            display_name: Some("Acme Corporation".to_string()),
-            avatar_url: None,
-            created_by: creator,
-        })
+        orgs.create(
+            &OrganizationCreateDBRequest {
+                name: "acme-corp".to_string(),
+                email: "billing@acme.example.com".to_string(),
+                display_name: Some("Acme Corporation".to_string()),
+                avatar_url: None,
+                created_by: creator,
+            },
+            TEST_DEFAULT_ROLES,
+        )
         .await
         .unwrap();
 
-        orgs.create(&OrganizationCreateDBRequest {
-            name: "globex-inc".to_string(),
-            email: "info@globex.example.com".to_string(),
-            display_name: Some("Globex Inc".to_string()),
-            avatar_url: None,
-            created_by: creator,
-        })
+        orgs.create(
+            &OrganizationCreateDBRequest {
+                name: "globex-inc".to_string(),
+                email: "info@globex.example.com".to_string(),
+                display_name: Some("Globex Inc".to_string()),
+                avatar_url: None,
+                created_by: creator,
+            },
+            TEST_DEFAULT_ROLES,
+        )
         .await
         .unwrap();
 
@@ -596,23 +1325,29 @@ mod tests {
         let mut conn = pool.acquire().await.unwrap();
         let mut orgs = Organizations::new(&mut conn);
 
-        orgs.create(&OrganizationCreateDBRequest {
-            name: "acme-corp".to_string(),
-            email: "billing@acme.example.com".to_string(),
-            display_name: Some("Acme Corporation".to_string()),
-            avatar_url: None,
-            created_by: creator,
-        })
+        orgs.create(
+            &OrganizationCreateDBRequest {
+                name: "acme-corp".to_string(),
+                email: "billing@acme.example.com".to_string(),
+                display_name: Some("Acme Corporation".to_string()),
+                avatar_url: None,
+                created_by: creator,
+            },
+            TEST_DEFAULT_ROLES,
+        )
         .await
         .unwrap();
 
-        orgs.create(&OrganizationCreateDBRequest {
-            name: "globex-inc".to_string(),
-            email: "info@globex.example.com".to_string(),
-            display_name: Some("Globex Inc".to_string()),
-            avatar_url: None,
-            created_by: creator,
-        })
+        orgs.create(
+            &OrganizationCreateDBRequest {
+                name: "globex-inc".to_string(),
+                email: "info@globex.example.com".to_string(),
+                display_name: Some("Globex Inc".to_string()),
+                avatar_url: None,
+                created_by: creator,
+            },
+            TEST_DEFAULT_ROLES,
+        )
         .await
         .unwrap();
 
@@ -645,13 +1380,16 @@ mod tests {
         let filter = OrganizationFilter::new(0, 100);
         assert_eq!(orgs.count(&filter).await.unwrap(), 0);
 
-        orgs.create(&OrganizationCreateDBRequest {
-            name: "acme-corp".to_string(),
-            email: "billing@acme.example.com".to_string(),
-            display_name: None,
-            avatar_url: None,
-            created_by: creator,
-        })
+        orgs.create(
+            &OrganizationCreateDBRequest {
+                name: "acme-corp".to_string(),
+                email: "billing@acme.example.com".to_string(),
+                display_name: None,
+                avatar_url: None,
+                created_by: creator,
+            },
+            TEST_DEFAULT_ROLES,
+        )
         .await
         .unwrap();
 
@@ -667,13 +1405,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "old@acme.example.com".to_string(),
-                display_name: Some("Old Name".to_string()),
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "old@acme.example.com".to_string(),
+                    display_name: Some("Old Name".to_string()),
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -684,6 +1425,9 @@ mod tests {
                     display_name: Some("New Acme Name".to_string()),
                     avatar_url: None,
                     email: Some("new@acme.example.com".to_string()),
+                    batch_notifications_enabled: None,
+                    low_balance_threshold: None,
+                    zero_data_retention: None,
                 },
             )
             .await
@@ -703,13 +1447,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: Some("Acme Corporation".to_string()),
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: Some("Acme Corporation".to_string()),
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -721,6 +1468,9 @@ mod tests {
                     display_name: None,
                     avatar_url: None,
                     email: Some("new@acme.example.com".to_string()),
+                    batch_notifications_enabled: None,
+                    low_balance_threshold: None,
+                    zero_data_retention: None,
                 },
             )
             .await
@@ -732,6 +1482,111 @@ mod tests {
 
     #[sqlx::test]
     #[test_log::test]
+    async fn test_update_organization_notification_settings(pool: PgPool) {
+        let creator = create_individual(&pool, "alice", "alice@example.com").await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut orgs = Organizations::new(&mut conn);
+
+        let org = orgs
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: Some("Acme Corporation".to_string()),
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
+            .await
+            .unwrap();
+
+        // Default: notifications disabled, no threshold
+        assert!(!org.batch_notifications_enabled);
+        assert!(org.low_balance_threshold.is_none());
+
+        // Enable notifications and set threshold
+        let updated = orgs
+            .update(
+                org.id,
+                &OrganizationUpdateDBRequest {
+                    display_name: None,
+                    avatar_url: None,
+                    email: None,
+                    batch_notifications_enabled: Some(true),
+                    low_balance_threshold: Some(Some(10.0)),
+                    zero_data_retention: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(updated.batch_notifications_enabled);
+        assert_eq!(updated.low_balance_threshold, Some(10.0));
+        assert!(!updated.low_balance_notification_sent);
+
+        // Partial update: change threshold only, notifications stay enabled
+        let updated = orgs
+            .update(
+                org.id,
+                &OrganizationUpdateDBRequest {
+                    display_name: None,
+                    avatar_url: None,
+                    email: None,
+                    batch_notifications_enabled: None,
+                    low_balance_threshold: Some(Some(25.0)),
+                    zero_data_retention: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(updated.batch_notifications_enabled);
+        assert_eq!(updated.low_balance_threshold, Some(25.0));
+        // Threshold change resets notification_sent flag
+        assert!(!updated.low_balance_notification_sent);
+
+        // Clear threshold to disable alerts
+        let updated = orgs
+            .update(
+                org.id,
+                &OrganizationUpdateDBRequest {
+                    display_name: None,
+                    avatar_url: None,
+                    email: None,
+                    batch_notifications_enabled: None,
+                    low_balance_threshold: Some(None),
+                    zero_data_retention: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(updated.batch_notifications_enabled);
+        assert!(updated.low_balance_threshold.is_none());
+
+        // Omitting threshold entirely leaves it unchanged
+        let updated = orgs
+            .update(
+                org.id,
+                &OrganizationUpdateDBRequest {
+                    display_name: None,
+                    avatar_url: None,
+                    email: None,
+                    batch_notifications_enabled: None,
+                    low_balance_threshold: None,
+                    zero_data_retention: None,
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(updated.low_balance_threshold.is_none());
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
     async fn test_delete_organization(pool: PgPool) {
         let creator = create_individual(&pool, "alice", "alice@example.com").await;
 
@@ -739,13 +1594,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: Some("Acme Corporation".to_string()),
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: Some("Acme Corporation".to_string()),
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -771,13 +1629,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: Some("Acme Corporation".to_string()),
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: Some("Acme Corporation".to_string()),
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -807,13 +1668,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -838,13 +1702,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -865,13 +1732,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -900,13 +1770,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -929,13 +1802,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: creator,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -954,23 +1830,29 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org1 = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: alice,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: alice,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
-        orgs.create(&OrganizationCreateDBRequest {
-            name: "globex-inc".to_string(),
-            email: "info@globex.example.com".to_string(),
-            display_name: None,
-            avatar_url: None,
-            created_by: alice,
-        })
+        orgs.create(
+            &OrganizationCreateDBRequest {
+                name: "globex-inc".to_string(),
+                email: "info@globex.example.com".to_string(),
+                display_name: None,
+                avatar_url: None,
+                created_by: alice,
+            },
+            TEST_DEFAULT_ROLES,
+        )
         .await
         .unwrap();
 
@@ -997,13 +1879,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: alice,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: alice,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -1036,13 +1921,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         let org = orgs
-            .create(&OrganizationCreateDBRequest {
-                name: "acme-corp".to_string(),
-                email: "billing@acme.example.com".to_string(),
-                display_name: None,
-                avatar_url: None,
-                created_by: alice,
-            })
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "acme-corp".to_string(),
+                    email: "billing@acme.example.com".to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: alice,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
 
@@ -1061,13 +1949,16 @@ mod tests {
         let mut orgs = Organizations::new(&mut conn);
 
         for i in 0..5 {
-            orgs.create(&OrganizationCreateDBRequest {
-                name: format!("org-{i}"),
-                email: format!("org-{i}@example.com"),
-                display_name: None,
-                avatar_url: None,
-                created_by: creator,
-            })
+            orgs.create(
+                &OrganizationCreateDBRequest {
+                    name: format!("org-{i}"),
+                    email: format!("org-{i}@example.com"),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
             .await
             .unwrap();
         }
@@ -1080,5 +1971,83 @@ mod tests {
 
         let page3 = orgs.list(&OrganizationFilter::new(4, 2)).await.unwrap();
         assert_eq!(page3.len(), 1);
+    }
+
+    /// Organizations can share the same contact email (non-unique for org users).
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_orgs_can_share_contact_email(pool: PgPool) {
+        let creator = create_individual(&pool, "alice", "alice@example.com").await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut orgs = Organizations::new(&mut conn);
+
+        let shared_email = "shared@contact.example.com";
+
+        let org1 = orgs
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "org-alpha".to_string(),
+                    email: shared_email.to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
+            .await
+            .unwrap();
+
+        let org2 = orgs
+            .create(
+                &OrganizationCreateDBRequest {
+                    name: "org-beta".to_string(),
+                    email: shared_email.to_string(),
+                    display_name: None,
+                    avatar_url: None,
+                    created_by: creator,
+                },
+                TEST_DEFAULT_ROLES,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(org1.email, shared_email);
+        assert_eq!(org2.email, shared_email);
+        assert_ne!(org1.id, org2.id);
+    }
+
+    #[sqlx::test]
+    #[test_log::test]
+    async fn test_find_by_domain(pool: PgPool) {
+        let creator = create_individual(&pool, "alice", "alice@example.com").await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        let mut orgs = Organizations::new(&mut conn);
+
+        // No org yet
+        let result = orgs.find_by_domain("acme.com").await.unwrap();
+        assert!(result.is_none());
+
+        // Create org with domain as username
+        orgs.create(
+            &OrganizationCreateDBRequest {
+                name: "acme.com".to_string(),
+                email: "contact@acme.com".to_string(),
+                display_name: Some("Acme Corp".to_string()),
+                avatar_url: None,
+                created_by: creator,
+            },
+            TEST_DEFAULT_ROLES,
+        )
+        .await
+        .unwrap();
+
+        // Now found
+        let result = orgs.find_by_domain("acme.com").await.unwrap();
+        assert!(result.is_some());
+        let org = result.unwrap();
+        assert_eq!(org.username, "acme.com");
+        assert_eq!(org.user_type, "organization");
     }
 }

@@ -93,9 +93,21 @@ pub enum Error {
     #[error("{message}")]
     BadRequest { message: String },
 
+    /// The request was well-formed but references something we cannot
+    /// process — e.g. an image URL whose origin returned a 4xx (forbidden,
+    /// gated, missing). The caller's input is at fault, but the request
+    /// itself is not malformed, so this is 422 rather than 400.
+    #[error("{message}")]
+    UnprocessableEntity { message: String },
+
     /// Requested resource not found
     #[error("{resource} with ID {id} not found")]
     NotFound { resource: String, id: String },
+
+    /// Resource existed but is permanently gone (e.g. a zero-data-retention body
+    /// whose key was deleted or expired). Maps to 410.
+    #[error("{message}")]
+    Gone { message: String },
 
     /// Generic internal service error
     #[error("Failed to {operation}")]
@@ -124,13 +136,34 @@ pub enum Error {
     #[error("Insufficient credits: {message}")]
     InsufficientCredits { current_balance: Decimal, message: String },
 
+    /// The API key's spending-cap scope is exhausted (admission checks; the
+    /// per-request rejection is produced by the error-enrichment middleware)
+    #[error("Spending cap exceeded: {message}")]
+    SpendCapExceeded { message: String },
+
     /// User does not have access to the requested model
     #[error("Model access denied: {message}")]
     ModelAccessDenied { model_name: String, message: String },
 
+    /// API key's purpose (modality) is denied for the requested model by a routing rule
+    #[error("Modality access denied: {message}")]
+    ModalityAccessDenied {
+        model_name: String,
+        purpose: String,
+        message: String,
+    },
+
     /// Too many concurrent requests - rate limiting
     #[error("Too many requests: {message}")]
     TooManyRequests { message: String },
+
+    /// A transient dependency failure that the client should retry
+    /// (e.g. an upstream fetch timed out after retries, or a backing
+    /// store was briefly unreachable). Produces 503 so retry-aware
+    /// clients back off and retry rather than treating it as a
+    /// permanent 4xx/5xx.
+    #[error("Service temporarily unavailable: {message}")]
+    ServiceUnavailable { message: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -145,7 +178,9 @@ impl Error {
             Error::Unauthenticated { .. } => StatusCode::UNAUTHORIZED,
             Error::InsufficientPermissions { .. } => StatusCode::FORBIDDEN,
             Error::BadRequest { .. } => StatusCode::BAD_REQUEST,
+            Error::UnprocessableEntity { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Error::NotFound { .. } => StatusCode::NOT_FOUND,
+            Error::Gone { .. } => StatusCode::GONE,
             Error::Internal { .. } => StatusCode::INTERNAL_SERVER_ERROR,
             Error::Database(db_err) => match db_err {
                 DbError::NotFound => StatusCode::NOT_FOUND,
@@ -161,8 +196,11 @@ impl Error {
             Error::Conflict { .. } => StatusCode::CONFLICT,
             Error::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
             Error::InsufficientCredits { .. } => StatusCode::PAYMENT_REQUIRED,
+            Error::SpendCapExceeded { .. } => StatusCode::PAYMENT_REQUIRED,
             Error::ModelAccessDenied { .. } => StatusCode::FORBIDDEN,
+            Error::ModalityAccessDenied { .. } => StatusCode::FORBIDDEN,
             Error::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Error::ServiceUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
     }
 
@@ -174,10 +212,12 @@ impl Error {
                 format!("Insufficient permissions to {action} {resource}")
             }
             Error::BadRequest { message } => message.clone(),
+            Error::UnprocessableEntity { message } => message.clone(),
             Error::PayloadTooLarge { message } => message.clone(),
             Error::NotFound { resource, id } => {
                 format!("{resource} with ID {id} not found")
             }
+            Error::Gone { message } => message.clone(),
             Error::Internal { .. } => "Internal server error".to_string(),
             Error::Database(db_err) => match db_err {
                 DbError::NotFound => "Resource not found".to_string(),
@@ -219,8 +259,11 @@ impl Error {
                 }
             }
             Error::InsufficientCredits { message, .. } => message.clone(),
+            Error::SpendCapExceeded { message } => message.clone(),
             Error::ModelAccessDenied { message, .. } => message.clone(),
+            Error::ModalityAccessDenied { message, .. } => message.clone(),
             Error::TooManyRequests { message } => message.clone(),
+            Error::ServiceUnavailable { message } => message.clone(),
         }
     }
 }
@@ -241,7 +284,11 @@ impl IntoResponse for Error {
             Error::Unauthenticated { .. } | Error::InsufficientPermissions { .. } => {
                 tracing::info!("Authorization error: {}", self);
             }
-            Error::BadRequest { .. } | Error::NotFound { .. } | Error::PayloadTooLarge { .. } => {
+            Error::BadRequest { .. }
+            | Error::UnprocessableEntity { .. }
+            | Error::NotFound { .. }
+            | Error::Gone { .. }
+            | Error::PayloadTooLarge { .. } => {
                 tracing::debug!("Client error: {}", self);
             }
             Error::Conflict { .. } => {
@@ -250,11 +297,20 @@ impl IntoResponse for Error {
             Error::InsufficientCredits { .. } => {
                 tracing::info!("Insufficient credits error: {}", self);
             }
+            Error::SpendCapExceeded { .. } => {
+                tracing::info!("Spending cap exceeded: {}", self);
+            }
             Error::ModelAccessDenied { .. } => {
                 tracing::info!("Model access denied error: {}", self);
             }
+            Error::ModalityAccessDenied { .. } => {
+                tracing::info!("Modality access denied error: {}", self);
+            }
             Error::TooManyRequests { .. } => {
                 tracing::info!("Rate limit exceeded: {}", self);
+            }
+            Error::ServiceUnavailable { .. } => {
+                tracing::warn!("Service temporarily unavailable: {}", self);
             }
         }
 
@@ -330,6 +386,16 @@ impl IntoResponse for Error {
                 });
 
                 (status, [(RETRY_AFTER, retry_after_secs)], axum::response::Json(body)).into_response()
+            }
+            Error::ServiceUnavailable { message } => {
+                use axum::http::header::RETRY_AFTER;
+                use serde_json::json;
+                let body = json!({
+                    "error": "service_unavailable",
+                    "message": message,
+                    "retry_after_seconds": 30
+                });
+                (status, [(RETRY_AFTER, "30")], axum::response::Json(body)).into_response()
             }
             _ => {
                 // For all other errors, return simple text message (unchanged)

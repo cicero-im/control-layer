@@ -1,23 +1,35 @@
-//! Batch completion poller.
+//! Notification poller and webhook event processor.
 //!
-//! Always runs to trigger lazy finalization of terminal batches (setting
-//! `completed_at` / `failed_at` timestamps via `poll_completed_batches`).
-//! When notifications are enabled (`config.enabled`), also:
-//! 1. Creates webhook delivery records for matching webhooks
-//! 2. Ticks the webhook dispatcher (claim → sign → send → process results)
-//! 3. Sends email notifications
+//! Centralizes all webhook delivery creation in a single place:
+//!
+//! **Polled events** (detected each tick via database queries):
+//! - `batch.completed` / `batch.failed`: Polls fusillade for terminal batches
+//! - `batch.created`: Polls fusillade for new batches without existing deliveries
+//!
+//! **Reactive events** (triggered via PostgreSQL LISTEN/NOTIFY):
+//! - `user.created`: PG trigger on `users` INSERT
+//! - `api_key.created`: PG trigger on `api_keys` INSERT
+//!
+//! The webhook dispatcher (claim → sign → send → process results) runs on
+//! each tick when `webhooks.enabled` is true. Email notifications are gated
+//! on `notifications.enabled` separately.
 //!
 //! Uses atomic `notification_sent_at` claiming to prevent duplicate
-//! notifications across replicas.
+//! notifications across replicas for batch completion events. Platform events
+//! use a unique partial index on `webhook_deliveries(webhook_id, event_type,
+//! resource_id)` for deduplication.
 
+use crate::metrics::errors::component::{AUTO_TOPUP, NOTIFICATIONS};
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use fusillade::manager::postgres::PostgresRequestManager;
+use fusillade_arsenal::PostgresRequestManager;
 use metrics::counter;
 use rust_decimal::prelude::ToPrimitive;
 use sqlx::PgPool;
+use sqlx::postgres::PgListener;
 use sqlx_pool_router::DbPools;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -29,9 +41,12 @@ use crate::db::handlers::{Credits, Webhooks};
 use crate::db::models::credits::{CreditTransactionCreateDBRequest, CreditTransactionType};
 use crate::db::models::webhooks::WebhookDeliveryCreateDBRequest;
 use crate::email::EmailService;
-use crate::payment_providers::{self, PaymentProvider};
+use crate::payment_providers::{self, AutoTopupDeclineKind, PaymentError, PaymentProvider};
 use crate::webhooks::WebhookDispatcher;
 use crate::webhooks::events::{WebhookEvent, WebhookEventType};
+
+/// PostgreSQL NOTIFY channel for webhook events (user.created, api_key.created).
+const WEBHOOK_EVENT_CHANNEL: &str = "webhook_event";
 
 /// Outcome of a completed batch for notification purposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,18 +79,16 @@ pub struct BatchNotificationInfo {
 
 impl BatchNotificationInfo {
     /// Build from a fusillade batch notification, returning `None` for batches
-    /// that can't be notified about (no creator, invalid UUID, no outcome).
+    /// that can't be notified about (empty/invalid creator, no outcome).
     fn try_from_batch(notif: &fusillade::batch::BatchNotification) -> Option<Self> {
         let batch = &notif.batch;
         let batch_id_str = batch.id.to_string();
 
-        let created_by = match &batch.created_by {
-            Some(id) => id.clone(),
-            None => {
-                tracing::debug!(batch_id = %batch_id_str, "Batch has no creator, skipping notification");
-                return None;
-            }
-        };
+        let created_by = &batch.created_by;
+        if created_by.is_empty() {
+            tracing::debug!(batch_id = %batch_id_str, "Batch has no creator, skipping notification");
+            return None;
+        }
 
         let user_id: Uuid = match created_by.parse() {
             Ok(id) => id,
@@ -96,6 +109,15 @@ impl BatchNotificationInfo {
             BatchOutcome::PartiallyCompleted
         };
 
+        let completion_window = if batch.service_tier.as_deref() == Some("background") {
+            "background".to_string()
+        } else {
+            batch
+                .completion_window
+                .clone()
+                .expect("non-background batch must have a completion window")
+        };
+
         Some(Self {
             batch_id: format!("{}", *batch.id),
             batch_uuid: *batch.id,
@@ -109,7 +131,7 @@ impl BatchNotificationInfo {
             completed_requests: batch.completed_requests,
             failed_requests: batch.failed_requests,
             cancelled_requests: batch.canceled_requests,
-            completion_window: batch.completion_window.clone(),
+            completion_window,
             filename: notif.input_file_name.clone(),
             description: notif.input_file_description.clone(),
             output_file_id: batch.output_file_id.map(|f| f.0),
@@ -121,11 +143,12 @@ impl BatchNotificationInfo {
 pub async fn run_notification_poller(
     config: NotificationsConfig,
     app_config: crate::config::Config,
-    request_manager: Arc<PostgresRequestManager<DbPools, fusillade::http::ReqwestHttpClient>>,
+    request_manager: Arc<PostgresRequestManager<DbPools>>,
     dwctl_pool: PgPool,
     shutdown: CancellationToken,
 ) {
-    let mut dispatcher = if config.enabled && config.webhooks.enabled {
+    // Webhook dispatcher runs independently of email notifications
+    let mut dispatcher = if config.webhooks.enabled {
         Some(WebhookDispatcher::spawn(dwctl_pool.clone(), &config.webhooks, shutdown.clone()))
     } else {
         None
@@ -141,7 +164,7 @@ pub async fn run_notification_poller(
                 Some(svc)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to create email service, email notifications disabled");
+                crate::background_error!(NOTIFICATIONS, "email_service_init", Critical, error = %e, "Failed to create email service, email notifications disabled");
                 None
             }
         }
@@ -149,97 +172,161 @@ pub async fn run_notification_poller(
         None
     };
 
+    // Set up PG listener for platform webhook events (user.created, api_key.created)
+    let mut listener = if dispatcher.is_some() {
+        match PgListener::connect_with(&dwctl_pool).await {
+            Ok(mut l) => match l.listen(WEBHOOK_EVENT_CHANNEL).await {
+                Ok(()) => {
+                    tracing::info!("Listening on PG channel '{WEBHOOK_EVENT_CHANNEL}' for platform webhook events");
+                    Some(l)
+                }
+                Err(e) => {
+                    crate::background_error!(NOTIFICATIONS, "listener_setup", Critical, error = %e, "Failed to subscribe to {WEBHOOK_EVENT_CHANNEL} channel");
+                    None
+                }
+            },
+            Err(e) => {
+                crate::background_error!(NOTIFICATIONS, "listener_setup", Critical, error = %e, "Failed to connect PG listener for webhook events");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Buffer for pending webhook event notifications received between ticks
+    let mut pending_webhook_events: Vec<(String, Uuid)> = Vec::new();
+
     tracing::info!(
         poll_interval = ?config.poll_interval,
         notifications = config.enabled,
         webhooks = dispatcher.is_some(),
         email = email_service.is_some(),
-        "Starting batch completion poller"
+        webhook_listener = listener.is_some(),
+        "Starting notification poller"
     );
 
     loop {
+        // Wait for either the poll interval or a webhook event notification
         tokio::select! {
             _ = tokio::time::sleep(config.poll_interval) => {}
+            result = async {
+                match listener.as_mut() {
+                    Some(l) => l.try_recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                match result {
+                    Ok(Some(notification)) => {
+                        if let Some((table, id)) = parse_webhook_event_payload(notification.payload()) {
+                            pending_webhook_events.push((table, id));
+                        }
+                        // Drain any additional buffered notifications (with timeout
+                        // since try_recv blocks when buffer is empty, not returns None)
+                        if let Some(ref mut l) = listener {
+                            while let Ok(Ok(Some(notification))) = tokio::time::timeout(Duration::from_millis(10), l.try_recv()).await {
+                                if let Some((table, id)) = parse_webhook_event_payload(notification.payload()) {
+                                    pending_webhook_events.push((table, id));
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        tracing::warn!("Webhook event listener connection lost, will reconnect");
+                        listener = None;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Webhook event listener error, will reconnect");
+                        listener = None;
+                    }
+                }
+            }
             _ = shutdown.cancelled() => {
-                tracing::info!("Batch completion poller shutting down");
+                tracing::info!("Notification poller shutting down");
                 return;
             }
         }
 
-        tracing::debug!("Completion poller tick");
+        // Reconnect listener if disconnected
+        if listener.is_none()
+            && dispatcher.is_some()
+            && let Ok(mut l) = PgListener::connect_with(&dwctl_pool).await
+            && l.listen(WEBHOOK_EVENT_CHANNEL).await.is_ok()
+        {
+            tracing::info!("Reconnected webhook event listener");
+            listener = Some(l);
+        }
+
+        tracing::debug!("Notification poller tick");
 
         let mut conn = match dwctl_pool.acquire().await {
             Ok(c) => c,
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to acquire database connection for notification poller tick");
+                crate::background_error!(NOTIFICATIONS, "db_acquire", Warning, error = %e, "Failed to acquire database connection for notification poller tick");
                 continue;
             }
         };
 
-        // === Step 1: Poll fusillade for completed batches ===
-        match request_manager.poll_completed_batches().await {
+        // === Step 1: Process platform webhook events (user.created, api_key.created) ===
+        if dispatcher.is_some() && !pending_webhook_events.is_empty() {
+            let events = std::mem::take(&mut pending_webhook_events);
+            let _ = process_platform_events(&mut conn, &events)
+                .await
+                .inspect_err(|e| crate::background_error!(NOTIFICATIONS, "platform_event_process", Warning, error = %e, "Failed to process platform webhook events"));
+        }
+
+        // === Step 2: Claim finalized batches for notification ===
+        // Finalization itself (stamp + freeze) is the fusillade daemon's
+        // batch-finalizer loop; this poller only consumes frozen batches.
+        match request_manager.claim_batch_notifications().await {
             Ok(batches) => {
                 if !batches.is_empty() {
-                    tracing::info!(count = batches.len(), "Found terminal batches to finalize");
+                    tracing::info!(count = batches.len(), "Claimed finalized batches for notification");
 
                     let infos: Vec<_> = batches.iter().filter_map(BatchNotificationInfo::try_from_batch).collect();
 
-                    // === Step 2: Create webhook delivery records ===
+                    // === Step 3: Create webhook delivery records for batch completion ===
                     if dispatcher.is_some() {
                         let _ = create_batch_deliveries(&mut conn, &infos)
                             .await
-                            .inspect_err(|e| tracing::warn!(error = %e, "Failed to create webhook delivery records"));
+                            .inspect_err(|e| crate::background_error!(NOTIFICATIONS, "batch_delivery_create", Warning, error = %e, "Failed to create webhook delivery records"));
                     }
 
-                    // === Step 3: Send email notifications ===
+                    // === Step 4: Send email notifications ===
                     if let Some(ref email_service) = email_service {
                         send_email_notifications(email_service, &infos, &mut conn).await;
                     }
                 }
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to poll for completed batches");
+                crate::background_error!(NOTIFICATIONS, "claim_batch_notifications", Warning, error = %e, "Failed to claim finalized batches for notification");
             }
         }
 
-        // === Step 4: Low-balance notifications ===
+        // === Step 5: Poll for new batches (batch.created) ===
+        if dispatcher.is_some() {
+            let _ = process_new_batches(&mut conn)
+                .await
+                .inspect_err(|e| crate::background_error!(NOTIFICATIONS, "new_batch_process", Warning, error = %e, "Failed to process new batch webhooks"));
+        }
+
+        // === Step 6: Low-balance notifications ===
         if let Some(ref email_service) = email_service {
             // 1. Get users with thresholds
             let candidates = {
                 let mut users = Users::new(&mut conn);
                 users.users_with_low_balance_threshold().await.unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "Failed to fetch low-balance threshold users");
+                    crate::background_error!(NOTIFICATIONS, "low_balance_fetch", Warning, error = %e, "Failed to fetch low-balance threshold users");
                     vec![]
                 })
             };
 
             if !candidates.is_empty() {
-                // 2. Refresh checkpoints only for users near their threshold or missing one.
-                //    Users well above threshold use the cached checkpoint balance directly.
-                const REFRESH_MARGIN: rust_decimal::Decimal = rust_decimal::Decimal::from_parts(30, 0, 0, false, 0);
-
-                let needs_refresh: Vec<Uuid> = candidates
-                    .iter()
-                    .filter(|u| match u.checkpoint_balance {
-                        Some(b) => (b - u.low_balance_threshold) < REFRESH_MARGIN,
-                        None => true,
-                    })
-                    .map(|u| u.id)
-                    .collect();
-
-                let refreshed = if !needs_refresh.is_empty() {
-                    let mut credits = Credits::new(&mut conn);
-                    credits.get_users_balances_bulk(&needs_refresh, Some(1)).await.unwrap_or_else(|e| {
-                        tracing::warn!(error = %e, "Failed to refresh balances for low-balance users");
-                        Default::default()
-                    })
-                } else {
-                    Default::default()
-                };
-
-                // Look up balance: prefer refreshed, fall back to checkpoint
-                let balance_for =
-                    |u: &LowBalanceUser| -> Option<rust_decimal::Decimal> { refreshed.get(&u.id).copied().or(u.checkpoint_balance) };
+                // 2. The balance read model is total and folded
+                //    synchronously by every charging writer, so the
+                //    checkpoint balance is current as of the last committed
+                //    charge.
+                let balance_for = |u: &LowBalanceUser| -> Option<rust_decimal::Decimal> { u.checkpoint_balance };
 
                 // 3. Send notifications for users below threshold who haven't been notified
                 let to_notify: Vec<_> = candidates
@@ -264,17 +351,25 @@ pub async fn run_notification_poller(
                     let _ = users
                         .clear_low_balance_notification_sent(&recovered)
                         .await
-                        .inspect_err(|e| tracing::warn!(error = %e, "Failed to clear recovered low-balance flags"));
+                        .inspect_err(|e| crate::background_error!(NOTIFICATIONS, "low_balance_flag_clear", Warning, error = %e, "Failed to clear recovered low-balance flags"));
                 }
             }
         }
 
-        // === Step 5: Auto top-up charges ===
-        if let Some(ref provider) = payment_provider {
-            process_auto_topups(provider.as_ref(), &mut conn, email_service.as_ref()).await;
+        // === Step 7: Auto top-up charges ===
+        // Gated on `config.enabled`, like the email steps above, rather than on
+        // payment config alone. Replicas that run this poller purely for batch
+        // finalization and webhooks (fusillade, which disables leader election so
+        // its own daemon always runs) set `enabled: false`, and must not also be
+        // charging customers — several replicas sweeping at once race each other
+        // onto the same idempotency key.
+        if config.enabled
+            && let Some(ref provider) = payment_provider
+        {
+            process_auto_topups(provider.as_ref(), &mut conn, email_service.as_ref(), &app_config.credits).await;
         }
 
-        // === Step 6: Dispatch webhooks (claim → sign → send → process results) ===
+        // === Step 8: Dispatch webhooks (claim → sign → send → process results) ===
         if let Some(ref mut dispatcher) = dispatcher {
             dispatcher.tick().await;
         }
@@ -323,7 +418,7 @@ async fn create_batch_deliveries(
                 event_id,
                 event_type: webhook_status.to_string(),
                 payload: payload_json.clone(),
-                batch_id: info.batch_uuid,
+                resource_id: Some(info.batch_uuid),
                 next_attempt_at: None, // defaults to now() — claimed immediately
             };
 
@@ -334,6 +429,208 @@ async fn create_batch_deliveries(
                 batch_id = %info.batch_uuid,
                 "Webhook delivery record created"
             );
+        }
+    }
+
+    Ok(())
+}
+
+/// Parse a webhook event NOTIFY payload.
+///
+/// Expected format: `"table_name:record_uuid"`
+fn parse_webhook_event_payload(payload: &str) -> Option<(String, Uuid)> {
+    let (table, id_str) = payload.split_once(':')?;
+    let id = Uuid::parse_str(id_str).ok()?;
+    Some((table.to_string(), id))
+}
+
+/// Process platform webhook events received via LISTEN/NOTIFY.
+///
+/// For each (table, record_id) pair, queries the source table for record details,
+/// builds the webhook event payload, and creates delivery records for all eligible
+/// platform webhooks.
+async fn process_platform_events(conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>, events: &[(String, Uuid)]) -> anyhow::Result<()> {
+    let pm_webhooks = {
+        let mut repo = Webhooks::new(&mut *conn);
+        repo.get_enabled_platform_webhooks().await?
+    };
+
+    if pm_webhooks.is_empty() {
+        return Ok(());
+    }
+
+    for (table, id) in events {
+        let (event, event_type) = match table.as_str() {
+            "users" => {
+                let row = sqlx::query!(r#"SELECT id, email, auth_source FROM users WHERE id = $1"#, id,)
+                    .fetch_optional(&mut **conn)
+                    .await?;
+
+                let Some(row) = row else {
+                    tracing::debug!(user_id = %id, "User not found for webhook event, skipping");
+                    continue;
+                };
+
+                (
+                    WebhookEvent::user_created(row.id, &row.email, &row.auth_source),
+                    WebhookEventType::UserCreated,
+                )
+            }
+            "api_keys" => {
+                let row = sqlx::query!(r#"SELECT id, user_id, created_by, name FROM api_keys WHERE id = $1"#, id,)
+                    .fetch_optional(&mut **conn)
+                    .await?;
+
+                let Some(row) = row else {
+                    tracing::debug!(api_key_id = %id, "API key not found for webhook event, skipping");
+                    continue;
+                };
+
+                (
+                    WebhookEvent::api_key_created(row.id, row.user_id, row.created_by, &row.name),
+                    WebhookEventType::ApiKeyCreated,
+                )
+            }
+            _ => {
+                tracing::warn!(table = %table, "Unknown table in webhook event notification, skipping");
+                continue;
+            }
+        };
+
+        let payload = serde_json::to_value(&event)?;
+
+        let mut repo = Webhooks::new(&mut *conn);
+        for webhook in pm_webhooks.iter().filter(|w| w.accepts_event(event_type)) {
+            let delivery_request = WebhookDeliveryCreateDBRequest {
+                webhook_id: webhook.id,
+                event_id: Uuid::new_v4(),
+                event_type: event_type.to_string(),
+                payload: payload.clone(),
+                resource_id: Some(*id),
+                next_attempt_at: None,
+            };
+
+            let _ = repo.try_create_delivery(&delivery_request).await.inspect_err(|e| {
+                crate::background_error!(
+                    NOTIFICATIONS, "delivery_create", Warning,
+                    error = %e,
+                    webhook_id = %webhook.id,
+                    event_type = %event_type,
+                    "Failed to create platform webhook delivery"
+                );
+            });
+        }
+
+        tracing::debug!(
+            table = %table,
+            resource_id = %id,
+            event_type = %event_type,
+            webhooks = pm_webhooks.iter().filter(|w| w.accepts_event(event_type)).count(),
+            "Platform webhook event processed"
+        );
+    }
+
+    Ok(())
+}
+
+/// A new batch record from fusillade for webhook processing.
+struct NewBatch {
+    id: Uuid,
+    created_by: String,
+    endpoint: String,
+}
+
+/// Poll for newly created batches and create `batch.created` webhook deliveries.
+///
+/// Queries fusillade for recent batches that don't yet have a `batch.created`
+/// delivery record, then creates deliveries for all eligible platform webhooks.
+///
+/// Uses runtime-checked `sqlx::query()` because the fusillade schema is managed
+/// by an external crate and not available to sqlx's compile-time validation.
+async fn process_new_batches(conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>) -> anyhow::Result<()> {
+    // Find recent batches without a batch.created delivery
+    let rows = sqlx::query_as::<_, (Uuid, String, String)>(
+        r#"
+        SELECT b.id, b.created_by, b.endpoint
+        FROM fusillade.batches b
+        LEFT JOIN webhook_deliveries wd
+            ON wd.resource_id = b.id AND wd.event_type = 'batch.created'
+        WHERE wd.id IS NULL
+          AND b.created_at > now() - interval '5 minutes'
+        ORDER BY b.created_at
+        LIMIT 100
+        "#,
+    )
+    .fetch_all(&mut **conn)
+    .await?;
+
+    let new_batches: Vec<NewBatch> = rows
+        .into_iter()
+        .map(|(id, created_by, endpoint)| NewBatch { id, created_by, endpoint })
+        .collect();
+
+    if new_batches.is_empty() {
+        return Ok(());
+    }
+
+    tracing::info!(count = new_batches.len(), "Found new batches for webhook delivery");
+
+    let pm_webhooks = {
+        let mut repo = Webhooks::new(&mut *conn);
+        repo.get_enabled_platform_webhooks().await?
+    };
+
+    if pm_webhooks.is_empty() {
+        return Ok(());
+    }
+
+    let event_type = WebhookEventType::BatchCreated;
+
+    for batch in &new_batches {
+        if batch.created_by.is_empty() {
+            tracing::debug!(
+                batch_id = %batch.id,
+                "Skipping batch webhook delivery for empty creator"
+            );
+            continue;
+        }
+
+        let user_id: Uuid = match batch.created_by.parse() {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    batch_id = %batch.id,
+                    created_by = %batch.created_by,
+                    "Failed to parse batch.created_by as UUID; skipping batch for webhook delivery"
+                );
+                continue;
+            }
+        };
+
+        let event = WebhookEvent::batch_created(batch.id, user_id, &batch.endpoint);
+        let payload = serde_json::to_value(&event)?;
+
+        let mut repo = Webhooks::new(&mut *conn);
+        for webhook in pm_webhooks.iter().filter(|w| w.accepts_event(event_type)) {
+            let delivery_request = WebhookDeliveryCreateDBRequest {
+                webhook_id: webhook.id,
+                event_id: Uuid::new_v4(),
+                event_type: event_type.to_string(),
+                payload: payload.clone(),
+                resource_id: Some(batch.id),
+                next_attempt_at: None,
+            };
+
+            let _ = repo.try_create_delivery(&delivery_request).await.inspect_err(|e| {
+                crate::background_error!(
+                    NOTIFICATIONS, "delivery_create", Warning,
+                    error = %e,
+                    webhook_id = %webhook.id,
+                    batch_id = %batch.id,
+                    "Failed to create batch.created webhook delivery"
+                );
+            });
         }
     }
 
@@ -353,7 +650,7 @@ async fn send_email_notifications(
         match users.get_bulk(user_ids).await {
             Ok(u) => u,
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to fetch users for email notifications");
+                crate::background_error!(NOTIFICATIONS, "user_fetch", Warning, error = %e, "Failed to fetch users for email notifications");
                 return;
             }
         }
@@ -376,7 +673,8 @@ async fn send_email_notifications(
             .send_batch_completion_email(&user.email, Some(name), info, is_first_batch)
             .await
         {
-            tracing::warn!(
+            crate::background_error!(
+                NOTIFICATIONS, "email_send", Warning,
                 batch_id = %info.batch_id,
                 email = %user.email,
                 error = %e,
@@ -397,7 +695,8 @@ async fn send_email_notifications(
         if is_first_batch {
             let mut users = Users::new(&mut *conn);
             if let Err(e) = users.mark_first_batch_email_sent(info.user_id).await {
-                tracing::warn!(
+                crate::background_error!(
+                    NOTIFICATIONS, "mark_email_sent", Warning,
                     user_id = %info.user_id,
                     error = %e,
                     "Failed to mark first batch email as sent"
@@ -422,12 +721,13 @@ async fn process_auto_topups(
     provider: &dyn PaymentProvider,
     conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
     email_service: Option<&EmailService>,
+    credits_config: &crate::config::CreditsConfig,
 ) {
     // 1. Get users with auto top-up configured
     let candidates = {
         let mut users = Users::new(&mut *conn);
         users.users_with_auto_topup_enabled().await.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "Failed to fetch auto-topup eligible users");
+            crate::background_error!(AUTO_TOPUP, "eligible_fetch", Warning, error = %e, "Failed to fetch auto-topup eligible users");
             vec![]
         })
     };
@@ -436,21 +736,10 @@ async fn process_auto_topups(
         return;
     }
 
-    // 2. Always refresh balances for auto-topup candidates.
-    //    Unlike low-balance notifications (which use a margin-based heuristic), auto-topup
-    //    needs accurate balances because a stale checkpoint can cause us to miss charges entirely.
-    //    The candidate set is typically small, so the cost of refreshing all is negligible.
-    let all_ids: Vec<Uuid> = candidates.iter().map(|u| u.id).collect();
-
-    let refreshed = {
-        let mut credits = Credits::new(&mut *conn);
-        credits.get_users_balances_bulk(&all_ids, Some(1)).await.unwrap_or_else(|e| {
-            tracing::warn!(error = %e, "Failed to refresh balances for auto-topup users");
-            Default::default()
-        })
-    };
-
-    let balance_for = |u: &AutoTopupUser| -> Option<rust_decimal::Decimal> { refreshed.get(&u.id).copied().or(u.checkpoint_balance) };
+    // 2. The balance read model is total and folded synchronously by every
+    //    charging writer, so the checkpoint balance is current as of the
+    //    last committed charge.
+    let balance_for = |u: &AutoTopupUser| -> Option<rust_decimal::Decimal> { u.checkpoint_balance };
 
     // 3. Filter to users below their threshold
     let to_charge: Vec<_> = candidates
@@ -476,8 +765,7 @@ async fn process_auto_topups(
         match credits.get_monthly_auto_topup_spend_bulk(&limit_user_ids).await {
             Ok(spends) => spends,
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to batch-fetch monthly auto-topup spend, aborting auto-topup run");
-                counter!("dwctl_auto_topup_errors_total", "stage" => "monthly_limit_check").increment(1);
+                crate::background_error!(AUTO_TOPUP, "monthly_spend_fetch", Error, error = %e, "Failed to batch-fetch monthly auto-topup spend, aborting auto-topup run");
                 return;
             }
         }
@@ -510,11 +798,11 @@ async fn process_auto_topups(
                         .send_auto_topup_limit_reached_email(&user.email, Some(name), &monthly_limit, &balance)
                         .await
                     {
-                        tracing::warn!(user_id = %user.id, error = %e, "Failed to send auto top-up limit reached email");
+                        crate::background_error!(AUTO_TOPUP, "email_send", Warning, user_id = %user.id, error = %e, "Failed to send auto top-up limit reached email");
                     } else {
                         let mut users = Users::new(&mut *conn);
                         let _ = users.mark_auto_topup_limit_notification_sent(&[user.id]).await.inspect_err(
-                            |e| tracing::warn!(user_id = %user.id, error = %e, "Failed to mark auto-topup limit notification as sent"),
+                            |e| crate::background_error!(AUTO_TOPUP, "mark_limit_notified", Warning, user_id = %user.id, error = %e, "Failed to mark auto-topup limit notification as sent"),
                         );
                     }
                 }
@@ -536,7 +824,7 @@ async fn process_auto_topups(
                     // Spend is back under the limit (new month or limit raised) — clear the flag
                     let mut users = Users::new(&mut *conn);
                     let _ = users.clear_auto_topup_limit_notification_sent(&[user.id]).await.inspect_err(
-                        |e| tracing::warn!(user_id = %user.id, error = %e, "Failed to clear auto-topup limit notification flag"),
+                        |e| crate::background_error!(AUTO_TOPUP, "clear_limit_flag", Warning, user_id = %user.id, error = %e, "Failed to clear auto-topup limit notification flag"),
                     );
                 }
                 (user.auto_topup_amount, "Automatic top-up")
@@ -572,33 +860,119 @@ async fn process_auto_topups(
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!(user_id = %user.id, error = %e, "Failed to check auto-topup idempotency");
-                    counter!("dwctl_auto_topup_errors_total", "stage" => "idempotency_check").increment(1);
+                    crate::background_error!(AUTO_TOPUP, "idempotency_check", Error, user_id = %user.id, error = %e, "Failed to check auto-topup idempotency");
                     continue;
                 }
             }
+        }
+
+        // Invoice-billed accounts branch off before any card is involved.
+        //
+        // They accrue the top-up onto their next invoice and get the credits
+        // now: this is post-pay, so the balance has to be restored immediately
+        // or an invoice-billed account would sit at zero until month end with
+        // auto top-up unable to do anything about it. Stripe raises, emails and
+        // chases one invoice per period covering everything accrued in it.
+        //
+        // Deliberately skips `get_default_payment_method`: these accounts may
+        // have no card at all, and the card-decline machinery below (soft/hard
+        // decline backoff, "auto top-up disabled" emails) describes a failure
+        // mode that cannot happen here. Non-payment of an invoice is a
+        // collections problem, on Stripe's dunning schedule, not a decline.
+        if user.invoicing_enabled {
+            match provider
+                .accrue_invoice_item(amount_cents, &user.payment_provider_id, description, &source_id)
+                .await
+            {
+                Ok(invoice_item_id) => {
+                    tracing::info!(
+                        user_id = %user.id,
+                        %invoice_item_id,
+                        amount_cents,
+                        "Accrued auto top-up onto the account's next invoice"
+                    );
+                }
+                Err(e) => {
+                    crate::background_error!(
+                        AUTO_TOPUP, "invoice_accrual", Error,
+                        user_id = %user.id,
+                        error = %e,
+                        "Failed to accrue auto top-up onto the next invoice"
+                    );
+                    continue;
+                }
+            }
+
+            let request = CreditTransactionCreateDBRequest {
+                user_id: user.id,
+                transaction_type: CreditTransactionType::Purchase,
+                amount: charge_amount,
+                source_id,
+                description: Some(description.to_string()),
+                fusillade_batch_id: None,
+                api_key_id: None,
+            };
+            if let Err(e) = Credits::new(&mut *conn).create_transaction(&request).await {
+                // The accrual landed at the provider, so the customer will be
+                // invoiced for credits they never received. Needs manual repair,
+                // hence Critical rather than a quiet warning.
+                crate::background_error!(
+                    AUTO_TOPUP, "invoice_credit_grant", Critical,
+                    user_id = %user.id,
+                    error = %e,
+                    "Accrued an invoice item but failed to grant the credits"
+                );
+            }
+            continue;
         }
 
         // Fetch the customer's default payment method from the provider
         let payment_method_id = match provider.get_default_payment_method(&user.payment_provider_id).await {
             Ok(Some(pm_id)) => pm_id,
             Ok(None) => {
-                tracing::warn!(user_id = %user.id, "No default payment method found, skipping auto top-up");
-                counter!("dwctl_auto_topup_charge_failures_total").increment(1);
+                tracing::warn!(user_id = %user.id, "No default payment method found, disabling auto top-up");
+                let transition_applied = match Users::new(&mut *conn).disable_auto_topup_after_hard_decline(user.id).await {
+                    Ok(applied) => applied,
+                    Err(e) => {
+                        crate::background_error!(
+                            AUTO_TOPUP, "decline_state", Error,
+                            user_id = %user.id,
+                            error = %e,
+                            "Failed to disable auto top-up without a default payment method"
+                        );
+                        continue;
+                    }
+                };
+
+                if !transition_applied {
+                    tracing::info!(
+                        user_id = %user.id,
+                        "Missing payment method was already handled by another poller"
+                    );
+                    continue;
+                }
+
                 if let Some(email_svc) = email_service {
                     let name = user.display_name.as_deref().unwrap_or(&user.username);
                     if let Err(e) = email_svc
-                        .send_auto_topup_failed_email(&user.email, Some(name), &user.auto_topup_amount, &user.auto_topup_threshold)
+                        .send_auto_topup_disabled_email(&user.email, Some(name), &user.auto_topup_amount, &user.auto_topup_threshold)
                         .await
                     {
-                        tracing::warn!(user_id = %user.id, error = %e, "Failed to send auto top-up failure email");
+                        crate::background_error!(AUTO_TOPUP, "email_send", Warning, user_id = %user.id, error = %e, "Failed to send auto top-up disabled email");
                     }
                 }
                 continue;
             }
             Err(e) => {
-                tracing::warn!(user_id = %user.id, error = %e, "Failed to fetch default payment method");
-                counter!("dwctl_auto_topup_errors_total", "stage" => "payment_method_lookup").increment(1);
+                crate::background_error!(AUTO_TOPUP, "payment_method_lookup", Error, user_id = %user.id, error = %e, "Failed to fetch default payment method");
+                if let Err(state_error) = Users::new(&mut *conn).pause_auto_topup_after_provider_failure(user.id).await {
+                    crate::background_error!(
+                        AUTO_TOPUP, "provider_backoff_state", Error,
+                        user_id = %user.id,
+                        error = %state_error,
+                        "Failed to pause auto top-up after payment method lookup failure"
+                    );
+                }
                 continue;
             }
         };
@@ -609,20 +983,123 @@ async fn process_auto_topups(
             .await
         {
             Ok(id) => id,
-            Err(e) => {
+            // Another caller is already charging this exact source_id (the provider
+            // rejected our idempotency key as in-flight). That charge will land, so
+            // this is a no-op, not a payment failure - don't count it or email the user.
+            Err(PaymentError::AlreadyProcessed) => {
+                tracing::debug!(user_id = %user.id, "Auto top-up already in flight elsewhere, skipping");
+                continue;
+            }
+            Err(PaymentError::AutoTopupDeclined(kind)) => {
                 tracing::warn!(
+                    user_id = %user.id,
+                    decline_kind = ?kind,
+                    "Auto top-up payment was declined"
+                );
+
+                let transition_applied = {
+                    let mut users = Users::new(&mut *conn);
+                    match kind {
+                        AutoTopupDeclineKind::Soft => {
+                            users
+                                .apply_auto_topup_soft_decline(user.id, user.auto_topup_soft_failure_count)
+                                .await
+                        }
+                        AutoTopupDeclineKind::Hard => users.disable_auto_topup_after_hard_decline(user.id).await,
+                    }
+                };
+
+                let transition_applied = match transition_applied {
+                    Ok(applied) => applied,
+                    Err(e) => {
+                        crate::background_error!(
+                            AUTO_TOPUP, "decline_state", Error,
+                            user_id = %user.id,
+                            error = %e,
+                            "Failed to persist auto top-up decline state"
+                        );
+                        continue;
+                    }
+                };
+
+                if !transition_applied {
+                    tracing::info!(
+                        user_id = %user.id,
+                        "Auto top-up decline was already handled by another poller"
+                    );
+                    continue;
+                }
+
+                let disabled = kind == AutoTopupDeclineKind::Hard || user.auto_topup_soft_failure_count > 0;
+                if disabled {
+                    let decline_kind = match kind {
+                        AutoTopupDeclineKind::Soft => "soft",
+                        AutoTopupDeclineKind::Hard => "hard",
+                    };
+                    counter!("dwctl_auto_topup_decline_disabled_total", "kind" => decline_kind).increment(1);
+                } else {
+                    counter!("dwctl_auto_topup_decline_paused_total").increment(1);
+                }
+
+                if let Some(email_svc) = email_service {
+                    let name = user.display_name.as_deref().unwrap_or(&user.username);
+                    let email_result = if disabled {
+                        email_svc
+                            .send_auto_topup_disabled_email(&user.email, Some(name), &user.auto_topup_amount, &user.auto_topup_threshold)
+                            .await
+                    } else {
+                        email_svc
+                            .send_auto_topup_retry_email(&user.email, Some(name), &user.auto_topup_amount, &user.auto_topup_threshold)
+                            .await
+                    };
+
+                    if let Err(e) = email_result {
+                        crate::background_error!(
+                            AUTO_TOPUP, "email_send", Warning,
+                            user_id = %user.id,
+                            error = %e,
+                            "Failed to send auto top-up decline email"
+                        );
+                    }
+                }
+                continue;
+            }
+            Err(e) => {
+                crate::background_error!(
+                    AUTO_TOPUP, "charge", Warning,
                     user_id = %user.id,
                     error = %e,
                     "Failed to charge auto top-up"
                 );
-                counter!("dwctl_auto_topup_charge_failures_total").increment(1);
+
+                let transition_applied = match Users::new(&mut *conn).pause_auto_topup_after_provider_failure(user.id).await {
+                    Ok(applied) => applied,
+                    Err(state_error) => {
+                        crate::background_error!(
+                            AUTO_TOPUP, "provider_backoff_state", Error,
+                            user_id = %user.id,
+                            error = %state_error,
+                            "Failed to pause auto top-up after provider failure"
+                        );
+                        continue;
+                    }
+                };
+
+                if !transition_applied {
+                    tracing::info!(
+                        user_id = %user.id,
+                        "Auto top-up provider failure was already handled by another poller"
+                    );
+                    continue;
+                }
+
                 if let Some(email_svc) = email_service {
                     let name = user.display_name.as_deref().unwrap_or(&user.username);
                     if let Err(e) = email_svc
                         .send_auto_topup_failed_email(&user.email, Some(name), &user.auto_topup_amount, &user.auto_topup_threshold)
                         .await
                     {
-                        tracing::warn!(user_id = %user.id, error = %e, "Failed to send auto top-up failure email");
+                        crate::background_error!(AUTO_TOPUP, "email_send", Warning, user_id = %user.id, error = %e, "Failed to send auto top-up failure email");
                     }
                 }
                 continue;
@@ -640,6 +1117,22 @@ async fn process_auto_topups(
             api_key_id: None,
         };
 
+        // Charge succeeded above (`charge_auto_topup` returned Ok), so the card has
+        // been charged regardless of what happens with the credit-transaction insert
+        // below. Mark verified now for the onwards rate-limit tier.
+        if let Err(e) = Users::new(&mut *conn).reset_auto_topup_failure_state(user.id).await {
+            crate::background_error!(
+                AUTO_TOPUP, "decline_state_reset", Warning,
+                user_id = %user.id,
+                error = %e,
+                "Failed to reset auto top-up decline state after a successful charge"
+            );
+        }
+
+        if let Err(e) = Users::new(&mut *conn).set_verified(user.id).await {
+            crate::background_error!(AUTO_TOPUP, "mark_verified", Warning, user_id = %user.id, error = %e, "Failed to mark user verified after auto top-up");
+        }
+
         let mut credits = Credits::new(&mut *conn);
         match credits.create_transaction(&request).await {
             Ok(_) => {
@@ -656,8 +1149,17 @@ async fn process_auto_topups(
                         .send_auto_topup_success_email(&user.email, Some(name), &charge_amount, &user.auto_topup_threshold, &new_balance)
                         .await
                     {
-                        tracing::warn!(user_id = %user.id, error = %e, "Failed to send auto top-up success email");
+                        crate::background_error!(AUTO_TOPUP, "email_send", Warning, user_id = %user.id, error = %e, "Failed to send auto top-up success email");
                     }
+                }
+                // First-payment match (no-op unless enabled and this is the user's
+                // first ever payment). The bonus lands on the same user being charged.
+                // Best-effort: never let the bonus undo the recorded purchase.
+                if let Err(e) = credits
+                    .grant_first_payment_match(credits_config.first_payment_match_up_to, user.id, charge_amount, &request.source_id)
+                    .await
+                {
+                    crate::background_error!(AUTO_TOPUP, "first_payment_match", Critical, user_id = %user.id, error = %e, "First-payment match failed after auto top-up; purchase unaffected, grant manually if needed");
                 }
             }
             Err(crate::db::errors::DbError::UniqueViolation { constraint, .. })
@@ -667,15 +1169,15 @@ async fn process_auto_topups(
                 tracing::info!(user_id = %user.id, "Auto top-up credit transaction already exists (race), treating as success");
             }
             Err(e) => {
-                tracing::error!(
+                crate::background_error!(
+                    AUTO_TOPUP, "credit_record", Critical,
                     user_id = %user.id,
                     payment_intent_id = %payment_intent_id,
                     amount = %user.auto_topup_amount,
                     error = %e,
-                    "CRITICAL: Auto top-up payment succeeded but credit transaction failed. \
+                    "Auto top-up payment succeeded but credit transaction failed. \
                      User was charged but did not receive credits. Manual reconciliation required."
                 );
-                counter!("dwctl_auto_topup_credit_failures_total").increment(1);
                 // Do NOT send "payment failed" email here — the payment actually succeeded.
                 // The user was charged but credits weren't recorded due to a DB error.
                 // The CRITICAL log + metric above should trigger an alert for manual reconciliation.
@@ -684,14 +1186,493 @@ async fn process_auto_topups(
     }
 }
 
+/// Send low-balance notification emails to the given users.
+async fn send_low_balance_notifications(
+    email_service: &EmailService,
+    users: &[&LowBalanceUser],
+    balance_for: &impl Fn(&LowBalanceUser) -> Option<rust_decimal::Decimal>,
+    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
+) {
+    let mut sent_ids = Vec::new();
+
+    for user in users {
+        let Some(balance) = balance_for(user) else { continue };
+        let name = user.display_name.as_deref().unwrap_or(&user.username);
+
+        if let Err(e) = email_service.send_low_balance_email(&user.email, Some(name), &balance).await {
+            crate::background_error!(
+                NOTIFICATIONS, "email_send", Warning,
+                user_id = %user.id,
+                email = %user.email,
+                error = %e,
+                "Failed to send low-balance notification email"
+            );
+            continue;
+        }
+
+        tracing::info!(user_id = %user.id, email = %user.email, balance = %balance, "Sent low-balance notification");
+        sent_ids.push(user.id);
+    }
+
+    // Bulk-mark all successfully sent notifications
+    if !sent_ids.is_empty() {
+        let mut users_repo = Users::new(&mut *conn);
+        if let Err(e) = users_repo.mark_low_balance_notification_sent(&sent_ids).await {
+            crate::background_error!(NOTIFICATIONS, "mark_low_balance_sent", Warning, error = %e, "Failed to mark low-balance notifications as sent");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::models::users::Role;
-    use crate::config::DummyConfig;
+    use crate::config::{CreditsConfig, DummyConfig};
     use crate::payment_providers;
     use rust_decimal::Decimal;
     use sqlx::PgPool;
+
+    async fn configure_auto_topup_decline_test_user(pool: &PgPool, user_id: Uuid, customer_id: &str, failure_count: i32) {
+        sqlx::query!(
+            r#"
+            UPDATE users
+            SET auto_topup_amount = 25.0,
+                auto_topup_threshold = 10.0,
+                auto_topup_monthly_limit = 100.0,
+                auto_topup_soft_failure_count = $2,
+                auto_topup_retry_after = CASE
+                    WHEN $2 = 0 THEN NULL
+                    ELSE NOW() - INTERVAL '1 minute'
+                END,
+                payment_provider_id = $3
+            WHERE id = $1
+            "#,
+            user_id,
+            failure_count,
+            customer_id,
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    fn dummy_payment_provider() -> Box<dyn PaymentProvider> {
+        payment_providers::create_provider(crate::config::PaymentConfig::Dummy(DummyConfig {
+            amount: Decimal::new(100, 0),
+        }))
+    }
+
+    /// The whole point of the flag: an invoice-billed account gets its credits
+    /// immediately (post-pay) without any card being involved. `cus_test_soft_decline`
+    /// is the dummy provider's "this card always declines" customer, so if the
+    /// branch leaked into the card path this would decline instead of crediting.
+    #[sqlx::test]
+    async fn test_process_auto_topups_invoices_instead_of_charging(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_soft_decline", 0).await;
+        sqlx::query!("UPDATE users SET invoicing_enabled = true WHERE id = $1", user.id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        let credited = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM credits_transactions WHERE user_id = $1 AND source_id LIKE 'auto_topup_%'",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(credited, 1, "credits are granted at accrual, not on payment");
+
+        // None of the card-decline machinery may have run: there is no card.
+        let state = sqlx::query!(
+            "SELECT auto_topup_amount, auto_topup_soft_failure_count, auto_topup_retry_after FROM users WHERE id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state.auto_topup_amount, Some(25.0), "auto top-up must stay enabled");
+        assert_eq!(state.auto_topup_soft_failure_count, 0);
+        assert!(state.auto_topup_retry_after.is_none(), "must not be paused for a decline");
+    }
+
+    /// The flag defaults false, so every existing account keeps the card path.
+    #[sqlx::test]
+    async fn test_process_auto_topups_defaults_to_charging_a_card(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_soft_decline", 0).await;
+
+        let invoicing = sqlx::query_scalar!("SELECT invoicing_enabled FROM users WHERE id = $1", user.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(!invoicing, "new accounts are not invoice-billed");
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        // Took the card path and hit the decline, rather than silently invoicing.
+        let state = sqlx::query_scalar!("SELECT auto_topup_soft_failure_count FROM users WHERE id = $1", user.id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(state, 1, "unchanged behaviour for card-billed accounts");
+    }
+
+    #[sqlx::test]
+    async fn test_process_auto_topups_first_soft_decline_pauses_without_charging(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_soft_decline", 0).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        let state = sqlx::query!(
+            r#"
+            SELECT auto_topup_amount, auto_topup_threshold,
+                   auto_topup_soft_failure_count, auto_topup_retry_after
+            FROM users WHERE id = $1
+            "#,
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state.auto_topup_amount, Some(25.0));
+        assert_eq!(state.auto_topup_threshold, Some(10.0));
+        assert_eq!(state.auto_topup_soft_failure_count, 1);
+        assert!(state.auto_topup_retry_after > Some(Utc::now()));
+
+        let transaction_count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM credits_transactions WHERE user_id = $1 AND source_id LIKE 'auto_topup_%'",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(transaction_count, 0);
+    }
+
+    #[sqlx::test]
+    async fn test_process_auto_topups_second_soft_decline_disables_without_charging(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_soft_decline", 1).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        let state = sqlx::query!(
+            "SELECT auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit FROM users WHERE id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state.auto_topup_amount, None);
+        assert_eq!(state.auto_topup_threshold, None);
+        assert_eq!(state.auto_topup_monthly_limit, None);
+    }
+
+    #[sqlx::test]
+    async fn test_process_auto_topups_hard_decline_disables_immediately(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_hard_decline", 0).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        let state = sqlx::query!(
+            "SELECT auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit FROM users WHERE id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state.auto_topup_amount, None);
+        assert_eq!(state.auto_topup_threshold, None);
+        assert_eq!(state.auto_topup_monthly_limit, None);
+    }
+
+    #[sqlx::test]
+    async fn test_process_auto_topups_provider_error_pauses_without_advancing_decline_state(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_provider_error", 1).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        let state = sqlx::query!(
+            "SELECT auto_topup_soft_failure_count, auto_topup_retry_after FROM users WHERE id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state.auto_topup_soft_failure_count, 1);
+        assert!(state.auto_topup_retry_after > Some(Utc::now()));
+
+        let transaction_count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM credits_transactions WHERE user_id = $1 AND source_id LIKE 'auto_topup_%'",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(transaction_count, 0);
+    }
+
+    #[sqlx::test]
+    async fn test_process_auto_topups_payment_method_lookup_error_pauses_without_advancing_decline_state(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_payment_method_lookup_error", 0).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        let state = sqlx::query!(
+            "SELECT auto_topup_soft_failure_count, auto_topup_retry_after FROM users WHERE id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state.auto_topup_soft_failure_count, 0);
+        assert!(state.auto_topup_retry_after > Some(Utc::now()));
+    }
+
+    #[sqlx::test]
+    async fn test_process_auto_topups_without_payment_method_disables_auto_topup(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_no_payment_method", 0).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        let state = sqlx::query!(
+            r#"
+            SELECT auto_topup_amount, auto_topup_threshold, auto_topup_monthly_limit,
+                   auto_topup_soft_failure_count, auto_topup_retry_after
+            FROM users WHERE id = $1
+            "#,
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state.auto_topup_amount, None);
+        assert_eq!(state.auto_topup_threshold, None);
+        assert_eq!(state.auto_topup_monthly_limit, None);
+        assert_eq!(state.auto_topup_soft_failure_count, 0);
+        assert_eq!(state.auto_topup_retry_after, None);
+    }
+
+    #[sqlx::test]
+    async fn test_process_auto_topups_success_resets_soft_decline_state(pool: PgPool) {
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+        configure_auto_topup_decline_test_user(&pool, user.id, "cus_test_success_after_decline", 1).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(dummy_payment_provider().as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+
+        let state = sqlx::query!(
+            "SELECT auto_topup_soft_failure_count, auto_topup_retry_after FROM users WHERE id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(state.auto_topup_soft_failure_count, 0);
+        assert_eq!(state.auto_topup_retry_after, None);
+
+        let transaction_count = sqlx::query_scalar!(
+            "SELECT COUNT(*) FROM credits_transactions WHERE user_id = $1 AND source_id LIKE 'auto_topup_%'",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(transaction_count, 1);
+    }
+
+    fn background_batch_notification() -> fusillade::batch::BatchNotification {
+        let now = Utc::now();
+        fusillade::batch::BatchNotification {
+            batch: fusillade::Batch {
+                id: fusillade::BatchId(Uuid::new_v4()),
+                file_id: Some(fusillade::FileId(Uuid::new_v4())),
+                created_at: now,
+                metadata: None,
+                service_tier: Some("background".to_string()),
+                completion_window: None,
+                endpoint: "/v1/chat/completions".to_string(),
+                output_file_id: None,
+                error_file_id: None,
+                created_by: Uuid::new_v4().to_string(),
+                expires_at: None,
+                cancelling_at: None,
+                errors: None,
+                total_requests: 1,
+                pending_requests: 0,
+                in_progress_requests: 0,
+                completed_requests: 1,
+                failed_requests: 0,
+                canceled_requests: 0,
+                requests_started_at: Some(now),
+                finalizing_at: Some(now),
+                completed_at: Some(now),
+                failed_at: None,
+                cancelled_at: None,
+                deleted_at: None,
+                notification_sent_at: Some(now),
+                api_key_id: None,
+            },
+            model: "model".to_string(),
+            input_file_name: None,
+            input_file_description: None,
+        }
+    }
+
+    #[test]
+    fn background_batch_notification_uses_the_tier_as_its_window_label() {
+        let notification = background_batch_notification();
+
+        let info = BatchNotificationInfo::try_from_batch(&notification).unwrap();
+        assert_eq!(info.completion_window, "background");
+    }
+
+    #[test]
+    #[should_panic(expected = "non-background batch must have a completion window")]
+    fn sla_batch_notification_requires_a_completion_window() {
+        let mut notification = background_batch_notification();
+        notification.batch.service_tier = None;
+        notification.batch.expires_at = Some(Utc::now());
+
+        let _ = BatchNotificationInfo::try_from_batch(&notification);
+    }
+
+    /// Provider that reports the charge as already in flight elsewhere, the way
+    /// Stripe answers a duplicate idempotency key with 409 `idempotency_key_in_use`.
+    ///
+    /// Only the two methods `process_auto_topups` actually calls are implemented.
+    struct AlreadyChargingProvider;
+
+    #[async_trait::async_trait]
+    impl PaymentProvider for AlreadyChargingProvider {
+        async fn accrue_invoice_item(&self, _: i64, _: &str, _: &str, _: &str) -> crate::payment_providers::Result<String> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn charge_auto_topup(&self, _: i64, _: &str, _: &str, _: &str) -> crate::payment_providers::Result<String> {
+            Err(PaymentError::AlreadyProcessed)
+        }
+
+        async fn get_default_payment_method(&self, customer_id: &str) -> crate::payment_providers::Result<Option<String>> {
+            Ok(Some(format!("pm_{customer_id}")))
+        }
+
+        async fn create_checkout_session(
+            &self,
+            _: &crate::payment_providers::CheckoutPayer,
+            _: Option<&str>,
+            _: &str,
+            _: &str,
+        ) -> crate::payment_providers::Result<String> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn get_payment_session(&self, _: &str) -> crate::payment_providers::Result<crate::payment_providers::PaymentSession> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn process_payment_session(&self, _: &PgPool, _: &str, _: &CreditsConfig) -> crate::payment_providers::Result<()> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn validate_webhook(
+            &self,
+            _: &axum::http::HeaderMap,
+            _: &str,
+        ) -> crate::payment_providers::Result<Option<crate::payment_providers::WebhookEvent>> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn process_webhook_event(
+            &self,
+            _: &PgPool,
+            _: &crate::payment_providers::WebhookEvent,
+            _: &CreditsConfig,
+        ) -> crate::payment_providers::Result<()> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn create_billing_portal_session(&self, _: &str, _: &str) -> crate::payment_providers::Result<String> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn create_setup_checkout_session(
+            &self,
+            _: &crate::payment_providers::CheckoutPayer,
+            _: &str,
+            _: &str,
+        ) -> crate::payment_providers::Result<String> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn create_auto_topup_checkout_session(
+            &self,
+            _: &crate::payment_providers::CheckoutPayer,
+            _: &str,
+            _: &str,
+        ) -> crate::payment_providers::Result<String> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn process_auto_topup_session(
+            &self,
+            _: &PgPool,
+            _: &str,
+        ) -> crate::payment_providers::Result<crate::payment_providers::AutoTopupSetupResult> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn customer_has_address(&self, _: &str) -> crate::payment_providers::Result<bool> {
+            unimplemented!("not called by process_auto_topups")
+        }
+        async fn create_customer(&self, _: &str, _: Option<&str>) -> crate::payment_providers::Result<String> {
+            unimplemented!("not called by process_auto_topups")
+        }
+    }
+
+    #[sqlx::test]
+    async fn test_process_auto_topups_skips_when_charge_already_in_flight(pool: PgPool) {
+        // A concurrent sweep on another replica already owns this charge. We must
+        // skip without crediting the user, rather than treating it as a failure.
+        let user = crate::test::utils::create_test_user(&pool, Role::StandardUser).await;
+
+        sqlx::query!(
+            r#"UPDATE users SET
+                auto_topup_amount = 25.0,
+                auto_topup_threshold = 10.0,
+                payment_provider_id = 'cus_test_456'
+            WHERE id = $1"#,
+            user.id
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut conn = pool.acquire().await.unwrap();
+        process_auto_topups(&AlreadyChargingProvider, &mut conn, None, &CreditsConfig::default()).await;
+
+        // No credit transaction: the replica that won the race writes it, not us.
+        let count = sqlx::query!(
+            "SELECT COUNT(*) as \"count!\" FROM credits_transactions WHERE user_id = $1",
+            user.id
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(count.count, 0, "must not credit the user when another replica owns the charge");
+    }
 
     #[sqlx::test]
     async fn test_process_auto_topups_charges_below_threshold(pool: PgPool) {
@@ -718,7 +1699,7 @@ mod tests {
         }));
 
         let mut conn = pool.acquire().await.unwrap();
-        process_auto_topups(provider.as_ref(), &mut conn, None).await;
+        process_auto_topups(provider.as_ref(), &mut conn, None, &CreditsConfig::default()).await;
 
         // Verify a credit transaction was created
         let txn = sqlx::query!("SELECT amount, source_id FROM credits_transactions WHERE user_id = $1", user.id)
@@ -770,7 +1751,7 @@ mod tests {
             amount: Decimal::new(100, 0),
         }));
 
-        process_auto_topups(provider.as_ref(), &mut conn, None).await;
+        process_auto_topups(provider.as_ref(), &mut conn, None, &CreditsConfig::default()).await;
 
         // Should only have the seed transaction, no auto-topup
         let count = sqlx::query!("SELECT COUNT(*) as count FROM credits_transactions WHERE user_id = $1", user.id)
@@ -803,8 +1784,8 @@ mod tests {
 
         // Run twice
         let mut conn = pool.acquire().await.unwrap();
-        process_auto_topups(provider.as_ref(), &mut conn, None).await;
-        process_auto_topups(provider.as_ref(), &mut conn, None).await;
+        process_auto_topups(provider.as_ref(), &mut conn, None, &CreditsConfig::default()).await;
+        process_auto_topups(provider.as_ref(), &mut conn, None, &CreditsConfig::default()).await;
 
         // Should only have one transaction (idempotent via source_id)
         let count = sqlx::query!(
@@ -878,7 +1859,7 @@ mod tests {
         }));
 
         let mut conn = pool.acquire().await.unwrap();
-        process_auto_topups(provider.as_ref(), &mut conn, None).await;
+        process_auto_topups(provider.as_ref(), &mut conn, None, &CreditsConfig::default()).await;
 
         let count = sqlx::query!(
             "SELECT COUNT(*) as count FROM credits_transactions WHERE user_id = $1 AND source_id LIKE 'auto_topup_%'",
@@ -946,7 +1927,7 @@ mod tests {
         }));
 
         let mut conn = pool.acquire().await.unwrap();
-        process_auto_topups(provider.as_ref(), &mut conn, None).await;
+        process_auto_topups(provider.as_ref(), &mut conn, None, &CreditsConfig::default()).await;
 
         // Should have charged a partial amount ($15) instead of skipping
         let rows = sqlx::query!(
@@ -1017,7 +1998,7 @@ mod tests {
         }));
 
         let mut conn = pool.acquire().await.unwrap();
-        process_auto_topups(provider.as_ref(), &mut conn, None).await;
+        process_auto_topups(provider.as_ref(), &mut conn, None, &CreditsConfig::default()).await;
 
         let count = sqlx::query!(
             "SELECT COUNT(*) as count FROM credits_transactions WHERE user_id = $1 AND source_id LIKE 'auto_topup_%'",
@@ -1031,41 +2012,5 @@ mod tests {
             1,
             "Should NOT have charged (limit fully exhausted, zero headroom)"
         );
-    }
-}
-
-/// Send low-balance notification emails to the given users.
-async fn send_low_balance_notifications(
-    email_service: &EmailService,
-    users: &[&LowBalanceUser],
-    balance_for: &impl Fn(&LowBalanceUser) -> Option<rust_decimal::Decimal>,
-    conn: &mut sqlx::pool::PoolConnection<sqlx::Postgres>,
-) {
-    let mut sent_ids = Vec::new();
-
-    for user in users {
-        let Some(balance) = balance_for(user) else { continue };
-        let name = user.display_name.as_deref().unwrap_or(&user.username);
-
-        if let Err(e) = email_service.send_low_balance_email(&user.email, Some(name), &balance).await {
-            tracing::warn!(
-                user_id = %user.id,
-                email = %user.email,
-                error = %e,
-                "Failed to send low-balance notification email"
-            );
-            continue;
-        }
-
-        tracing::info!(user_id = %user.id, email = %user.email, balance = %balance, "Sent low-balance notification");
-        sent_ids.push(user.id);
-    }
-
-    // Bulk-mark all successfully sent notifications
-    if !sent_ids.is_empty() {
-        let mut users_repo = Users::new(&mut *conn);
-        if let Err(e) = users_repo.mark_low_balance_notification_sent(&sent_ids).await {
-            tracing::warn!(error = %e, "Failed to mark low-balance notifications as sent");
-        }
     }
 }

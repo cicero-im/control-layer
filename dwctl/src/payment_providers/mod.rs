@@ -8,7 +8,10 @@ use axum::http::StatusCode;
 use rust_decimal::Decimal;
 use sqlx::PgPool;
 
-use crate::{UserId, api::models::users::CurrentUser, config::PaymentConfig};
+use crate::{
+    UserId,
+    config::{CreditsConfig, PaymentConfig},
+};
 
 pub mod dummy;
 pub mod stripe;
@@ -31,6 +34,13 @@ pub fn create_provider(config: PaymentConfig) -> Box<dyn PaymentProvider> {
 /// Result type for payment provider operations
 pub type Result<T> = std::result::Result<T, PaymentError>;
 
+/// Whether an automatic top-up decline may be retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoTopupDeclineKind {
+    Soft,
+    Hard,
+}
+
 /// Errors that can occur during payment processing
 #[derive(Debug, thiserror::Error)]
 pub enum PaymentError {
@@ -51,6 +61,23 @@ pub enum PaymentError {
 
     #[error("User does not have a payment provider customer ID")]
     NoCustomerId,
+
+    #[error("Automatic top-up payment was declined: {0:?}")]
+    AutoTopupDeclined(AutoTopupDeclineKind),
+
+    /// The session references a user this plane has never heard of, which in a
+    /// multi-region deployment overwhelmingly means it belongs to another
+    /// region: Stripe delivers account-level events to *every* configured
+    /// endpoint regardless of which plane created the session, so with one
+    /// Stripe account and two planes each receives the other's events as a
+    /// matter of course.
+    ///
+    /// Maps to 404, which is the honest answer for the front-channel
+    /// `PATCH /payments/{id}` caller. The webhook handler deliberately acks it
+    /// with 200 instead — see the arm there — because Stripe must be told to
+    /// stop redelivering an event this plane can never process.
+    #[error("Payment session references a user unknown to this plane: {0}")]
+    UnknownReference(String),
 }
 
 impl From<PaymentError> for StatusCode {
@@ -59,6 +86,12 @@ impl From<PaymentError> for StatusCode {
             PaymentError::PaymentNotCompleted => StatusCode::PAYMENT_REQUIRED,
             PaymentError::InvalidData(_) | PaymentError::NoCustomerId => StatusCode::BAD_REQUEST,
             PaymentError::AlreadyProcessed => StatusCode::OK,
+            // NOT ok here. A 2xx belongs to the webhook, where it stops Stripe
+            // redelivering; this mapping also serves the front-channel
+            // PATCH /payments/{id}, where reporting success for a session we
+            // cannot process would be a lie to the caller.
+            PaymentError::UnknownReference(_) => StatusCode::NOT_FOUND,
+            PaymentError::AutoTopupDeclined(_) => StatusCode::PAYMENT_REQUIRED,
             PaymentError::ProviderApi(_) | PaymentError::Database(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -116,6 +149,13 @@ pub struct WebhookEvent {
     pub session_id: Option<String>,
 }
 
+/// The entity paying for a checkout session (individual user or org).
+pub struct CheckoutPayer {
+    pub id: UserId,
+    pub email: String,
+    pub payment_provider_id: Option<String>,
+}
+
 /// Abstract payment provider interface
 ///
 /// Implementors provide payment processing capabilities for different providers
@@ -127,14 +167,14 @@ pub trait PaymentProvider: Send + Sync {
     /// Returns a URL that the user should be redirected to for payment.
     ///
     /// # Arguments
-    /// * `db_pool` - Database connection pool
-    /// * `user` - The authenticated user making the payment
-    /// * `creditee_id` - Optional user ID to credit (for admin granting credits to another user)
+    /// * `payer` - The billing target paying for the checkout (individual or org)
+    /// * `creditee_id` - Optional user ID to credit (for admin granting credits to another user).
+    ///   If None, the payer is also the creditee.
     /// * `cancel_url` - URL to redirect to if payment is cancelled
     /// * `success_url` - URL to redirect to if payment succeeds
     async fn create_checkout_session(
         &self,
-        user: &CurrentUser,
+        payer: &CheckoutPayer,
         creditee_id: Option<&str>,
         cancel_url: &str,
         success_url: &str,
@@ -145,11 +185,38 @@ pub trait PaymentProvider: Send + Sync {
     /// Fetches the payment session from the provider and returns validated details.
     async fn get_payment_session(&self, session_id: &str) -> Result<PaymentSession>;
 
-    /// Process a completed payment session
+    /// Create a setup-mode checkout session that verifies and saves a payment
+    /// method without charging it.
+    ///
+    /// Used by onboarding's "Add Payment Method" step: the user proves a real
+    /// card (and clears the unverified rate-limit tier) without having to buy
+    /// credits first. Returns the hosted checkout URL.
+    ///
+    /// Distinct from `create_auto_topup_checkout_session`, which is also
+    /// setup-mode but carries auto-top-up-specific consent copy and is only
+    /// reachable from the auto-top-up flow.
+    ///
+    /// # Arguments
+    /// * `payer` - The billing target being verified (individual or org)
+    /// * `cancel_url` - URL to redirect to if the user cancels
+    /// * `success_url` - URL to redirect to on success
+    async fn create_setup_checkout_session(&self, payer: &CheckoutPayer, cancel_url: &str, success_url: &str) -> Result<String>;
+
+    /// Process a completed checkout session
     ///
     /// This is idempotent - calling multiple times with the same session_id
     /// should not create duplicate transactions.
-    async fn process_payment_session(&self, db_pool: &PgPool, session_id: &str) -> Result<()>;
+    ///
+    /// Handles both checkout modes, dispatching on the session the provider
+    /// fetches: `payment` sessions credit the account, `setup` sessions save the
+    /// verified payment method and grant signup credits. The caller (the
+    /// `PATCH /payments/{id}` front channel and the webhook path alike) does not
+    /// know which mode a session id belongs to, so the dispatch lives here.
+    ///
+    /// `credits_config` carries credit-system settings (e.g. the first-payment
+    /// match promotion) applied as part of processing, so the provider can act on
+    /// the session it already fetched rather than the caller re-fetching it.
+    async fn process_payment_session(&self, db_pool: &PgPool, session_id: &str, credits_config: &CreditsConfig) -> Result<()>;
 
     /// Validate and extract webhook event from raw request data
     ///
@@ -161,16 +228,19 @@ pub trait PaymentProvider: Send + Sync {
     ///
     /// This is called after validate_webhook succeeds.
     /// Should be idempotent - processing the same event multiple times should be safe.
-    async fn process_webhook_event(&self, db_pool: &PgPool, event: &WebhookEvent) -> Result<()>;
+    ///
+    /// `credits_config` is forwarded to payment processing (see
+    /// `process_payment_session`).
+    async fn process_webhook_event(&self, db_pool: &PgPool, event: &WebhookEvent, credits_config: &CreditsConfig) -> Result<()>;
 
     /// Create a billing portal session for customer self-service
     ///
     /// Returns a URL that the user should be redirected to for managing their billing.
     ///
     /// # Arguments
-    /// * `user` - The authenticated user requesting portal access
+    /// * `customer_id` - The payment provider customer ID
     /// * `return_url` - The complete URL to redirect to after the customer is done (e.g., "https://example.com/cost-management")
-    async fn create_billing_portal_session(&self, user: &CurrentUser, return_url: &str) -> Result<String>;
+    async fn create_billing_portal_session(&self, customer_id: &str, return_url: &str) -> Result<String>;
 
     /// Create a checkout session for auto top-up setup
     ///
@@ -178,10 +248,10 @@ pub trait PaymentProvider: Send + Sync {
     /// for future off-session charges. Returns the checkout URL.
     ///
     /// # Arguments
-    /// * `user` - The authenticated user
+    /// * `payer` - The billing target (individual or org)
     /// * `cancel_url` - URL to redirect to if the user cancels
     /// * `success_url` - URL to redirect to on success
-    async fn create_auto_topup_checkout_session(&self, user: &CurrentUser, cancel_url: &str, success_url: &str) -> Result<String>;
+    async fn create_auto_topup_checkout_session(&self, payer: &CheckoutPayer, cancel_url: &str, success_url: &str) -> Result<String>;
 
     /// Validate and process an auto top-up checkout session
     ///
@@ -192,6 +262,33 @@ pub trait PaymentProvider: Send + Sync {
     /// Unlike `process_payment_session`, this does not create a credit transaction.
     /// It only validates the session so the caller can safely enable auto top-up.
     async fn process_auto_topup_session(&self, db_pool: &PgPool, session_id: &str) -> Result<AutoTopupSetupResult>;
+
+    /// Accrue `amount_cents` onto the account's next invoice instead of
+    /// charging a card now.
+    ///
+    /// For accounts with `users.invoicing_enabled` - enterprise customers whose
+    /// procurement can't pay by card on demand. The charge is parked as a
+    /// *pending* line on the provider's customer record; the provider raises,
+    /// emails and chases one invoice per billing period covering everything
+    /// accrued in it. One invoice a month, not one per top-up, which is the
+    /// point of the feature.
+    ///
+    /// Needs **no saved payment method**: these accounts may never have a card.
+    ///
+    /// This is post-pay. Credits are granted at accrual, before any money
+    /// arrives - the account is being extended credit on terms, which is why
+    /// `invoicing_enabled` is set by us after approval rather than self-served.
+    /// Waiting for payment instead would leave an invoice-billed account at a
+    /// zero balance all month, with auto top-up unable to top anything up.
+    ///
+    /// Returns the provider's line-item ID for reconciliation.
+    ///
+    /// # Arguments
+    /// * `amount_cents` - Amount to accrue in cents
+    /// * `customer_id` - Payment provider customer ID
+    /// * `description` - Line description shown on the invoice
+    /// * `idempotency_key` - Prevents the same top-up accruing twice
+    async fn accrue_invoice_item(&self, amount_cents: i64, customer_id: &str, description: &str, idempotency_key: &str) -> Result<String>;
 
     /// Charge a saved payment method off-session for auto top-up.
     ///

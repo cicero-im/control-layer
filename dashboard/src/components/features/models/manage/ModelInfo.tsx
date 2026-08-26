@@ -13,11 +13,13 @@ import {
   Check,
   Copy,
   GitMerge,
+  Trash2,
 } from "lucide-react";
 import {
   useModel,
   useEndpoint,
   useUpdateModel,
+  useModelCachePricing,
   useProbes,
   useModelComponents,
   useDaemons,
@@ -26,13 +28,22 @@ import {
 import type {
   ApiKeyPurpose,
   ModelMetadata,
+  ModelDisplayCategory,
   TrafficRoutingRule,
+  ReasoningTranslationOverrides,
 } from "../../../../api/control-layer";
-import { useAuthorization, isPlaygroundDenied } from "../../../../utils";
+import {
+  useAuthorization,
+  isPlaygroundDenied,
+  getTariffDisplayName,
+  copyToClipboard,
+} from "../../../../utils";
 import {
   ApiExamples,
   AccessManagementModal,
   UpdateModelPricingModal,
+  CachePricingModal,
+  DeleteVirtualModelModal,
 } from "../../../modals";
 import UserUsageTable from "./UserUsageTable";
 import ModelProbes from "./ModelProbes";
@@ -50,6 +61,7 @@ import { Input } from "../../../ui/input";
 import { Textarea } from "../../../ui/textarea";
 import { InfoTip } from "../../../ui/info-tip";
 import { Checkbox } from "../../../ui/checkbox";
+import { Switch } from "../../../ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "../../../ui/tabs";
 import {
   Select,
@@ -70,6 +82,10 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "../../../ui/popover";
+import {
+  ReasoningTranslationOverridesEditor,
+  normalizeReasoningTranslationOverrides,
+} from "../../reasoning";
 
 // Form schema for alias editing
 const aliasFormSchema = z.object({
@@ -85,12 +101,26 @@ const TRAFFIC_PURPOSE_OPTIONS: ApiKeyPurpose[] = [
   "playground",
 ];
 
+const DISPLAY_CATEGORY_OPTIONS: {
+  value: ModelDisplayCategory;
+  label: string;
+}[] = [
+  { value: "generation", label: "Generation" },
+  { value: "embedding", label: "Embedding" },
+  { value: "ocr", label: "OCR" },
+];
+
 const ModelInfo: React.FC = () => {
   const { modelId } = useParams<{ modelId: string }>();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const { hasPermission } = useAuthorization();
   const canManageGroups = hasPermission("manage-groups");
+  // Both `manage-groups` and `manage-models` are granted exclusively to
+  // PlatformManager (see ROLE_PERMISSIONS in utils/authorization.ts), so
+  // either permission is a PM-only gate. We keep them named explicitly so
+  // the intent is clear at the call site.
+  const canManageModels = hasPermission("manage-models");
   const canViewAnalytics = hasPermission("analytics");
   const canViewEndpoints = hasPermission("endpoints");
 
@@ -130,12 +160,14 @@ const ModelInfo: React.FC = () => {
   // Settings form state
   const [updateData, setUpdateData] = useState({
     alias: "",
+    display_name: "",
     description: "",
     model_type: "" as "CHAT" | "EMBEDDINGS" | "",
     capabilities: [] as string[],
     sanitize_responses: false,
     trusted: false,
     open_responses_adapter: true,
+    reasoning_translation_overrides: null as ReasoningTranslationOverrides | null,
     requests_per_second: null as number | null,
     burst_size: null as number | null,
     capacity: null as number | null,
@@ -144,8 +176,24 @@ const ModelInfo: React.FC = () => {
     allowed_batch_completion_windows: null as string[] | null,
     traffic_routing_rules: [] as TrafficRoutingRule[],
     metadata: null as ModelMetadata | null,
+    // Inter-attempt retry backoff. Toggling on for a standard
+    // (single-provider) model also flips fallback_enabled +
+    // fallback_with_replacement in handleSave so onwards' SelectIter
+    // actually retries (otherwise it yields exactly once).
+    backoff_enabled: false,
+    backoff_initial_ms: 100,
+    backoff_max_ms: 5000,
+    backoff_factor: 2.0,
+    backoff_jitter: "full" as "full" | "none",
+    backoff_max_total_ms: null as number | null,
+    // Total attempts incl. the first. For a single-provider model this is
+    // what lets the same provider be retried — without it (> 1) onwards caps
+    // at the provider count (1) and backoff never fires.
+    backoff_max_attempts: 3 as number | null,
   });
   const [settingsError, setSettingsError] = useState<string | null>(null);
+  const [reasoningTranslationValid, setReasoningTranslationValid] =
+    useState(true);
   const [showApiExamples, setShowApiExamples] = useState(false);
   const [isEditingAlias, setIsEditingAlias] = useState(false);
   const [aliasTruncated, setAliasTruncated] = useState(false);
@@ -156,6 +204,8 @@ const ModelInfo: React.FC = () => {
   const [showAccessModal, setShowAccessModal] = useState(false);
   const [isEditingModelDetails, setIsEditingModelDetails] = useState(false);
   const [showPricingModal, setShowPricingModal] = useState(false);
+  const [showCachePricingModal, setShowCachePricingModal] = useState(false);
+  const [showDeleteVirtualModal, setShowDeleteVirtualModal] = useState(false);
   const [aliasCopied, setAliasCopied] = useState(false);
 
   // Alias form
@@ -189,6 +239,14 @@ const ModelInfo: React.FC = () => {
     isLoading: modelLoading,
     error: modelError,
   } = useModel(modelId!, { include: includeParam });
+
+  // Cache pricing is fetched separately (admin-only endpoint), not via the model include.
+  // Gated on `manage-models` to mirror the backend's `Models:UpdateAll` gate (the same one
+  // that guards base-price edits) rather than the incidental `manage-groups` proxy.
+  const { data: cachePricing, isLoading: cachePricingLoading } =
+    useModelCachePricing(modelId!, {
+      enabled: !!modelId && canManageModels,
+    });
 
   const {
     data: endpoint,
@@ -233,12 +291,17 @@ const ModelInfo: React.FC = () => {
 
       setUpdateData({
         alias: model.alias,
+        display_name: model.display_name || "",
         description: model.description || "",
         model_type: effectiveType as "CHAT" | "EMBEDDINGS",
         capabilities: model.capabilities || [],
         sanitize_responses: model.sanitize_responses ?? false,
         trusted: model.trusted ?? false,
         open_responses_adapter: model.open_responses_adapter ?? true,
+        reasoning_translation_overrides:
+          normalizeReasoningTranslationOverrides(
+            model.reasoning_translation_overrides ?? null,
+          ),
         requests_per_second: model.requests_per_second || null,
         burst_size: model.burst_size || null,
         capacity: model.capacity || null,
@@ -248,6 +311,13 @@ const ModelInfo: React.FC = () => {
           model.allowed_batch_completion_windows ?? null,
         traffic_routing_rules: model.traffic_routing_rules || [],
         metadata: model.metadata ?? null,
+        backoff_enabled: model.fallback?.backoff != null,
+        backoff_initial_ms: model.fallback?.backoff?.initial_ms ?? 100,
+        backoff_max_ms: model.fallback?.backoff?.max_ms ?? 5000,
+        backoff_factor: model.fallback?.backoff?.factor ?? 2.0,
+        backoff_jitter: model.fallback?.backoff?.jitter ?? "full",
+        backoff_max_total_ms: model.fallback?.max_total_backoff_ms ?? null,
+        backoff_max_attempts: model.fallback?.max_attempts ?? 3,
       });
       aliasForm.reset({
         alias: model.alias,
@@ -255,6 +325,7 @@ const ModelInfo: React.FC = () => {
       setIsEditingAlias(false);
       setIsEditingModelDetails(false);
       setSettingsError(null);
+      setReasoningTranslationValid(true);
     }
   }, [model, aliasForm]);
 
@@ -262,6 +333,11 @@ const ModelInfo: React.FC = () => {
   const handleSave = async () => {
     if (!model) return;
     setSettingsError(null);
+
+    if (!reasoningTranslationValid) {
+      setSettingsError("Finish the reasoning translation override before saving.");
+      return;
+    }
 
     const normalizedTrafficRules = updateData.traffic_routing_rules.map((rule) => {
       if (rule.action.type === "redirect") {
@@ -287,10 +363,30 @@ const ModelInfo: React.FC = () => {
     }
 
     try {
+      // For standard (single-provider) models, the backoff toggle implicitly
+      // controls fallback + with_replacement too — otherwise SelectIter
+      // yields exactly once and there are no retries to delay. Composite
+      // models keep their fallback config in the Routing Configuration
+      // dialog, so we only send backoff fields here.
+      const isStandard = !model.is_composite;
+      const standardFallbackOverrides = isStandard
+        ? {
+            fallback_enabled: updateData.backoff_enabled,
+            fallback_with_replacement: updateData.backoff_enabled,
+            // Without max_attempts > 1 a single-provider pool yields once and
+            // backoff can't fire. Carry the user's value when backoff is on;
+            // clear it when off.
+            fallback_max_attempts: updateData.backoff_enabled
+              ? (updateData.backoff_max_attempts ?? 3)
+              : null,
+          }
+        : {};
+
       await updateModelMutation.mutateAsync({
         id: model.id,
         data: {
           alias: updateData.alias,
+          display_name: updateData.display_name || null,
           description: updateData.description,
           model_type:
             updateData.model_type === ""
@@ -300,6 +396,14 @@ const ModelInfo: React.FC = () => {
           sanitize_responses: updateData.sanitize_responses,
           trusted: updateData.trusted,
           open_responses_adapter: updateData.open_responses_adapter,
+          ...(isStandard
+            ? {
+                reasoning_translation_overrides:
+                  normalizeReasoningTranslationOverrides(
+                    updateData.reasoning_translation_overrides,
+                  ),
+              }
+            : {}),
           // Always include rate limiting and capacity fields to handle clearing properly
           // Send null as the actual value when clearing (not undefined)
           requests_per_second: updateData.requests_per_second,
@@ -311,6 +415,15 @@ const ModelInfo: React.FC = () => {
             updateData.allowed_batch_completion_windows,
           traffic_routing_rules: normalizedTrafficRules,
           metadata: updateData.metadata,
+          backoff_enabled: updateData.backoff_enabled,
+          backoff_initial_ms: updateData.backoff_initial_ms,
+          backoff_max_ms: updateData.backoff_max_ms,
+          backoff_factor: updateData.backoff_factor,
+          backoff_jitter: updateData.backoff_jitter,
+          backoff_max_total_ms: updateData.backoff_enabled
+            ? updateData.backoff_max_total_ms
+            : null,
+          ...standardFallbackOverrides,
         },
       });
       setIsEditingModelDetails(false);
@@ -329,12 +442,17 @@ const ModelInfo: React.FC = () => {
       const effectiveType = model.model_type || "CHAT";
       setUpdateData({
         alias: model.alias,
+        display_name: model.display_name || "",
         description: model.description || "",
         model_type: effectiveType as "CHAT" | "EMBEDDINGS",
         capabilities: model.capabilities || [],
         sanitize_responses: model.sanitize_responses ?? false,
         trusted: model.trusted ?? false,
         open_responses_adapter: model.open_responses_adapter ?? true,
+        reasoning_translation_overrides:
+          normalizeReasoningTranslationOverrides(
+            model.reasoning_translation_overrides ?? null,
+          ),
         requests_per_second: model.requests_per_second || null,
         burst_size: model.burst_size || null,
         capacity: model.capacity || null,
@@ -344,10 +462,18 @@ const ModelInfo: React.FC = () => {
           model.allowed_batch_completion_windows ?? null,
         traffic_routing_rules: model.traffic_routing_rules || [],
         metadata: model.metadata ?? null,
+        backoff_enabled: model.fallback?.backoff != null,
+        backoff_initial_ms: model.fallback?.backoff?.initial_ms ?? 100,
+        backoff_max_ms: model.fallback?.backoff?.max_ms ?? 5000,
+        backoff_factor: model.fallback?.backoff?.factor ?? 2.0,
+        backoff_jitter: model.fallback?.backoff?.jitter ?? "full",
+        backoff_max_total_ms: model.fallback?.max_total_backoff_ms ?? null,
+        backoff_max_attempts: model.fallback?.max_attempts ?? 3,
       });
     }
     setIsEditingModelDetails(false);
     setSettingsError(null);
+    setReasoningTranslationValid(true);
   };
 
   // Alias inline editing handlers
@@ -540,11 +666,11 @@ const ModelInfo: React.FC = () => {
                         type="button"
                         className="shrink-0 p-1 text-gray-400 hover:text-gray-600 transition-colors"
                         aria-label="Copy model alias"
-                        onClick={() => {
-                          navigator.clipboard.writeText(model.alias).then(() => {
+                        onClick={async () => {
+                          if (await copyToClipboard(model.alias)) {
                             setAliasCopied(true);
                             setTimeout(() => setAliasCopied(false), 1500);
-                          });
+                          }
                         }}
                       >
                         {aliasCopied ? (
@@ -637,6 +763,19 @@ const ModelInfo: React.FC = () => {
                         </TabsTrigger>
                       )}
                     </TabsList>
+                    {model.is_composite && canManageModels && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={() => setShowDeleteVirtualModal(true)}
+                        className="h-8 w-8 p-0"
+                        aria-label="Delete virtual model"
+                        title="Delete virtual model"
+                      >
+                        <Trash2 className="h-4 w-4" />
+                      </Button>
+                    )}
                   </div>
                 )}
               </div>
@@ -694,6 +833,24 @@ const ModelInfo: React.FC = () => {
                             className="font-medium"
                             placeholder="Model alias"
                           />
+                        </div>
+                        <div>
+                          <label className="text-sm text-gray-600 mb-2 block">
+                            Display Name
+                          </label>
+                          <Input
+                            value={updateData.display_name}
+                            onChange={(e) =>
+                              setUpdateData((prev) => ({
+                                ...prev,
+                                display_name: e.target.value,
+                              }))
+                            }
+                            placeholder="Human-readable name for catalog"
+                          />
+                          <p className="text-xs text-gray-400 mt-1">
+                            Shown in the model catalog instead of alias
+                          </p>
                         </div>
                         <div>
                           <label className="text-sm text-gray-600 mb-2 block">
@@ -759,17 +916,17 @@ const ModelInfo: React.FC = () => {
                             {[
                               { id: "vision", label: "Vision", tip: "Enables image upload in the playground." },
                               { id: "reasoning", label: "Reasoning", tip: "Model supports extended reasoning / chain-of-thought." },
+                              { id: "enhanced_structured_generation", label: "Enhanced Structured Generation", tip: "Model supports enhanced generation for complex schema generation." },
                             ].map((cap) => (
-                              <div key={cap.id} className="flex items-center space-x-2">
-                                <input
-                                  type="checkbox"
+                              <label key={cap.id} className="flex items-center gap-2 text-sm">
+                                <Checkbox
                                   id={`${cap.id}-capability`}
                                   checked={
                                     updateData.capabilities?.includes(cap.id) ??
                                     false
                                   }
-                                  onChange={(e) => {
-                                    const newCapabilities = e.target.checked
+                                  onCheckedChange={(checked) => {
+                                    const newCapabilities = checked
                                       ? [
                                           ...(updateData.capabilities || []),
                                           cap.id,
@@ -782,34 +939,30 @@ const ModelInfo: React.FC = () => {
                                       capabilities: newCapabilities,
                                     }));
                                   }}
-                                  className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
                                 />
-                                <label
-                                  htmlFor={`${cap.id}-capability`}
-                                  className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70 flex items-center gap-1"
-                                >
+                                <span className="text-sm font-medium leading-none flex items-center gap-1">
                                   {cap.label}
                                   <InfoTip>
                                     <p className="text-sm text-muted-foreground">
                                       {cap.tip}
                                     </p>
                                   </InfoTip>
-                                </label>
-                              </div>
+                                </span>
+                              </label>
                             ))}
                           </div>
                         </div>
                       )}
 
-                      {/* Catalog Metadata Section */}
+                      {/* Display Metadata Section */}
                       <div className="border-t pt-4">
                         <div className="flex items-center gap-1 mb-3">
                           <label className="text-sm text-gray-600 font-medium">
-                            Catalog Metadata
+                            Display Metadata
                           </label>
                           <InfoTip>
                             <p className="text-sm text-muted-foreground">
-                              Display metadata shown in the model catalog.
+                              Display metadata shown on the public models page.
                               These fields are informational and do not affect
                               model behavior.
                             </p>
@@ -818,7 +971,7 @@ const ModelInfo: React.FC = () => {
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                           <div>
                             <label className="text-sm text-gray-600 mb-2 block">
-                              Provider
+                              Provider Key
                             </label>
                             <Input
                               value={updateData.metadata?.provider ?? ""}
@@ -827,12 +980,17 @@ const ModelInfo: React.FC = () => {
                                   ...prev,
                                   metadata: {
                                     ...prev.metadata,
-                                    provider: e.target.value || undefined,
+                                    provider:
+                                      e.target.value.trim().toLowerCase() ||
+                                      undefined,
                                   },
                                 }))
                               }
-                              placeholder="e.g. OpenAI, Alibaba"
+                              placeholder="e.g. openai, anthropic, alibaba"
                             />
+                            <p className="text-xs text-gray-400 mt-1">
+                              Matches the global provider config by key.
+                            </p>
                           </div>
                           <div>
                             <label className="text-sm text-gray-600 mb-2 block">
@@ -881,6 +1039,41 @@ const ModelInfo: React.FC = () => {
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mt-4">
                           <div>
                             <label className="text-sm text-gray-600 mb-2 block">
+                              Display Category
+                            </label>
+                            <Select
+                              value={updateData.metadata?.display_category ?? "__unset__"}
+                              onValueChange={(value) =>
+                                setUpdateData((prev) => ({
+                                  ...prev,
+                                  metadata: {
+                                    ...prev.metadata,
+                                    display_category:
+                                      value === "__unset__"
+                                        ? undefined
+                                        : (value as ModelDisplayCategory),
+                                  },
+                                }))
+                              }
+                            >
+                              <SelectTrigger>
+                                <SelectValue placeholder="Use model type defaults" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                <SelectItem value="__unset__">Use model type defaults</SelectItem>
+                                {DISPLAY_CATEGORY_OPTIONS.map((option) => (
+                                  <SelectItem key={option.value} value={option.value}>
+                                    {option.label}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                            <p className="text-xs text-gray-400 mt-1">
+                              Controls which catalog tab this model appears in.
+                            </p>
+                          </div>
+                          <div>
+                            <label className="text-sm text-gray-600 mb-2 block">
                               Intelligence Index
                             </label>
                             <Input
@@ -918,6 +1111,80 @@ const ModelInfo: React.FC = () => {
                                 }))
                               }
                               placeholder="e.g. artificial_analysis"
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mt-4">
+                          <div>
+                            <label className="text-sm text-gray-600 mb-2 block">
+                              Quantization
+                            </label>
+                            <Input
+                              value={updateData.metadata?.quantization ?? ""}
+                              onChange={(e) =>
+                                setUpdateData((prev) => ({
+                                  ...prev,
+                                  metadata: {
+                                    ...prev.metadata,
+                                    quantization: e.target.value.toUpperCase() || undefined,
+                                  },
+                                }))
+                              }
+                              placeholder="e.g. FP8, FP16, INT4"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-sm text-gray-600 mb-2 block">
+                              Deployment Providers
+                            </label>
+                            <Input
+                              value={
+                                ((updateData.metadata?.extra as Record<string, unknown>)?.deployment_providers as string[] | undefined)?.join(", ") ?? ""
+                              }
+                              onChange={(e) =>
+                                setUpdateData((prev) => ({
+                                  ...prev,
+                                  metadata: {
+                                    ...prev.metadata,
+                                    extra: {
+                                      ...(prev.metadata?.extra ?? {}),
+                                      deployment_providers: e.target.value
+                                        ? e.target.value.toLowerCase().split(",").map((s) => s.trim()).filter(Boolean)
+                                        : undefined,
+                                    },
+                                  },
+                                }))
+                              }
+                              placeholder="e.g. snowflake, onwards"
+                            />
+                          </div>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-1 gap-4 mt-4">
+                          <div>
+                            <label className="text-sm text-gray-600 mb-2 block">
+                              Model Order
+                            </label>
+                            <Input
+                              type="number"
+                              step="1"
+                              value={
+                                (updateData.metadata?.extra as Record<string, unknown>)?.model_order as number ?? ""
+                              }
+                              onChange={(e) =>
+                                setUpdateData((prev) => ({
+                                  ...prev,
+                                  metadata: {
+                                    ...prev.metadata,
+                                    extra: {
+                                      ...(prev.metadata?.extra ?? {}),
+                                      model_order: e.target.value
+                                        ? parseInt(e.target.value, 10)
+                                        : undefined,
+                                    },
+                                  },
+                                }))
+                              }
+                              placeholder="Lower numbers appear first"
                             />
                           </div>
                         </div>
@@ -1087,6 +1354,22 @@ const ModelInfo: React.FC = () => {
                           )}
                         </div>
                       </div>
+
+                      {!model.is_composite && (
+                        <div className="border-t pt-4">
+                          <ReasoningTranslationOverridesEditor
+                            value={updateData.reasoning_translation_overrides}
+                            endpointDefault={endpoint?.reasoning_translation}
+                            onValidityChange={setReasoningTranslationValid}
+                            onChange={(reasoning_translation_overrides) =>
+                              setUpdateData((previous) => ({
+                                ...previous,
+                                reasoning_translation_overrides,
+                              }))
+                            }
+                          />
+                        </div>
+                      )}
 
                       {/* Batch Completion Windows Section */}
                       <div className="border-t pt-4">
@@ -1636,10 +1919,238 @@ const ModelInfo: React.FC = () => {
                           )}
                       </div>
 
+                      {/* Retry Backoff Section */}
+                      <div className="space-y-4 pt-6 border-t">
+                        <div>
+                          <h4 className="text-base font-semibold text-gray-900 flex items-center gap-2">
+                            Retry Backoff
+                            <InfoTip>
+                              <p className="text-sm text-muted-foreground">
+                                Insert an exponential delay between retry
+                                attempts on transient upstream failures
+                                (rate-limit / 5xx / network errors). For
+                                single-provider models, this also opts into
+                                same-provider retries. For composite models,
+                                this gates the wait between fallback hops
+                                configured in Routing Configuration.
+                              </p>
+                            </InfoTip>
+                          </h4>
+                          <p className="text-sm text-gray-500 mt-1">
+                            Off (default) preserves the legacy zero-delay
+                            retry behavior.
+                          </p>
+                        </div>
+
+                        <div className="flex items-center justify-between">
+                          <label className="text-sm text-gray-700">
+                            Enable backoff
+                          </label>
+                          <Switch
+                            checked={updateData.backoff_enabled}
+                            onCheckedChange={(checked) =>
+                              setUpdateData((prev) => ({
+                                ...prev,
+                                backoff_enabled: checked,
+                              }))
+                            }
+                          />
+                        </div>
+
+                        {updateData.backoff_enabled && (
+                          <div className="space-y-3 pl-4 border-l-2 border-gray-200">
+                            {/* Max attempts — only meaningful (and only
+                                settable here) for single-provider models.
+                                Composite models set failover attempts in the
+                                Routing Configuration dialog instead. */}
+                            {!model.is_composite && (
+                              <div>
+                                <label className="text-sm text-gray-600 mb-1 flex items-center gap-1">
+                                  Max attempts
+                                  <InfoTip>
+                                    <p className="text-sm text-muted-foreground">
+                                      Total tries including the first. Must be
+                                      &gt; 1 for retries to happen — a
+                                      single-provider model otherwise makes one
+                                      attempt and stops, so backoff never fires.
+                                    </p>
+                                  </InfoTip>
+                                </label>
+                                <Input
+                                  type="number"
+                                  min="2"
+                                  value={updateData.backoff_max_attempts ?? ""}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    if (val === "") {
+                                      setUpdateData((prev) => ({
+                                        ...prev,
+                                        backoff_max_attempts: null,
+                                      }));
+                                    } else {
+                                      const num = Number(val);
+                                      // Must be > 1: a single attempt means no
+                                      // retry, so backoff would never fire.
+                                      if (Number.isFinite(num) && num >= 2) {
+                                        setUpdateData((prev) => ({
+                                          ...prev,
+                                          backoff_max_attempts: Math.floor(num),
+                                        }));
+                                      }
+                                    }
+                                  }}
+                                  placeholder="3"
+                                  className="w-32"
+                                />
+                              </div>
+                            )}
+                            <div className="grid grid-cols-2 gap-3">
+                              <div>
+                                <label className="text-sm text-gray-600 mb-1 block">
+                                  Initial delay (ms)
+                                </label>
+                                <Input
+                                  type="number"
+                                  min="1"
+                                  value={updateData.backoff_initial_ms}
+                                  onChange={(e) => {
+                                    const num = Number(e.target.value);
+                                    if (Number.isFinite(num) && num >= 1) {
+                                      setUpdateData((prev) => ({
+                                        ...prev,
+                                        backoff_initial_ms: Math.floor(num),
+                                      }));
+                                    }
+                                  }}
+                                />
+                              </div>
+                              <div>
+                                <label className="text-sm text-gray-600 mb-1 block">
+                                  Max delay (ms)
+                                </label>
+                                <Input
+                                  type="number"
+                                  min="1"
+                                  value={updateData.backoff_max_ms}
+                                  onChange={(e) => {
+                                    const num = Number(e.target.value);
+                                    if (Number.isFinite(num) && num >= 1) {
+                                      setUpdateData((prev) => ({
+                                        ...prev,
+                                        backoff_max_ms: Math.floor(num),
+                                      }));
+                                    }
+                                  }}
+                                />
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-3">
+                              <div>
+                                <label className="text-sm text-gray-600 mb-1 flex items-center gap-1">
+                                  Growth factor
+                                  <InfoTip>
+                                    <p className="text-sm text-muted-foreground">
+                                      Each retry's base delay = initial ×
+                                      factor^(retry − 1), capped at max delay.
+                                    </p>
+                                  </InfoTip>
+                                </label>
+                                <Input
+                                  type="number"
+                                  step="0.1"
+                                  min="1"
+                                  value={updateData.backoff_factor}
+                                  onChange={(e) => {
+                                    const num = Number(e.target.value);
+                                    if (Number.isFinite(num) && num >= 1) {
+                                      setUpdateData((prev) => ({
+                                        ...prev,
+                                        backoff_factor: num,
+                                      }));
+                                    }
+                                  }}
+                                />
+                              </div>
+                              <div>
+                                <label className="text-sm text-gray-600 mb-1 flex items-center gap-1">
+                                  Jitter
+                                  <InfoTip>
+                                    <p className="text-sm text-muted-foreground">
+                                      <b>Full</b> samples uniformly from
+                                      [0, delay] to avoid synchronized retries.
+                                      <br />
+                                      <b>None</b> uses the exact computed delay.
+                                    </p>
+                                  </InfoTip>
+                                </label>
+                                <Select
+                                  value={updateData.backoff_jitter}
+                                  onValueChange={(v) =>
+                                    setUpdateData((prev) => ({
+                                      ...prev,
+                                      backoff_jitter: v as "full" | "none",
+                                    }))
+                                  }
+                                >
+                                  <SelectTrigger>
+                                    <SelectValue />
+                                  </SelectTrigger>
+                                  <SelectContent>
+                                    <SelectItem value="full">Full</SelectItem>
+                                    <SelectItem value="none">None</SelectItem>
+                                  </SelectContent>
+                                </Select>
+                              </div>
+                            </div>
+
+                            <div>
+                              <label className="text-sm text-gray-600 mb-1 flex items-center gap-1">
+                                Total backoff budget (ms)
+                                <InfoTip>
+                                  <p className="text-sm text-muted-foreground">
+                                    Cumulative cap across all inter-attempt
+                                    sleeps. Blank = no budget cap (max_attempts
+                                    still bounds the loop).
+                                  </p>
+                                </InfoTip>
+                              </label>
+                              <Input
+                                type="number"
+                                min="1"
+                                value={updateData.backoff_max_total_ms ?? ""}
+                                onChange={(e) => {
+                                  const val = e.target.value;
+                                  if (val === "") {
+                                    setUpdateData((prev) => ({
+                                      ...prev,
+                                      backoff_max_total_ms: null,
+                                    }));
+                                  } else {
+                                    const num = Number(val);
+                                    if (Number.isFinite(num) && num >= 1) {
+                                      setUpdateData((prev) => ({
+                                        ...prev,
+                                        backoff_max_total_ms: Math.floor(num),
+                                      }));
+                                    }
+                                  }
+                                }}
+                                placeholder="No cap"
+                                className="w-40"
+                              />
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
                       <div className="flex items-center gap-3 pt-4 border-t justify-end">
                         <Button
                           onClick={handleSave}
-                          disabled={updateModelMutation.isPending}
+                          disabled={
+                            updateModelMutation.isPending ||
+                            !reasoningTranslationValid
+                          }
                           size="sm"
                         >
                           {updateModelMutation.isPending ? (
@@ -1750,18 +2261,18 @@ const ModelInfo: React.FC = () => {
                               {[
                                 { id: "vision", label: "Vision", tip: "Enables image upload in the playground." },
                                 { id: "reasoning", label: "Reasoning", tip: "Model supports extended reasoning / chain-of-thought." },
+                                { id: "enhanced_structured_generation", label: "Enhanced Structured Generation", tip: "Model supports enhanced generation for complex schema generation." },
                               ].map((cap) => (
                                 <div key={cap.id} className="flex items-center justify-between">
-                                  <div className="flex items-center space-x-2">
-                                    <input
-                                      type="checkbox"
+                                  <label className="flex items-center gap-2 text-sm">
+                                    <Checkbox
                                       id={`${cap.id}-capability-readonly`}
                                       checked={
                                         model.capabilities?.includes(cap.id) ??
                                         false
                                       }
-                                      onChange={async (e) => {
-                                        const newCapabilities = e.target.checked
+                                      onCheckedChange={async (checked) => {
+                                        const newCapabilities = checked
                                           ? [
                                               ...(model.capabilities || []),
                                               cap.id,
@@ -1785,41 +2296,45 @@ const ModelInfo: React.FC = () => {
                                         }
                                       }}
                                       disabled={updateModelMutation.isPending}
-                                      className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 disabled:opacity-50"
                                     />
-                                    <label
-                                      htmlFor={`${cap.id}-capability-readonly`}
-                                      className="text-sm font-medium leading-none peer-disabled:cursor-not-allowed peer-disabled:opacity-70 flex items-center gap-1"
-                                    >
+                                    <span className="text-sm font-medium leading-none flex items-center gap-1">
                                       {cap.label}
                                       <InfoTip>
                                         <p className="text-sm text-muted-foreground">
                                           {cap.tip}
                                         </p>
                                       </InfoTip>
-                                    </label>
-                                  </div>
+                                    </span>
+                                  </label>
                                 </div>
                               ))}
                             </div>
                           </div>
                         )}
 
-                      {/* Catalog Metadata Display */}
+                      {/* Display Metadata */}
                       {model.metadata && (
                         <div className="border-t pt-6">
                           <div className="flex items-center gap-1 mb-3">
                             <p className="text-sm text-gray-600 font-medium">
-                              Catalog Metadata
+                              Display Metadata
                             </p>
                           </div>
                           <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                            {model.metadata.provider && (
-                              <div>
-                                <p className="text-xs text-gray-400 mb-1">Provider</p>
+                          {model.metadata.provider && (
+                            <div>
+                                <p className="text-xs text-gray-400 mb-1">Provider Key</p>
                                 <p className="text-sm font-medium">{model.metadata.provider}</p>
-                              </div>
-                            )}
+                            </div>
+                          )}
+                          {model.metadata.display_category && (
+                            <div>
+                                <p className="text-xs text-gray-400 mb-1">Display Category</p>
+                                <p className="text-sm font-medium capitalize">
+                                  {model.metadata.display_category}
+                                </p>
+                            </div>
+                          )}
                             {model.metadata.context_window != null && (
                               <div>
                                 <p className="text-xs text-gray-400 mb-1">Context Window</p>
@@ -1852,6 +2367,26 @@ const ModelInfo: React.FC = () => {
                               <div>
                                 <p className="text-xs text-gray-400 mb-1">Attribution</p>
                                 <p className="text-sm font-medium">{model.metadata.attribution}</p>
+                              </div>
+                            )}
+                            {model.metadata.quantization && (
+                              <div>
+                                <p className="text-xs text-gray-400 mb-1">Quantization</p>
+                                <p className="text-sm font-medium">{model.metadata.quantization}</p>
+                              </div>
+                            )}
+                            {model.metadata.extra?.deployment_providers && model.metadata.extra.deployment_providers.length > 0 && (
+                              <div>
+                                <p className="text-xs text-gray-400 mb-1">Deployment Providers</p>
+                                <p className="text-sm font-medium">{model.metadata.extra.deployment_providers.join(", ")}</p>
+                              </div>
+                            )}
+                            {model.metadata.extra?.model_order != null && (
+                              <div>
+                                <p className="text-xs text-gray-400 mb-1">Model Order</p>
+                                <p className="text-sm font-medium tabular-nums">
+                                  {model.metadata.extra.model_order}
+                                </p>
                               </div>
                             )}
                           </div>
@@ -1991,7 +2526,10 @@ const ModelInfo: React.FC = () => {
                                 >
                                   <div className="flex items-center gap-2 mb-2">
                                     <p className="font-medium text-sm">
-                                      {tariff.name}
+                                      {getTariffDisplayName(
+                                        tariff.api_key_purpose,
+                                        tariff.completion_window,
+                                      )}
                                     </p>
                                     <span className="text-xs text-gray-500 ml-auto">
                                       Valid from{" "}
@@ -2040,6 +2578,88 @@ const ModelInfo: React.FC = () => {
                           )}
                         </div>
                       }
+                      {/* Cache Pricing Display (admin-only; data via the dedicated endpoint) */}
+                      {canManageModels && (
+                        <div className="border-t pt-6">
+                          <div className="flex items-center justify-between mb-3">
+                            <div className="flex items-center gap-1">
+                              <p className="text-sm text-gray-600">
+                                Cache Pricing
+                              </p>
+                              <InfoTip>
+                                <p className="text-sm text-muted-foreground">
+                                  Anthropic-style prompt-cache pricing: per-TTL
+                                  write multipliers (5m / 1h / 24h), the read
+                                  multiplier, and the minimum cacheable prefix.
+                                </p>
+                              </InfoTip>
+                            </div>
+                            <Button
+                              variant="outline"
+                              size="sm"
+                              onClick={() => setShowCachePricingModal(true)}
+                              className="h-8"
+                            >
+                              <Edit className="h-3 w-3 mr-1" />
+                              {cachePricing?.enabled ? "Edit" : "Configure"}
+                            </Button>
+                          </div>
+                          {cachePricingLoading ? (
+                            <p className="text-sm text-gray-500 mt-2">
+                              Loading cache pricing...
+                            </p>
+                          ) : cachePricing?.enabled ? (
+                            <div className="bg-gray-50 rounded-lg p-3">
+                              <div className="grid grid-cols-2 gap-4 text-sm">
+                                <div>
+                                  <p className="text-xs text-gray-500">
+                                    Write 5m
+                                  </p>
+                                  <p className="font-medium">
+                                    {cachePricing.write_multiplier_5m ?? "—"}×
+                                  </p>
+                                </div>
+                                <div>
+                                  <p className="text-xs text-gray-500">
+                                    Write 1h
+                                  </p>
+                                  <p className="font-medium">
+                                    {cachePricing.write_multiplier_1h ?? "—"}×
+                                  </p>
+                                </div>
+                                <div>
+                                  <p className="text-xs text-gray-500">
+                                    Write 24h
+                                  </p>
+                                  <p className="font-medium">
+                                    {cachePricing.write_multiplier_24h ?? "—"}×
+                                  </p>
+                                </div>
+                                <div>
+                                  <p className="text-xs text-gray-500">Read</p>
+                                  <p className="font-medium">
+                                    {cachePricing.read_multiplier ?? "—"}×
+                                  </p>
+                                </div>
+                                <div>
+                                  <p className="text-xs text-gray-500">
+                                    Min prefix tokens
+                                  </p>
+                                  <p className="font-medium">
+                                    {cachePricing.min_prefix_tokens?.toLocaleString() ??
+                                      "—"}
+                                  </p>
+                                </div>
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-sm text-gray-500 mt-2">
+                              Cache pricing not configured. Click "Configure" to
+                              enable.
+                            </p>
+                          )}
+                        </div>
+                      )}
 
                       {/* Rate Limiting & Capacity Display - only show for Platform Managers */}
                       {canManageGroups &&
@@ -2440,6 +3060,25 @@ const ModelInfo: React.FC = () => {
         modelName={model.alias}
         onClose={() => setShowPricingModal(false)}
       />
+      <CachePricingModal
+        isOpen={showCachePricingModal}
+        modelId={model.id}
+        modelName={model.alias}
+        onClose={() => setShowCachePricingModal(false)}
+      />
+
+      {/* Delete Virtual Model Modal */}
+      {model.is_composite && (
+        <DeleteVirtualModelModal
+          isOpen={showDeleteVirtualModal}
+          onClose={() => setShowDeleteVirtualModal(false)}
+          onSuccess={() => navigate(fromUrl || "/models/manage")}
+          modelId={model.id}
+          modelAlias={model.alias}
+          modelName={model.model_name}
+          componentCount={components?.length ?? 0}
+        />
+      )}
     </div>
   );
 };

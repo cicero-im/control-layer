@@ -15,7 +15,9 @@
                 "REQUESTVIEWER",
                 "STANDARDUSER",
                 "BILLINGMANAGER",
-                "BATCHAPIUSER"
+                "BATCHAPIUSER",
+                "CONNECTIONSUSER",
+                "BACKGROUNDINFERENCEUSER"
               ]
             }
           }

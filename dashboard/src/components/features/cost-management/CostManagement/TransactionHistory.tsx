@@ -41,6 +41,7 @@ import type { Transaction } from "@/api/control-layer";
 import { useUserBalance, useTransactions, useUser } from "@/api/control-layer";
 import { useSettings } from "@/contexts";
 import { formatDollars } from "@/utils/money.ts";
+import { getServiceTierLabel } from "@/utils/serviceTier";
 import { useDebounce } from "@/hooks/useDebounce";
 
 export type AddFundsConfig =
@@ -122,7 +123,9 @@ export function TransactionHistory({
     return transactionsResponse?.data || [];
   }, [transactionsResponse]);
 
-  const totalCount = transactionsResponse?.total_count ?? 0;
+  // No total count from the server (computing one would scan whole filtered
+  // histories); pagination is driven by whether a next page exists.
+  const hasMore = transactionsResponse?.has_more ?? false;
   const pageStartBalance = transactionsResponse?.page_start_balance ?? 0;
 
   // Compute balance_after for each transaction
@@ -178,39 +181,24 @@ export function TransactionHistory({
       return baseDescription;
     }
 
-    // For batches, show "Source Batch - Priority: X requests" format
-    // A transaction is a batch if it has a batch_id
-    const isBatch = tx.batch_id;
-    if (isBatch) {
+    // Human label for the service tier.
+    const tierKey = tx.service_tier ?? (tx.batch_id ? "batch" : "realtime");
+    const tierLabel = getServiceTierLabel(tierKey);
+    // Aggregated tiers have a batch_id — show the request count rather than a
+    // single model name.
+    if (tx.batch_id) {
       const requestCount = tx.batch_request_count || 0;
       const requestsText = requestCount > 0 ? `: ${requestCount} requests` : "";
-
-      // Determine source label: "Frontend" for frontend origin, "API" for everything else
-      const source = tx.request_origin === "frontend" ? "Frontend" : "API";
-
-      // Format priority - should always be present for batches
-      let priorityText = "";
-      if (tx.batch_sla) {
-        priorityText = ` - ${tx.batch_sla}`;
-      }
-
-      return `${source} Batch${priorityText}${requestsText}`;
+      return `${tierLabel}${requestsText}`;
     }
 
-    // For non-batch usage, extract model and tokens from description
-    // Expected format: "API usage: ModelName (X input + Y output tokens)"
-    const match = baseDescription.match(/^API usage:\s*(.+)$/i);
-    const details = match ? match[1] : baseDescription;
+    // Non-batch (realtime / flex): show the model, dropping the token counts.
+    // Description format: "API usage: ModelName (X input + Y output tokens)"
+    const match = baseDescription.match(/^API usage:\s*(.+?)\s*\(/i);
+    const model = match ? match[1] : baseDescription.replace(/^API usage:\s*/i, "");
 
-    // Determine category prefix based on request_origin
-    const category =
-      tx.request_origin === "frontend" ? "Playground" : "Realtime API";
-
-    return `${category}: ${details}`;
+    return `${tierLabel}: ${model}`;
   };
-
-  // Calculate total pages from server response
-  const totalPages = Math.ceil(totalCount / pagination.pageSize);
 
   const hasActiveFilters =
     transactionType !== "all" || dateRange !== undefined || searchTerm !== "";
@@ -308,8 +296,17 @@ export function TransactionHistory({
             <p
               className={`text-sm mt-1 ${filterUserId && filterUserId !== userId ? "text-red-600 font-semibold" : "text-gray-600"}`}
             >
-              Showing transactions for user{" "}
-              <span className="font-medium">{displayUser.email}</span>
+              Showing transactions for{" "}
+              {displayUser.user_type === "organization" ? (
+                <span className="font-medium">
+                  {displayUser.display_name || displayUser.username}
+                </span>
+              ) : (
+                <>
+                  user{" "}
+                  <span className="font-medium">{displayUser.email}</span>
+                </>
+              )}
             </p>
           )}
         </div>
@@ -451,9 +448,7 @@ export function TransactionHistory({
           {/* Filter Status */}
           {hasActiveFilters && (
             <div className="text-sm text-doubleword-neutral-600">
-              Showing {totalCount} filtered transaction
-              {totalCount !== 1 ? "s" : ""} (page {pagination.page} of{" "}
-              {totalPages || 1})
+              Showing filtered transactions (page {pagination.page})
             </div>
           )}
         </div>
@@ -588,15 +583,20 @@ export function TransactionHistory({
         )}
 
         {/* Pagination Controls */}
-        {totalCount > 0 && (
+        {(transactions.length > 0 || pagination.page > 1) && (
           <div className="flex items-center justify-between border-t border-doubleword-neutral-200 pt-2">
             <div className="text-sm text-doubleword-neutral-600">
-              Showing {pagination.queryParams.skip + 1} to{" "}
-              {Math.min(
-                pagination.queryParams.skip + pagination.pageSize,
-                totalCount,
-              )}{" "}
-              of {totalCount} transactions
+              {transactions.length > 0 ? (
+                <>
+                  Showing {pagination.queryParams.skip + 1} to{" "}
+                  {pagination.queryParams.skip + transactions.length}{" "}
+                  transactions
+                </>
+              ) : (
+                // Reachable by paging past the end (e.g. filters changed on a
+                // deep page); the controls stay so the user can navigate back.
+                <>No transactions on this page</>
+              )}
             </div>
             <div className="flex items-center gap-2">
               <Button
@@ -617,13 +617,13 @@ export function TransactionHistory({
                 Previous
               </Button>
               <div className="text-sm text-doubleword-neutral-600">
-                Page {pagination.page} of {totalPages}
+                Page {pagination.page}
               </div>
               <Button
                 variant="outline"
                 size="sm"
                 onClick={() => pagination.handlePageChange(pagination.page + 1)}
-                disabled={pagination.page >= totalPages}
+                disabled={!hasMore}
               >
                 Next
                 <ChevronRight className="w-4 h-4" />

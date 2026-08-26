@@ -24,6 +24,7 @@ import type {
   AddFundsRequest,
   Role,
   ModelType,
+  ProviderDisplayConfig,
 } from "../types";
 import usersDataRaw from "./users.json";
 import groupsDataRaw from "./groups.json";
@@ -91,8 +92,44 @@ const groupsData = groupsDataRaw as Group[];
 const endpointsData = endpointsDataRaw as Endpoint[];
 const modelsData = modelsDataRaw.data as Model[];
 const apiKeysData = apiKeysDataRaw as ApiKey[];
+
+// Next calendar-aligned UTC reset boundary for a usage-limit interval; null
+// for one-off caps. Mirrors the backend's date_trunc semantics (and the
+// spendCap.ts helper — duplicated so mocks stay free of component imports).
+function nextCapResetIso(interval: string | null): string | null {
+  if (!interval) return null;
+  const now = new Date();
+  const y = now.getUTCFullYear();
+  const m = now.getUTCMonth();
+  const d = now.getUTCDate();
+  switch (interval) {
+    case "daily":
+      return new Date(Date.UTC(y, m, d + 1)).toISOString();
+    case "weekly": {
+      const dow = now.getUTCDay();
+      const daysUntilMonday = dow === 0 ? 1 : 8 - dow;
+      return new Date(Date.UTC(y, m, d + daysUntilMonday)).toISOString();
+    }
+    case "monthly":
+      return new Date(Date.UTC(y, m + 1, 1)).toISOString();
+    default:
+      return null;
+  }
+}
 const transactionsData = transactionsDataRaw as Transaction[];
 const organizationsData = organizationsDataRaw as unknown as Organization[];
+let providerDisplayConfigsData: ProviderDisplayConfig[] = [
+  {
+    provider_key: "openai",
+    display_name: "OpenAI",
+    icon: "openai",
+    model_count: 2,
+    configured: true,
+    created_by: "550e8400-e29b-41d4-a716-446655440000",
+    created_at: "2026-03-31T09:00:00Z",
+    updated_at: "2026-03-31T09:00:00Z",
+  },
+];
 
 // Mock organization members
 const orgMembersData: Record<string, OrganizationMember[]> = {
@@ -103,6 +140,7 @@ const orgMembersData: Record<string, OrganizationMember[]> = {
       role: "owner",
       status: "active",
       created_at: "2025-01-15T10:00:00Z",
+      can_manage_keys: true,
     },
     {
       id: "mem-002",
@@ -110,6 +148,7 @@ const orgMembersData: Record<string, OrganizationMember[]> = {
       role: "member",
       status: "active",
       created_at: "2025-02-01T10:00:00Z",
+      can_manage_keys: false,
     },
     {
       id: "mem-003",
@@ -117,6 +156,7 @@ const orgMembersData: Record<string, OrganizationMember[]> = {
       status: "pending",
       created_at: "2025-06-01T10:00:00Z",
       invite_email: "newuser@acme.com",
+      can_manage_keys: false,
     },
   ],
   "org-550e8400-0002": [
@@ -126,6 +166,7 @@ const orgMembersData: Record<string, OrganizationMember[]> = {
       role: "owner",
       status: "active",
       created_at: "2025-03-20T14:00:00Z",
+      can_manage_keys: true,
     },
   ],
 };
@@ -232,12 +273,12 @@ function resolveComponents(modelId: string): import("../types").ModelComponent[]
 
 // Model tariff data - maps model ID to tariffs
 const modelTariffs: Record<string, ModelTariff[]> = {
-  // Qwen3.5-397B-A17B-FP8 — Realtime $0.60/$3.60 per M
+  // Qwen3.5-397B-A17B-FP8 — realtime $0.60/$3.60 per M
   "d1a2b3c4-e5f6-4a7b-8c9d-0e1f2a3b4c5d": [
     {
       id: "tariff-001",
       deployed_model_id: "d1a2b3c4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
-      name: "Realtime",
+      name: "realtime",
       input_price_per_token: "0.0000006",
       output_price_per_token: "0.0000036",
       valid_from: "2025-09-15T00:00:00Z",
@@ -249,7 +290,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-002",
       deployed_model_id: "d1a2b3c4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
-      name: "Batch (24h)",
+      name: "batch",
       input_price_per_token: "0.0000003",
       output_price_per_token: "0.0000018",
       valid_from: "2025-09-15T00:00:00Z",
@@ -261,7 +302,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-003",
       deployed_model_id: "d1a2b3c4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
-      name: "Batch (1h)",
+      name: "async",
       input_price_per_token: "0.00000045",
       output_price_per_token: "0.0000027",
       valid_from: "2025-09-15T00:00:00Z",
@@ -283,12 +324,12 @@ const modelTariffs: Record<string, ModelTariff[]> = {
       is_active: true,
     },
   ],
-  // Qwen3.5-35B-A3B-FP8 — Realtime $0.25/$2.00 per M
+  // Qwen3.5-35B-A3B-FP8 — realtime $0.25/$2.00 per M
   "d2a3b4c5-e6f7-4a8b-9c0d-1e2f3a4b5c6d": [
     {
       id: "tariff-005",
       deployed_model_id: "d2a3b4c5-e6f7-4a8b-9c0d-1e2f3a4b5c6d",
-      name: "Realtime",
+      name: "realtime",
       input_price_per_token: "0.00000025",
       output_price_per_token: "0.000002",
       valid_from: "2025-09-15T00:00:00Z",
@@ -300,7 +341,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-006",
       deployed_model_id: "d2a3b4c5-e6f7-4a8b-9c0d-1e2f3a4b5c6d",
-      name: "Batch (24h)",
+      name: "batch",
       input_price_per_token: "0.000000125",
       output_price_per_token: "0.000001",
       valid_from: "2025-09-15T00:00:00Z",
@@ -312,7 +353,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-007",
       deployed_model_id: "d2a3b4c5-e6f7-4a8b-9c0d-1e2f3a4b5c6d",
-      name: "Batch (1h)",
+      name: "async",
       input_price_per_token: "0.0000001875",
       output_price_per_token: "0.0000015",
       valid_from: "2025-09-15T00:00:00Z",
@@ -334,12 +375,12 @@ const modelTariffs: Record<string, ModelTariff[]> = {
       is_active: true,
     },
   ],
-  // openai/gpt-oss-20b — Realtime $0.04/$0.30 per M
+  // openai/gpt-oss-20b — realtime $0.04/$0.30 per M
   "d3a4b5c6-e7f8-4a9b-0c1d-2e3f4a5b6c7d": [
     {
       id: "tariff-009",
       deployed_model_id: "d3a4b5c6-e7f8-4a9b-0c1d-2e3f4a5b6c7d",
-      name: "Realtime",
+      name: "realtime",
       input_price_per_token: "0.00000004",
       output_price_per_token: "0.0000003",
       valid_from: "2025-11-01T00:00:00Z",
@@ -351,7 +392,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-010",
       deployed_model_id: "d3a4b5c6-e7f8-4a9b-0c1d-2e3f4a5b6c7d",
-      name: "Batch (24h)",
+      name: "batch",
       input_price_per_token: "0.00000002",
       output_price_per_token: "0.00000015",
       valid_from: "2025-11-01T00:00:00Z",
@@ -363,7 +404,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-011",
       deployed_model_id: "d3a4b5c6-e7f8-4a9b-0c1d-2e3f4a5b6c7d",
-      name: "Batch (1h)",
+      name: "async",
       input_price_per_token: "0.00000003",
       output_price_per_token: "0.000000225",
       valid_from: "2025-11-01T00:00:00Z",
@@ -385,12 +426,12 @@ const modelTariffs: Record<string, ModelTariff[]> = {
       is_active: true,
     },
   ],
-  // Qwen3-VL-235B-A22B-Instruct-FP8 — Realtime $0.60/$1.20 per M
+  // Qwen3-VL-235B-A22B-Instruct-FP8 — realtime $0.60/$1.20 per M
   "d4a5b6c7-e8f9-4a0b-1c2d-3e4f5a6b7c8d": [
     {
       id: "tariff-013",
       deployed_model_id: "d4a5b6c7-e8f9-4a0b-1c2d-3e4f5a6b7c8d",
-      name: "Realtime",
+      name: "realtime",
       input_price_per_token: "0.0000006",
       output_price_per_token: "0.0000012",
       valid_from: "2025-08-20T00:00:00Z",
@@ -402,7 +443,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-014",
       deployed_model_id: "d4a5b6c7-e8f9-4a0b-1c2d-3e4f5a6b7c8d",
-      name: "Batch (24h)",
+      name: "batch",
       input_price_per_token: "0.0000003",
       output_price_per_token: "0.0000006",
       valid_from: "2025-08-20T00:00:00Z",
@@ -414,7 +455,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-015",
       deployed_model_id: "d4a5b6c7-e8f9-4a0b-1c2d-3e4f5a6b7c8d",
-      name: "Batch (1h)",
+      name: "async",
       input_price_per_token: "0.00000045",
       output_price_per_token: "0.0000009",
       valid_from: "2025-08-20T00:00:00Z",
@@ -436,12 +477,12 @@ const modelTariffs: Record<string, ModelTariff[]> = {
       is_active: true,
     },
   ],
-  // Qwen3-VL-30B-A3B-Instruct-FP8 — Realtime $0.16/$0.80 per M
+  // Qwen3-VL-30B-A3B-Instruct-FP8 — realtime $0.16/$0.80 per M
   "d5a6b7c8-e9f0-4a1b-2c3d-4e5f6a7b8c9d": [
     {
       id: "tariff-017",
       deployed_model_id: "d5a6b7c8-e9f0-4a1b-2c3d-4e5f6a7b8c9d",
-      name: "Realtime",
+      name: "realtime",
       input_price_per_token: "0.00000016",
       output_price_per_token: "0.0000008",
       valid_from: "2025-08-20T00:00:00Z",
@@ -453,7 +494,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-018",
       deployed_model_id: "d5a6b7c8-e9f0-4a1b-2c3d-4e5f6a7b8c9d",
-      name: "Batch (24h)",
+      name: "batch",
       input_price_per_token: "0.00000008",
       output_price_per_token: "0.0000004",
       valid_from: "2025-08-20T00:00:00Z",
@@ -465,7 +506,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-019",
       deployed_model_id: "d5a6b7c8-e9f0-4a1b-2c3d-4e5f6a7b8c9d",
-      name: "Batch (1h)",
+      name: "async",
       input_price_per_token: "0.00000012",
       output_price_per_token: "0.0000006",
       valid_from: "2025-08-20T00:00:00Z",
@@ -487,12 +528,12 @@ const modelTariffs: Record<string, ModelTariff[]> = {
       is_active: true,
     },
   ],
-  // Qwen3-14B-FP8 — Realtime $0.05/$0.60 per M
+  // Qwen3-14B-FP8 — realtime $0.05/$0.60 per M
   "d6a7b8c9-e0f1-4a2b-3c4d-5e6f7a8b9c0d": [
     {
       id: "tariff-021",
       deployed_model_id: "d6a7b8c9-e0f1-4a2b-3c4d-5e6f7a8b9c0d",
-      name: "Realtime",
+      name: "realtime",
       input_price_per_token: "0.00000005",
       output_price_per_token: "0.0000006",
       valid_from: "2025-07-10T00:00:00Z",
@@ -504,7 +545,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-022",
       deployed_model_id: "d6a7b8c9-e0f1-4a2b-3c4d-5e6f7a8b9c0d",
-      name: "Batch (24h)",
+      name: "batch",
       input_price_per_token: "0.000000025",
       output_price_per_token: "0.0000003",
       valid_from: "2025-07-10T00:00:00Z",
@@ -516,7 +557,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-023",
       deployed_model_id: "d6a7b8c9-e0f1-4a2b-3c4d-5e6f7a8b9c0d",
-      name: "Batch (1h)",
+      name: "async",
       input_price_per_token: "0.0000000375",
       output_price_per_token: "0.00000045",
       valid_from: "2025-07-10T00:00:00Z",
@@ -538,12 +579,12 @@ const modelTariffs: Record<string, ModelTariff[]> = {
       is_active: true,
     },
   ],
-  // Qwen3-Embedding-8B — Realtime $0.04/$0.00 per M
+  // Qwen3-Embedding-8B — realtime $0.04/$0.00 per M
   "d7a8b9c0-e1f2-4a3b-4c5d-6e7f8a9b0c1d": [
     {
       id: "tariff-025",
       deployed_model_id: "d7a8b9c0-e1f2-4a3b-4c5d-6e7f8a9b0c1d",
-      name: "Realtime",
+      name: "realtime",
       input_price_per_token: "0.00000004",
       output_price_per_token: "0",
       valid_from: "2025-07-10T00:00:00Z",
@@ -555,7 +596,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-026",
       deployed_model_id: "d7a8b9c0-e1f2-4a3b-4c5d-6e7f8a9b0c1d",
-      name: "Batch (24h)",
+      name: "batch",
       input_price_per_token: "0.00000002",
       output_price_per_token: "0",
       valid_from: "2025-07-10T00:00:00Z",
@@ -577,12 +618,12 @@ const modelTariffs: Record<string, ModelTariff[]> = {
       is_active: true,
     },
   ],
-  // Qwen3.5-9B — Realtime $0.10/$0.40 per M, Batch $0.05/$0.20 per M
+  // Qwen3.5-9B — realtime $0.10/$0.40 per M, batch $0.05/$0.20 per M
   "d8b9c0d1-e2f3-4a4b-5c6d-7e8f9a0b1c2d": [
     {
       id: "tariff-028",
       deployed_model_id: "d8b9c0d1-e2f3-4a4b-5c6d-7e8f9a0b1c2d",
-      name: "Realtime",
+      name: "realtime",
       input_price_per_token: "0.0000001",
       output_price_per_token: "0.0000004",
       valid_from: "2026-03-02T00:00:00Z",
@@ -594,7 +635,7 @@ const modelTariffs: Record<string, ModelTariff[]> = {
     {
       id: "tariff-029",
       deployed_model_id: "d8b9c0d1-e2f3-4a4b-5c6d-7e8f9a0b1c2d",
-      name: "Batch (24h)",
+      name: "batch",
       input_price_per_token: "0.00000005",
       output_price_per_token: "0.0000002",
       valid_from: "2026-03-02T00:00:00Z",
@@ -946,6 +987,7 @@ export const handlers = [
       auto_topup_threshold: null,
       has_auto_topup_payment_method: false,
       auto_topup_monthly_limit: null,
+      zero_data_retention: false,
     };
     return HttpResponse.json(newUser, { status: 201 });
   }),
@@ -983,12 +1025,18 @@ export const handlers = [
     const url = new URL(request.url);
     const skip = parseInt(url.searchParams.get("skip") || "0", 10);
     const limit = parseInt(url.searchParams.get("limit") || "10", 10);
+    // Server-side holder filter: pagination/total_count cover the filtered
+    // set, mirroring the real API.
+    const createdBy = url.searchParams.get("created_by");
+    const filtered = createdBy
+      ? apiKeysData.filter((k) => k.created_by === createdBy)
+      : apiKeysData;
 
-    const paginatedData = apiKeysData.slice(skip, skip + limit);
+    const paginatedData = filtered.slice(skip, skip + limit);
 
     return HttpResponse.json({
       data: paginatedData,
-      total_count: apiKeysData.length,
+      total_count: filtered.length,
       skip,
       limit,
     });
@@ -1008,11 +1056,66 @@ export const handlers = [
       id: `key-${Date.now()}`,
       name: body.name,
       description: body.description,
+      purpose: body.purpose ?? "realtime",
+      // Attribute to the demo current user (usersData[0]) so the
+      // edit-permission gate treats created keys as manageable.
+      created_by: usersData[0].id,
       created_at: new Date().toISOString(),
       key: `sk-${Math.random().toString(36).substring(2, 50)}`,
+      spend_limit: body.spend_limit ?? null,
+      spend_limit_interval: body.spend_limit_interval ?? null,
+      spend: body.spend_limit != null ? "0" : null,
+      total_spend: body.spend_limit != null ? "0" : null,
+      resets_at:
+        body.spend_limit != null
+          ? nextCapResetIso(body.spend_limit_interval ?? null)
+          : null,
     };
+    // Persist so demo-mode refetches (query invalidation) show the new key.
+    apiKeysData.push(newApiKey as unknown as ApiKey);
     return HttpResponse.json(newApiKey, { status: 201 });
   }),
+
+  http.patch(
+    "/admin/api/v1/users/:userId/api-keys/:keyId",
+    async ({ params, request }) => {
+      const apiKey = apiKeysData.find((k) => k.id === params.keyId) as
+        | Record<string, unknown>
+        | undefined;
+      if (!apiKey) {
+        return HttpResponse.json(
+          { error: "API key not found" },
+          { status: 404 },
+        );
+      }
+      const body = (await request.json()) as Record<string, unknown>;
+      // Mirror the API's tri-state semantics: absent = unchanged, null =
+      // clear, value = set. reset_window zeroes the counted window spend.
+      const merged: Record<string, unknown> = { ...apiKey };
+      if ("spend_limit" in body) merged.spend_limit = body.spend_limit;
+      if ("spend_limit_interval" in body)
+        merged.spend_limit_interval = body.spend_limit_interval;
+      if (body.reset_window === true) merged.spend = "0";
+      if ("name" in body && body.name !== undefined) merged.name = body.name;
+      // Keep derived fields consistent with the cap state.
+      if (merged.spend_limit == null) {
+        merged.spend = null;
+        merged.total_spend = null;
+        merged.resets_at = null;
+        merged.spend_limit_interval = null;
+      } else {
+        merged.spend = merged.spend ?? "0";
+        merged.total_spend = merged.total_spend ?? "0";
+        merged.resets_at = nextCapResetIso(
+          (merged.spend_limit_interval as string | null) ?? null,
+        );
+      }
+      // Persist so follow-up list/get requests (query invalidation) reflect
+      // the edit rather than reverting to the seed data.
+      Object.assign(apiKey, merged);
+      return HttpResponse.json(apiKey);
+    },
+  ),
 
   http.delete("/admin/api/v1/users/:userId/api-keys/:keyId", ({ params }) => {
     const apiKey = apiKeysData.find((k) => k.id === params.keyId);
@@ -1022,7 +1125,48 @@ export const handlers = [
     return HttpResponse.json(null, { status: 204 });
   }),
 
+  http.post(
+    "/admin/api/v1/users/:userId/api-keys/:keyId/rotate",
+    ({ params }) => {
+      const apiKey = apiKeysData.find((k) => k.id === params.keyId) as
+        | (ApiKey & { key?: string })
+        | undefined;
+      if (!apiKey) {
+        return HttpResponse.json(
+          { error: "API key not found" },
+          { status: 404 },
+        );
+      }
+      const key = `sk-${Math.random().toString(36).substring(2, 50)}`;
+      // Persist so a follow-up secret fetch returns the rotated value.
+      apiKey.key = key;
+      return HttpResponse.json({ key });
+    },
+  ),
+
   // Webhooks under users
+  // One-off reveal of an issued key's secret (holder only; consumed forever).
+  http.post(
+    "/admin/api/v1/users/:userId/api-keys/:keyId/reveal",
+    ({ params }) => {
+      const apiKey = apiKeysData.find((k) => k.id === params.keyId);
+      if (!apiKey) {
+        return HttpResponse.json(
+          { error: "API key not found" },
+          { status: 404 },
+        );
+      }
+      if (apiKey.secret_revealed_at != null) {
+        return HttpResponse.json(
+          { error: "This key's one-off reveal has already been used." },
+          { status: 409 },
+        );
+      }
+      apiKey.secret_revealed_at = new Date().toISOString();
+      return HttpResponse.json({ key: `sk-revealed-${params.keyId}` });
+    },
+  ),
+
   http.get("/admin/api/v1/users/:userId/webhooks", () => {
     return HttpResponse.json([]);
   }),
@@ -1032,6 +1176,7 @@ export const handlers = [
       url: string;
       event_types?: string[];
       description?: string;
+      scope?: string;
     };
     const now = new Date().toISOString();
     return HttpResponse.json(
@@ -1042,6 +1187,7 @@ export const handlers = [
         enabled: true,
         event_types: body.event_types || null,
         description: body.description || null,
+        scope: body.scope || "own",
         created_at: now,
         updated_at: now,
         disabled_at: null,
@@ -1062,6 +1208,7 @@ export const handlers = [
         enabled: body.enabled !== undefined ? body.enabled : true,
         event_types: body.event_types !== undefined ? body.event_types : null,
         description: body.description !== undefined ? body.description : null,
+        scope: "own",
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
         disabled_at: null,
@@ -1083,6 +1230,7 @@ export const handlers = [
         enabled: true,
         event_types: null,
         description: null,
+        scope: "own",
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
         disabled_at: null,
@@ -1090,6 +1238,62 @@ export const handlers = [
       });
     },
   ),
+
+  // Provider display configs API
+  http.get("/admin/api/v1/provider-display-configs", () => {
+    return HttpResponse.json(providerDisplayConfigsData);
+  }),
+
+  http.get("/admin/api/v1/provider-display-configs/:providerKey", ({ params }) => {
+    const provider = providerDisplayConfigsData.find((item) => item.provider_key === params.providerKey);
+    if (!provider) {
+      return HttpResponse.json(
+        { error: "Provider display config not found" },
+        { status: 404 },
+      );
+    }
+    return HttpResponse.json(provider);
+  }),
+
+  http.post("/admin/api/v1/provider-display-configs", async ({ request }) => {
+    const body = (await request.json()) as Partial<ProviderDisplayConfig>;
+    const created: ProviderDisplayConfig = {
+      provider_key: body.provider_key || "provider",
+      display_name: body.display_name || body.provider_key || "Provider",
+      icon: body.icon || null,
+      model_count: 0,
+      configured: true,
+      created_by: usersData[0]?.id || crypto.randomUUID(),
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    providerDisplayConfigsData = [...providerDisplayConfigsData, created];
+    return HttpResponse.json(created, { status: 201 });
+  }),
+
+  http.patch("/admin/api/v1/provider-display-configs/:providerKey", async ({ params, request }) => {
+    const index = providerDisplayConfigsData.findIndex((item) => item.provider_key === params.providerKey);
+    if (index === -1) {
+      return HttpResponse.json(
+        { error: "Provider display config not found" },
+        { status: 404 },
+      );
+    }
+    const body = (await request.json()) as Partial<ProviderDisplayConfig>;
+    providerDisplayConfigsData[index] = {
+      ...providerDisplayConfigsData[index],
+      ...body,
+      updated_at: new Date().toISOString(),
+    };
+    return HttpResponse.json(providerDisplayConfigsData[index]);
+  }),
+
+  http.delete("/admin/api/v1/provider-display-configs/:providerKey", ({ params }) => {
+    providerDisplayConfigsData = providerDisplayConfigsData.filter(
+      (item) => item.provider_key !== params.providerKey,
+    );
+    return new HttpResponse(null, { status: 204 });
+  }),
 
   // Models API
   http.get("/admin/api/v1/models", ({ request }) => {
@@ -1802,7 +2006,7 @@ export const handlers = [
       region: "EU West",
       organization: "Acme Corp",
       payment_enabled: true,
-      docs_url: "https://docs.doubleword.ai/control-layer",
+      docs_url: "https://doublewordai.github.io/control-layer/",
       batches: {
         enabled: true,
         allowed_completion_windows: ["24h", "1h"],
@@ -2309,7 +2513,7 @@ export const handlers = [
   }),
 
   // Monitoring: pending request counts
-  http.get("/admin/api/v1/monitoring/pending-request-counts", () => {
+  http.get("/admin/api/v1/monitoring/demand", () => {
     // Demo mode: static example data (real data comes from fusillade)
     return HttpResponse.json({
       "Qwen/Qwen3.5-397B-A17B-FP8": { "1h": 12, "24h": 87 },
@@ -2354,9 +2558,7 @@ export const handlers = [
     // Return new response format with page_start_balance
     return HttpResponse.json({
       data: paginatedTransactions,
-      total_count: filteredTransactions.length,
-      skip,
-      limit,
+      has_more: skip + limit < filteredTransactions.length,
       page_start_balance: currentBalance,
     });
   }),
@@ -2862,11 +3064,14 @@ export const handlers = [
             backoff_ms: 1000,
             backoff_factor: 2.0,
             max_backoff_ms: 30000,
-            timeout_ms: 300000,
+            first_chunk_timeout_ms: 86400000,
+            chunk_timeout_ms: 86400000,
+            body_timeout_ms: 86400000,
             status_log_interval_ms: null,
             heartbeat_interval_ms: 5000,
             claim_timeout_ms: 60000,
             processing_timeout_ms: 600000,
+            pending_request_counts_timeout_ms: 60000,
           },
         },
         {
@@ -2894,11 +3099,14 @@ export const handlers = [
             backoff_ms: 1000,
             backoff_factor: 2.0,
             max_backoff_ms: 30000,
-            timeout_ms: 300000,
+            first_chunk_timeout_ms: 86400000,
+            chunk_timeout_ms: 86400000,
+            body_timeout_ms: 86400000,
             status_log_interval_ms: null,
             heartbeat_interval_ms: 5000,
             claim_timeout_ms: 60000,
             processing_timeout_ms: 600000,
+            pending_request_counts_timeout_ms: 60000,
           },
         },
         {
@@ -2926,14 +3134,22 @@ export const handlers = [
             backoff_ms: 1000,
             backoff_factor: 2.0,
             max_backoff_ms: 30000,
-            timeout_ms: 300000,
+            first_chunk_timeout_ms: 86400000,
+            chunk_timeout_ms: 86400000,
+            body_timeout_ms: 86400000,
             status_log_interval_ms: null,
             heartbeat_interval_ms: 5000,
             claim_timeout_ms: 60000,
             processing_timeout_ms: 600000,
+            pending_request_counts_timeout_ms: 60000,
           },
         },
       ],
     });
+  }),
+
+  // Support request (mock)
+  http.post("/admin/api/v1/support/requests", () => {
+    return HttpResponse.json({ sent: true });
   }),
 ];

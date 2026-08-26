@@ -6,6 +6,7 @@
 
 use crate::{
     api::models::{
+        cache_pricing::CachePricingResponse,
         deployments::{
             ComponentEndpointSummary, ComponentModelSummary, DeployedModelResponse, ModelComponentResponse, ModelMetrics, ModelProbeStatus,
             ModelType,
@@ -13,7 +14,7 @@ use crate::{
         inference_endpoints::InferenceEndpointResponse,
     },
     db::{
-        handlers::{Groups, InferenceEndpoints, Repository, analytics::get_model_metrics},
+        handlers::{CacheTariffs, Groups, InferenceEndpoints, Repository, analytics::get_model_metrics},
         models::{deployments::DeploymentComponentDBResponse, groups::GroupDBResponse},
     },
     errors::{Error, Result},
@@ -76,7 +77,7 @@ impl<'a> DeployedModelEnricher<'a> {
         let model_aliases: Vec<String> = models.iter().map(|m| m.alias.clone()).collect();
 
         // Fetch all includes in parallel for maximum performance
-        let (groups_result, status_map, metrics_map, endpoints_map, pricing_tariffs_map, components_map) = tokio::join!(
+        let (groups_result, status_map, metrics_map, endpoints_map, pricing_tariffs_map, cache_tariffs_map, components_map) = tokio::join!(
             // Groups query
             async {
                 if self.include_groups {
@@ -170,6 +171,15 @@ impl<'a> DeployedModelEnricher<'a> {
                     None
                 }
             },
+            // Active prompt-cache tariffs query
+            async {
+                if self.include_pricing {
+                    let mut conn = self.db.acquire().await.map_err(|e| Error::Database(e.into()))?;
+                    Ok::<_, Error>(Some(CacheTariffs::new(&mut conn).get_active_bulk(&model_ids).await?))
+                } else {
+                    Ok(None)
+                }
+            },
             // Components query (for composite models)
             async {
                 if self.include_components && self.can_read_composite_info {
@@ -195,6 +205,7 @@ impl<'a> DeployedModelEnricher<'a> {
             Some((model_groups_map, groups_map)) => (Some(model_groups_map), Some(groups_map)),
             None => (None, None),
         };
+        let cache_tariffs_map = cache_tariffs_map?;
 
         // Build enriched responses
         let mut enriched_models = Vec::with_capacity(models.len());
@@ -223,6 +234,11 @@ impl<'a> DeployedModelEnricher<'a> {
             // Add tariffs if pricing is requested and available
             if self.include_pricing {
                 model_response = Self::apply_tariffs(model_response, &pricing_tariffs_map);
+                model_response = Self::apply_cache_pricing(model_response, &cache_tariffs_map);
+                // Hide pricing for purposes that the model denies via a
+                // traffic-routing rule. Run after `apply_tariffs` so it
+                // operates on the freshly-attached set; no-op if no tariffs.
+                model_response = model_response.filter_denied_purpose_tariffs();
             }
 
             // Add components if requested (for composite models)
@@ -374,6 +390,21 @@ impl<'a> DeployedModelEnricher<'a> {
         model
     }
 
+    /// Apply active prompt-cache pricing to a model response. Pricing is explicitly
+    /// disabled when no active cache-tariff row exists for the model.
+    fn apply_cache_pricing(
+        model: DeployedModelResponse,
+        cache_tariffs_map: &Option<HashMap<DeploymentId, crate::db::handlers::ActiveTariff>>,
+    ) -> DeployedModelResponse {
+        let cache_pricing = cache_tariffs_map
+            .as_ref()
+            .and_then(|tariffs| tariffs.get(&model.id))
+            .cloned()
+            .map(CachePricingResponse::from)
+            .unwrap_or_else(CachePricingResponse::disabled);
+        model.with_cache_pricing(cache_pricing)
+    }
+
     /// Apply components to a model response (for composite models)
     fn apply_components(
         mut model: DeployedModelResponse,
@@ -434,6 +465,7 @@ mod tests {
             id: Uuid::new_v4(),
             model_name: "test-model".to_string(),
             alias: "test-alias".to_string(),
+            display_name: None,
             description: None,
             model_type: None,
             capabilities: None,
@@ -450,6 +482,7 @@ mod tests {
             metrics: None,
             status: None,
             provider_pricing: None,
+            cache_pricing: None,
             endpoint: None,
             tariffs: None,
             // Composite model fields (regular model = not composite)
@@ -460,6 +493,8 @@ mod tests {
             sanitize_responses: None,
             trusted: None,
             open_responses_adapter: None,
+            reasoning_translation_overrides: None,
+            supported_reasoning_efforts: None,
             traffic_routing_rules: None,
             allowed_batch_completion_windows: None,
             metadata: None,
@@ -642,6 +677,7 @@ mod tests {
                 requires_api_key: true,
                 auth_header_name: "Authorization".to_string(),
                 auth_header_prefix: "Bearer ".to_string(),
+                reasoning_translation: None,
                 created_by: Uuid::new_v4(),
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
@@ -856,5 +892,96 @@ mod tests {
 
         // Non-batch tariffs always pass through
         assert_eq!(result.tariffs.unwrap().len(), 2);
+    }
+
+    fn deny_rule(purpose: ApiKeyPurpose) -> crate::api::models::deployments::TrafficRoutingRule {
+        crate::api::models::deployments::TrafficRoutingRule {
+            api_key_purpose: purpose,
+            action: crate::api::models::deployments::TrafficRoutingAction::Deny,
+        }
+    }
+
+    fn redirect_rule(purpose: ApiKeyPurpose, target: &str) -> crate::api::models::deployments::TrafficRoutingRule {
+        crate::api::models::deployments::TrafficRoutingRule {
+            api_key_purpose: purpose,
+            action: crate::api::models::deployments::TrafficRoutingAction::Redirect {
+                target: target.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn test_filter_denied_purpose_tariffs_drops_matching_purpose() {
+        let mut model = create_test_model();
+        model.traffic_routing_rules = Some(vec![deny_rule(ApiKeyPurpose::Batch)]);
+        model.tariffs = Some(vec![
+            create_test_tariff(Some(ApiKeyPurpose::Batch), Some("24h")),
+            create_test_tariff(Some(ApiKeyPurpose::Batch), Some("1h")),
+            create_test_tariff(Some(ApiKeyPurpose::Realtime), None),
+        ]);
+
+        let result = model.filter_denied_purpose_tariffs();
+
+        let tariffs = result.tariffs.unwrap();
+        assert_eq!(tariffs.len(), 1);
+        assert_eq!(tariffs[0].api_key_purpose, Some(ApiKeyPurpose::Realtime));
+    }
+
+    #[test]
+    fn test_filter_denied_purpose_tariffs_keeps_null_purpose_fallback() {
+        let mut model = create_test_model();
+        model.traffic_routing_rules = Some(vec![deny_rule(ApiKeyPurpose::Realtime), deny_rule(ApiKeyPurpose::Batch)]);
+        model.tariffs = Some(vec![
+            create_test_tariff(Some(ApiKeyPurpose::Realtime), None),
+            create_test_tariff(Some(ApiKeyPurpose::Batch), Some("24h")),
+            create_test_tariff(None, None), // implicit fallback
+        ]);
+
+        let result = model.filter_denied_purpose_tariffs();
+
+        // Both denied purposes drop; null-purpose fallback survives.
+        let tariffs = result.tariffs.unwrap();
+        assert_eq!(tariffs.len(), 1);
+        assert_eq!(tariffs[0].api_key_purpose, None);
+    }
+
+    #[test]
+    fn test_filter_denied_purpose_tariffs_ignores_redirect_rules() {
+        let mut model = create_test_model();
+        model.traffic_routing_rules = Some(vec![redirect_rule(ApiKeyPurpose::Batch, "another-model")]);
+        model.tariffs = Some(vec![
+            create_test_tariff(Some(ApiKeyPurpose::Batch), Some("24h")),
+            create_test_tariff(Some(ApiKeyPurpose::Realtime), None),
+        ]);
+
+        let result = model.filter_denied_purpose_tariffs();
+
+        // Redirect doesn't deny access, so batch tariff stays.
+        assert_eq!(result.tariffs.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_filter_denied_purpose_tariffs_no_rules_is_noop() {
+        let mut model = create_test_model();
+        model.traffic_routing_rules = Some(vec![]);
+        model.tariffs = Some(vec![
+            create_test_tariff(Some(ApiKeyPurpose::Realtime), None),
+            create_test_tariff(Some(ApiKeyPurpose::Batch), Some("24h")),
+        ]);
+
+        let result = model.filter_denied_purpose_tariffs();
+
+        assert_eq!(result.tariffs.unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_filter_denied_purpose_tariffs_no_tariffs_is_noop() {
+        let mut model = create_test_model();
+        model.traffic_routing_rules = Some(vec![deny_rule(ApiKeyPurpose::Batch)]);
+        model.tariffs = None;
+
+        let result = model.filter_denied_purpose_tariffs();
+
+        assert!(result.tariffs.is_none());
     }
 }

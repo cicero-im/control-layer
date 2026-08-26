@@ -23,6 +23,7 @@ fn inject_title(html: &str, title: Option<&str>) -> String {
 /// Serve embedded static assets with SPA fallback
 #[instrument(skip(state))]
 pub async fn serve_embedded_asset<P: PoolProvider + Clone>(State(state): State<AppState<P>>, uri: Uri) -> impl IntoResponse {
+    let config = state.current_config();
     let mut path = uri.path().trim_start_matches('/');
 
     // If path is empty or ends with /, serve index.html
@@ -30,21 +31,7 @@ pub async fn serve_embedded_asset<P: PoolProvider + Clone>(State(state): State<A
         path = "index.html";
     }
 
-    // Check for bootstrap.js override via environment variable
-    // This allows injecting custom bootstrap code via Helm/ConfigMap
-    // Falls through to the embedded dashboard bootstrap.js if not set
-    if path == "bootstrap.js"
-        && let Ok(content) = std::env::var("DASHBOARD_BOOTSTRAP_JS")
-    {
-        debug!("Serving bootstrap.js from DASHBOARD_BOOTSTRAP_JS environment variable");
-        return Response::builder()
-            .header(axum::http::header::CONTENT_TYPE, "text/javascript")
-            .header(axum::http::header::CACHE_CONTROL, "no-cache")
-            .body(Body::from(content))
-            .unwrap();
-    }
-
-    // Fall back to embedded static assets
+    // Serve embedded static assets
     if let Some(content) = static_assets::Assets::get(path) {
         let mime = mime_guess::from_path(path).first_or_octet_stream();
 
@@ -60,7 +47,7 @@ pub async fn serve_embedded_asset<P: PoolProvider + Clone>(State(state): State<A
         // For index.html, inject the configured title
         if path == "index.html" {
             let html = String::from_utf8_lossy(&content.data);
-            let html_with_title = inject_title(&html, state.config.metadata.title.as_deref());
+            let html_with_title = inject_title(&html, config.metadata.title.as_deref());
             return Response::builder()
                 .header(axum::http::header::CONTENT_TYPE, mime.as_ref())
                 .header(axum::http::header::CACHE_CONTROL, cache_control)
@@ -78,7 +65,7 @@ pub async fn serve_embedded_asset<P: PoolProvider + Clone>(State(state): State<A
     // If not found, serve index.html for SPA client-side routing
     if let Some(index) = static_assets::Assets::get("index.html") {
         let html = String::from_utf8_lossy(&index.data);
-        let html_with_title = inject_title(&html, state.config.metadata.title.as_deref());
+        let html_with_title = inject_title(&html, config.metadata.title.as_deref());
         return Response::builder()
             .header(axum::http::header::CONTENT_TYPE, "text/html")
             .header(axum::http::header::CACHE_CONTROL, "no-cache")
@@ -94,11 +81,12 @@ pub async fn serve_embedded_asset<P: PoolProvider + Clone>(State(state): State<A
 #[instrument(skip(state), err)]
 pub async fn spa_fallback<P: PoolProvider + Clone>(State(state): State<AppState<P>>, uri: Uri) -> Result<Html<String>, StatusCode> {
     debug!("Hitting SPA fallback for: {}", uri.path());
+    let config = state.current_config();
 
     // Serve embedded index.html with injected title
     if let Some(index) = static_assets::Assets::get("index.html") {
         let html = String::from_utf8_lossy(&index.data);
-        let html_with_title = inject_title(&html, state.config.metadata.title.as_deref());
+        let html_with_title = inject_title(&html, config.metadata.title.as_deref());
         Ok(Html(html_with_title))
     } else {
         Err(StatusCode::INTERNAL_SERVER_ERROR)

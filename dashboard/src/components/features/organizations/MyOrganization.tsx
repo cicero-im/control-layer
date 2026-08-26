@@ -1,7 +1,9 @@
 import { useOrganization } from "@/api/control-layer/hooks";
 import { useOrganizationContext } from "@/contexts";
 import { MemberManagement } from "./MemberManagement";
-import { Building } from "lucide-react";
+import { NotificationSettings } from "../notifications/NotificationSettings";
+import { Badge } from "@/components/ui/badge";
+import { Building, ShieldCheck } from "lucide-react";
 
 export function MyOrganization() {
   const { activeOrganizationId, activeOrganization } =
@@ -54,11 +56,26 @@ export function MyOrganization() {
               <span>Created {new Date(org.created_at).toLocaleDateString()}</span>
             </>
           )}
+          {org?.zero_data_retention && (
+            <Badge
+              variant="secondary"
+              title="Request and response payloads are not retained for this organization"
+            >
+              <ShieldCheck />
+              Zero data retention
+            </Badge>
+          )}
         </div>
       </div>
 
       <MemberManagement
         organizationId={activeOrganizationId}
+        readOnly={!canManage}
+      />
+
+      <NotificationSettings
+        userId={activeOrganizationId}
+        isOrganization
         readOnly={!canManage}
       />
     </div>
