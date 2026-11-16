@@ -1,5 +1,12 @@
 # Changelog
 
+## [17.1.3](https://github.com/doublewordai/control-layer/compare/v17.1.2...v17.1.3) (2026-11-15)
+
+
+### Bug Fixes
+
+* **limits:** isolate in-flight Redis I/O on a dedicated thread and partition fallback ([#2186](https://github.com/doublewordai/control-layer/issues/2186)) ([8c7cfbb](https://github.com/doublewordai/control-layer/commit/8c7cfbb2634fab3250837b7395b2638fc3de05de))
+
 ## [17.1.2](https://github.com/doublewordai/control-layer/compare/v17.1.1...v17.1.2) (2026-11-12)
 
 
