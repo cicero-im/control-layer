@@ -1,0 +1,108 @@
+# Publishes a release of this repository to the public mirror.
+#
+# Only the paths in PUBLIC_FILES leave this repository: a new top-level path
+# stays unpublished until it is added here. See README.md in this directory.
+
+ORIGIN_URL = "https://github.com/doublewordai/control-layer.git"
+PUBLIC_URL = "https://github.com/doublewordai/control-layer-public.git"
+
+PUBLIC_FILES = glob(
+    [
+        # Crates and the dashboard
+        "dwctl/**",
+        "fusillade/**",
+        "fusillade-arsenal/**",
+        "fusillade-core/**",
+        "onwards/**",
+        "openai-reassembler/**",
+        "dashboard/**",
+        ".sqlx/**",
+        "Cargo.toml",
+        "Cargo.lock",
+        "clippy.toml",
+        ".config/nextest.toml",
+        # Build and local development
+        "Dockerfile",
+        ".dockerignore",
+        ".gitignore",
+        "docker-compose.yml",
+        "docker-compose.override.yml",
+        "docker-compose.test.yml",
+        "justfile",
+        "mise.toml",
+        "scripts/**",
+        "tests/**",
+        # Public documentation and samples
+        "README.md",
+        "CONTRIBUTING.md",
+        "CHANGELOG.md",
+        "LICENSE",
+        "config.yaml",
+        "model-provisioning.schema.json",
+        "examples/**",
+        "docs/book.toml",
+        "docs/sidebar-links.js",
+        "docs/src/**",
+        "docs/migrations.md",
+        "docs/schema-safe-migrations.md",
+    ],
+    exclude = [
+        "**/CLAUDE.md",
+        "**/AGENTS.md",
+        "**/.claude/**",
+        "**/.agents/**",
+    ],
+)
+
+# Remove whole-line comments marked INTERNAL: so that a note for the team can
+# sit next to the code it explains without being published.
+STRIP_INTERNAL_COMMENTS = core.transform(
+    [
+        core.replace(
+            before = "${line}",
+            after = "",
+            regex_groups = {
+                "line": "(?m)^[ \\t]*(//+|#|--|<!--|/\\*)[ \\t]*INTERNAL:.*\\n",
+            },
+            multiline = True,
+            paths = glob(["**"], exclude = ["**/*.png", "**/*.ico", "**/*.woff2"]),
+        ),
+    ],
+    # Removal cannot be undone, and this config only runs one way.
+    reversal = [],
+    # Most releases have no marked comments.
+    noop_behavior = "IGNORE_NOOP",
+)
+
+AUTHOR = "Doubleword <noreply@doubleword.ai>"
+
+# Step 1. Writes the public files of a release to a local directory. The
+# workflow then removes comments from that directory and checks it.
+core.workflow(
+    name = "export_tree",
+    origin = git.origin(url = ORIGIN_URL, ref = "main"),
+    destination = folder.destination(),
+    origin_files = PUBLIC_FILES,
+    authoring = authoring.overwrite(AUTHOR),
+    mode = "SQUASH",
+    transformations = [STRIP_INTERNAL_COMMENTS],
+)
+
+# Step 2. Pushes that directory as one commit. It pushes exactly the files
+# that were checked, and replaces the destination tree, so the two
+# repositories cannot drift.
+core.workflow(
+    name = "export_public",
+    origin = folder.origin(),
+    destination = git.destination(
+        url = PUBLIC_URL,
+        fetch = "main",
+        push = "main",
+    ),
+    destination_files = glob(["**"]),
+    authoring = authoring.overwrite(AUTHOR),
+    mode = "SQUASH",
+    # The trailer names the release tag (--folder-origin-version), not a
+    # revision of this repository.
+    custom_rev_id = "Release-RevId",
+)

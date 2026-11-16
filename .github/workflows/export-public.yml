@@ -1,0 +1,186 @@
+name: Export to public repository
+
+# Publishes each release to doublewordai/control-layer-public as one commit.
+# See .github/export/README.md.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Release tag to export (for example v1.2.3)
+        required: true
+        type: string
+      dry_run:
+        description: Run every check but push nothing
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: export-public
+  cancel-in-progress: false
+
+env:
+  COPYBARA_VERSION: v20260727
+  COPYBARA_SHA256: 74ca2af1d983a88d060637bfc35d1e32d68922793bc6b1063c4d5b4a57bc0346
+  TREE_SITTER_LANGUAGE_PACK_VERSION: 1.25.0
+  PUBLIC_REPOSITORY: https://github.com/doublewordai/control-layer-public.git
+  RELEASE_TAG: ${{ inputs.release_tag || github.event.release.tag_name }}
+
+jobs:
+  export:
+    # Product releases only (vX.Y.Z); crate releases carry a component prefix.
+    # Set the repository variable PUBLIC_EXPORT_HOLD to 'true' to keep releases
+    # private, for example until a security fix is in production. Remove it,
+    # then run this workflow by hand for the newest release.
+    # Releases are not exported until PUBLIC_EXPORT_APP_ID is set.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        !github.event.release.prerelease &&
+        startsWith(github.event.release.tag_name, 'v') &&
+        vars.PUBLIC_EXPORT_APP_ID != '' &&
+        vars.PUBLIC_EXPORT_HOLD != 'true'
+      )
+    runs-on: ubuntu-latest
+    steps:
+      # A release event is skipped during a hold (see `if` above). A manual
+      # run must not publish during one either; a dry run is still allowed.
+      - name: Check the hold
+        if: ${{ vars.PUBLIC_EXPORT_HOLD == 'true' && !inputs.dry_run }}
+        run: |
+          echo "::error::PUBLIC_EXPORT_HOLD is set: nothing is published. Use dry_run, or remove the hold."
+          exit 1
+
+      - name: Check the release tag
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::Not a product release tag: $RELEASE_TAG"
+            exit 1
+          }
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+          persist-credentials: false
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Install the comment parser
+        run: pip install --quiet "tree-sitter-language-pack==${TREE_SITTER_LANGUAGE_PACK_VERSION}"
+
+      - name: Test the export helpers
+        run: |
+          python3 -B .github/export/test_public_export.py
+          python3 -B .github/export/test_strip_comments.py
+
+      - name: Install Copybara
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/copybara.jar" \
+            "https://github.com/google/copybara/releases/download/${COPYBARA_VERSION}/copybara_deploy.jar"
+          echo "${COPYBARA_SHA256}  $RUNNER_TEMP/copybara.jar" | sha256sum --check
+
+      # The only identity that can write to the public repository. The token
+      # is limited to that repository and to its contents.
+      - name: Mint public repository token
+        id: public-token
+        if: ${{ !inputs.dry_run }}
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ vars.PUBLIC_EXPORT_APP_ID }}
+          private-key: ${{ secrets.PUBLIC_EXPORT_APP_PRIVATE_KEY }}
+          repositories: control-layer-public
+          permission-contents: write
+
+      - name: Configure Git access
+        env:
+          ORIGIN_TOKEN: ${{ github.token }}
+        run: |
+          # One credential per repository. Only the read credential for this
+          # repository exists while the steps below run its scripts.
+          git config --global credential.useHttpPath true
+          git config --global credential.helper "store --file=$RUNNER_TEMP/git-credentials"
+          install -m 600 /dev/null "$RUNNER_TEMP/git-credentials"
+          echo "https://x-access-token:${ORIGIN_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            > "$RUNNER_TEMP/git-credentials"
+
+      - name: Write the commit message
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body \
+            | python3 -B .github/export/public_export.py message "$RELEASE_TAG" \
+            > "$RUNNER_TEMP/message.txt"
+
+      - name: Build the public tree
+        run: |
+          java -jar "$RUNNER_TEMP/copybara.jar" migrate .github/export/copy.bara.sky \
+            export_tree "$RELEASE_TAG" \
+            --git-credential-helper-store-file "$RUNNER_TEMP/git-credentials" \
+            --nogit-prompt \
+            --folder-dir "$RUNNER_TEMP/public-tree"
+
+      - name: Remove comments
+        run: python3 -B .github/export/strip_comments.py "$RUNNER_TEMP/public-tree"
+
+      - name: Stop on a forbidden pattern
+        env:
+          EXPORT_FORBIDDEN_PATTERNS: ${{ secrets.EXPORT_FORBIDDEN_PATTERNS }}
+        run: |
+          python3 -B .github/export/public_export.py check \
+            "$RUNNER_TEMP/public-tree" "$RUNNER_TEMP/message.txt"
+
+      - name: Push the release to the public repository
+        if: ${{ !inputs.dry_run }}
+        env:
+          PUBLIC_TOKEN: ${{ steps.public-token.outputs.token }}
+        run: |
+          echo "https://x-access-token:${PUBLIC_TOKEN}@github.com/doublewordai/control-layer-public.git" \
+            >> "$RUNNER_TEMP/git-credentials"
+
+          arguments=()
+          # The first export has no earlier revision to continue from. Exit
+          # code 2 means that the repository has no main branch. Any other
+          # failure must stop here: --force would replace the public history.
+          status=0
+          git ls-remote --exit-code --heads "$PUBLIC_REPOSITORY" main > /dev/null || status=$?
+          if [ "$status" -eq 2 ]; then
+            arguments+=(--force)
+          elif [ "$status" -ne 0 ]; then
+            echo "::error::Could not read the public repository (exit $status)"
+            exit 1
+          fi
+          # Push the directory that was checked, not a new copy of the origin.
+          java -jar "$RUNNER_TEMP/copybara.jar" migrate .github/export/copy.bara.sky \
+            export_public "$RUNNER_TEMP/public-tree" \
+            --folder-origin-version "$RELEASE_TAG" \
+            --git-credential-helper-store-file "$RUNNER_TEMP/git-credentials" \
+            --nogit-prompt \
+            --git-committer-name "Doubleword" \
+            --git-committer-email "noreply@doubleword.ai" \
+            --force-message "$(cat "$RUNNER_TEMP/message.txt")" \
+            "${arguments[@]}"
+
+      - name: Tag the release in the public repository
+        if: ${{ !inputs.dry_run }}
+        run: |
+          git init --quiet "$RUNNER_TEMP/public"
+          cd "$RUNNER_TEMP/public"
+          git fetch --quiet --depth 1 "$PUBLIC_REPOSITORY" main
+          git tag "$RELEASE_TAG" FETCH_HEAD
+          git push "$PUBLIC_REPOSITORY" "refs/tags/$RELEASE_TAG"
+
+      - name: Remove credentials
+        if: always()
+        run: rm -f "$RUNNER_TEMP/git-credentials"

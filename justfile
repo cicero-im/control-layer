@@ -690,6 +690,7 @@ lint target *args="":
             .github/scripts/test-sync-fusillade-release-dependencies.sh
             .github/scripts/test-rust-ci-matrix.sh
             .github/scripts/test-aggregate-rust-coverage.sh
+            python3 -B .github/export/test_public_export.py
             ;;
         *)
             echo "Usage: just lint [ts|rust]"
