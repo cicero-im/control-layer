@@ -1,5 +1,12 @@
 # Changelog
 
+## [17.1.4](https://github.com/doublewordai/control-layer/compare/v17.1.3...v17.1.4) (2026-11-16)
+
+
+### Continuous Integration
+
+* export releases to a public repository ([#2194](https://github.com/doublewordai/control-layer/issues/2194)) ([27e5d18](https://github.com/doublewordai/control-layer/commit/27e5d189018bfdf8fd86941ce9463e5918ff04e1))
+
 ## [17.1.3](https://github.com/doublewordai/control-layer/compare/v17.1.2...v17.1.3) (2026-11-15)
 
 
