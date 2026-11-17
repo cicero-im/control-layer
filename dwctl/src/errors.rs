@@ -102,10 +102,10 @@ pub enum Error {
     #[error("{message}")]
     BadRequest { message: String },
 
-    /// The request was well-formed but references something we cannot
-    /// process — e.g. an image URL whose origin returned a 4xx (forbidden,
-    /// gated, missing). The caller's input is at fault, but the request
-    /// itself is not malformed, so this is 422 rather than 400.
+    /// The request was well-formed but asks for something we cannot
+    /// process — e.g. a reasoning effort that needs `max_completion_tokens`
+    /// when the request does not set it. The caller's input is at fault, but
+    /// the request itself is not malformed, so this is 422 rather than 400.
     #[error("{message}")]
     UnprocessableEntity { message: String },
 

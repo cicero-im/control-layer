@@ -5,6 +5,10 @@
 //!
 //! - Resolves the hostname's IP and validates against the deny-list
 //!   ([`super::ip_filter`]) **before** opening the connection.
+//! - Connects only to addresses this server has a route to, and rejects a
+//!   host whose only addresses are IPv6 when the server has no IPv6 route.
+//!   When an HTTP proxy is configured, the proxy makes the connection, so
+//!   routes on this server are not checked.
 //! - Pins DNS for the request by connecting to the resolved IP directly,
 //!   removing the DNS-rebinding window.
 //! - Manually handles HTTP 3xx redirects, re-validating each hop's URL
@@ -22,7 +26,8 @@
 //! context to attacker-controlled hosts via the `traceparent` header.
 use bytes::Bytes;
 use rand::RngExt;
-use std::net::{IpAddr, SocketAddr};
+use std::env;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -163,13 +168,7 @@ impl ImageFetcher {
                 .build()
                 .map_err(|e| FetchError::Transient(format!("client build: {e}")))?;
 
-            let resp = match client.get(url.clone()).send().await {
-                Ok(r) => r,
-                Err(e) if e.is_timeout() || e.is_connect() => {
-                    return Err(FetchError::Transient(format!("connect/timeout: {e}")));
-                }
-                Err(e) => return Err(FetchError::FetchFailed(format!("send: {e}"))),
-            };
+            let resp = client.get(url.clone()).send().await.map_err(classify_send_error)?;
 
             let status = resp.status();
             if status.is_redirection() {
@@ -228,6 +227,14 @@ impl ImageFetcher {
     }
 }
 
+fn classify_send_error(e: reqwest::Error) -> FetchError {
+    if e.is_timeout() || e.is_connect() {
+        FetchError::Transient(format!("connect/timeout: {}", e.without_url()))
+    } else {
+        FetchError::FetchFailed(format!("send: {}", e.without_url()))
+    }
+}
+
 /// Classify a final (non-redirect) origin response status into a fetch
 /// outcome. `Ok(())` means proceed to read the body; any `Err` is terminal
 /// for this attempt.
@@ -237,7 +244,7 @@ impl ImageFetcher {
 ///     the URL is fine, the origin is just slow or rate-limiting us — so they
 ///     retry rather than being reported to the caller as a bad URL.
 ///   - Every **other 4xx** means the caller's URL is forbidden/gated/missing
-///     (`Unfetchable`) — their bad input, surfaced as a 422, not a 5xx.
+///     (`Unfetchable`) — their bad input, surfaced as a 400, not a 5xx.
 ///   - **5xx** is transient (origin-side, retryable).
 ///   - Anything else non-2xx (e.g. an unexpected 1xx, or a non-standard ≥600)
 ///     is an odd response we treat as a non-retryable `FetchFailed`.
@@ -259,22 +266,59 @@ fn classify_status(status: reqwest::StatusCode) -> Result<(), FetchError> {
     Err(FetchError::FetchFailed(msg))
 }
 
-/// Resolve `host:port` and return the first IP that passes the deny-list.
-/// Returns `BadInput` if every resolved IP is denied; `Transient` if DNS
-/// itself fails.
+/// Resolve `host:port` and return the first IP that passes the deny-list and
+/// that this server has a route to. Returns `BadInput` if every resolved IP is
+/// denied, or if the host only has IPv6 addresses and this server has no IPv6
+/// route; `Transient` if DNS itself fails or no other route exists. Routes are
+/// not checked when an HTTP proxy is configured, because the proxy connects.
 async fn resolve_first_allowed(host: &str, port: u16) -> Result<SocketAddr, FetchError> {
     let lookup = tokio::net::lookup_host((host, port))
         .await
         .map_err(|e| FetchError::Transient(format!("dns resolve {host}: {e}")))?;
-    for addr in lookup {
-        let ip: IpAddr = addr.ip();
-        if !ip_filter::is_denied(ip) {
-            return Ok(addr);
-        }
+    pick_address(host, lookup, route_check(proxy_configured()))
+}
+
+const PROXY_ENV_VARS: [&str; 6] = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+
+fn proxy_configured() -> bool {
+    PROXY_ENV_VARS
+        .iter()
+        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+fn route_check(proxied: bool) -> fn(&SocketAddr) -> bool {
+    if proxied { |_| true } else { has_route }
+}
+
+fn pick_address(
+    host: &str,
+    resolved: impl IntoIterator<Item = SocketAddr>,
+    routable: impl Fn(&SocketAddr) -> bool,
+) -> Result<SocketAddr, FetchError> {
+    let allowed: Vec<SocketAddr> = resolved.into_iter().filter(|addr| !ip_filter::is_denied(addr.ip())).collect();
+    if allowed.is_empty() {
+        return Err(FetchError::BadInput(format!(
+            "all resolved addresses for {host} are in the deny-list"
+        )));
     }
-    Err(FetchError::BadInput(format!(
-        "all resolved addresses for {host} are in the deny-list"
-    )))
+    if let Some(addr) = allowed.iter().copied().find(routable) {
+        return Ok(addr);
+    }
+    if allowed.iter().all(SocketAddr::is_ipv6) {
+        return Err(FetchError::BadInput(format!(
+            "{host} only has IPv6 addresses and this server cannot connect over IPv6; send the image as a base64 data URL instead"
+        )));
+    }
+    Err(FetchError::Transient(format!("no route to {host}")))
+}
+
+fn has_route(addr: &SocketAddr) -> bool {
+    let unspecified: IpAddr = if addr.is_ipv4() {
+        Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        Ipv6Addr::UNSPECIFIED.into()
+    };
+    UdpSocket::bind((unspecified, 0)).and_then(|socket| socket.connect(addr)).is_ok()
 }
 
 /// Read up to `max` bytes from `resp` and refuse if more remain.
@@ -283,7 +327,7 @@ async fn read_bounded(resp: reqwest::Response, max: usize) -> Result<Bytes, Fetc
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| FetchError::Transient(format!("body read: {e}")))?;
+        let chunk = chunk.map_err(|e| FetchError::Transient(format!("body read: {}", e.without_url())))?;
         if buf.len() + chunk.len() > max {
             return Err(FetchError::BadInput(format!("body exceeds cap {max}")));
         }
@@ -345,7 +389,6 @@ mod tests {
 
     #[test]
     fn classify_status_maps_plain_4xx_to_unfetchable() {
-        // A gated/forbidden/missing URL is the caller's bad input → 422.
         for s in [
             reqwest::StatusCode::UNAUTHORIZED,
             reqwest::StatusCode::FORBIDDEN,
@@ -371,5 +414,60 @@ mod tests {
             let err = classify_status(s).unwrap_err();
             assert!(matches!(err, FetchError::Transient(_)), "{s} → {err:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn classify_send_error_strips_signed_url_from_connect_failure() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let url = format!("http://127.0.0.1:{port}/a/b.png?X-Amz-Signature=supersecret");
+        let reqwest_err = reqwest::Client::new().get(&url).send().await.unwrap_err();
+        assert!(reqwest_err.to_string().contains("supersecret"));
+
+        let fetch_err = classify_send_error(reqwest_err);
+        assert!(matches!(fetch_err, FetchError::Transient(_)), "got {fetch_err:?}");
+        let rendered = fetch_err.to_string();
+        assert!(!rendered.contains("supersecret"), "leaked query string: {rendered}");
+        assert!(!rendered.contains("/a/b.png"), "leaked url path: {rendered}");
+    }
+
+    #[test]
+    fn pick_address_rejects_ipv6_only_host_without_an_ipv6_route() {
+        let ipv6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let err = pick_address("images.example.com", [ipv6], |addr| addr.is_ipv4()).unwrap_err();
+        assert!(
+            matches!(&err, FetchError::BadInput(m) if m.contains("only has IPv6 addresses")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn pick_address_skips_addresses_without_a_route() {
+        let ipv6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        let ipv4: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        assert_eq!(
+            pick_address("images.example.com", [ipv6, ipv4], |addr| addr.is_ipv4()).unwrap(),
+            ipv4
+        );
+    }
+
+    #[test]
+    fn pick_address_retries_when_no_ipv4_route_exists() {
+        let ipv4: SocketAddr = "1.1.1.1:443".parse().unwrap();
+        let err = pick_address("images.example.com", [ipv4], |_| false).unwrap_err();
+        assert!(matches!(err, FetchError::Transient(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn pick_address_leaves_routing_to_a_configured_proxy() {
+        let ipv6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+        assert_eq!(pick_address("images.example.com", [ipv6], route_check(true)).unwrap(), ipv6);
+    }
+
+    #[test]
+    fn has_route_to_loopback() {
+        assert!(has_route(&"127.0.0.1:443".parse().unwrap()));
     }
 }

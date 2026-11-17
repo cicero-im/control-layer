@@ -47,8 +47,9 @@
 //! Error handling:
 //!
 //! - `NormalizeError::BadInput` → 400 (the URL is unacceptable: bad scheme,
-//!   denied IP, MIME mismatch, oversized).
-//! - `NormalizeError::Unfetchable` → 422 (the origin returned a non-408/429
+//!   denied IP, an IPv6-only host this server cannot connect to, MIME
+//!   mismatch, oversized).
+//! - `NormalizeError::Unfetchable` → 400 (the origin returned a non-408/429
 //!   4xx — the user's URL is forbidden/gated/missing; their bad input, not our
 //!   failure). 408/429 are classified as transient and retried instead.
 //! - `NormalizeError::Transient` → 503 (retried internally and still
@@ -522,7 +523,7 @@ pub(crate) fn refuse_normalize_error<'a>(origin: impl Into<rejections::Origin<'a
 fn normalize_error_status(err: &NormalizeError) -> (StatusCode, &'static str) {
     match err {
         NormalizeError::BadInput(_) => (StatusCode::BAD_REQUEST, "image_url_rejected"),
-        NormalizeError::Unfetchable(_) => (StatusCode::UNPROCESSABLE_ENTITY, "image_url_unfetchable"),
+        NormalizeError::Unfetchable(_) => (StatusCode::BAD_REQUEST, "image_url_unfetchable"),
         NormalizeError::Transient(_) => (StatusCode::SERVICE_UNAVAILABLE, "image_fetch_transient"),
         NormalizeError::FetchFailed(_) => (StatusCode::BAD_GATEWAY, "image_fetch_failed"),
         NormalizeError::StoreFailed(_) => (StatusCode::SERVICE_UNAVAILABLE, "image_store_failed"),
@@ -1523,11 +1524,8 @@ mod tests {
         let cases = [
             (NormalizeError::BadInput("x".into()), StatusCode::BAD_REQUEST),
             // A 4xx from the origin (e.g. a 403 on a gated URL) is the user's
-            // bad input — 422, not a 502 gateway error.
-            (
-                NormalizeError::Unfetchable("origin 403 Forbidden".into()),
-                StatusCode::UNPROCESSABLE_ENTITY,
-            ),
+            // bad input — 400, not a 502 gateway error.
+            (NormalizeError::Unfetchable("origin 403 Forbidden".into()), StatusCode::BAD_REQUEST),
             (NormalizeError::Transient("x".into()), StatusCode::SERVICE_UNAVAILABLE),
             (NormalizeError::FetchFailed("x".into()), StatusCode::BAD_GATEWAY),
             (NormalizeError::StoreFailed("x".into()), StatusCode::SERVICE_UNAVAILABLE),
