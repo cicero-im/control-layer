@@ -9,6 +9,7 @@ PUBLIC_URL = "https://github.com/doublewordai/control-layer-public.git"
 PUBLIC_FILES = glob(
     [
         # Crates and the dashboard
+        "crates/**",
         "dwctl/**",
         "fusillade/**",
         "fusillade-arsenal/**",

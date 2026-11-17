@@ -1,0 +1,2 @@
+# Same line width as dwctl, whose code these crates are split from.
+max_width = 140

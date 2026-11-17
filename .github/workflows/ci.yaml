@@ -320,6 +320,9 @@ jobs:
           - package: openai-reassembler
             runner: depot-ubuntu-24.04-8
             database: false
+          - package: dwctl-stripe
+            runner: depot-ubuntu-24.04-8
+            database: false
           - package: onwards
             runner: depot-ubuntu-24.04-8
             database: false
@@ -527,8 +530,8 @@ jobs:
         run: |
           shopt -s nullglob
           coverage_files=(rust-coverage/*.info)
-          if (( ${#coverage_files[@]} != 9 )); then
-            echo "Expected 9 coverage files, found ${#coverage_files[@]}" >&2
+          if (( ${#coverage_files[@]} != 10 )); then
+            echo "Expected 10 coverage files, found ${#coverage_files[@]}" >&2
             exit 1
           fi
 

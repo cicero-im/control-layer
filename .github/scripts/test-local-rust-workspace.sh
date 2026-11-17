@@ -26,6 +26,7 @@ expected_packages = {
     "fusillade",
     "fusillade-core",
     "fusillade-arsenal",
+    "dwctl-stripe",
     "dwctl-test-macros",
 }
 workspace_packages = {
@@ -57,8 +58,20 @@ if "patch" in workspace_manifest:
 if workspace_manifest["workspace"].get("default-members") != ["dwctl"]:
     raise SystemExit("dwctl must remain the default package for root cargo run/build")
 
+# The public export publishes an allowlist of paths. A workspace member that is
+# not on it leaves the published Cargo.toml naming a crate that is not there.
+export_config = (root / ".github/export/copy.bara.sky").read_text()
+for member in workspace_manifest["workspace"]["members"]:
+    top_level = member.split("/")[0]
+    if f'"{top_level}/**"' not in export_config:
+        raise SystemExit(
+            f"workspace member {member} is not published: add \"{top_level}/**\" "
+            "to PUBLIC_FILES in .github/export/copy.bara.sky"
+        )
+
 local_dependencies = {
     "dwctl/Cargo.toml": {
+        "dwctl-stripe": "../crates/dwctl-stripe",
         "fusillade": "../fusillade",
         "fusillade-arsenal": "../fusillade-arsenal",
         "onwards": "../onwards",
@@ -72,9 +85,29 @@ local_dependencies = {
     "fusillade-arsenal/Cargo.toml": {"fusillade-core": "../fusillade-core"},
 }
 
-dwctl_dependencies = tomllib.loads((root / "dwctl/Cargo.toml").read_text())[
-    "dependencies"
-]
+dwctl_manifest = tomllib.loads((root / "dwctl/Cargo.toml").read_text())
+dwctl_dependencies = dwctl_manifest["dependencies"]
+# The generated Stripe types are costly to compile against, so only
+# dwctl-stripe may name them; dwctl reaches Stripe through that crate.
+# Check every dependency table, including target-specific ones, and the real
+# package name behind any alias.
+dependency_scopes = [dwctl_manifest, *dwctl_manifest.get("target", {}).values()]
+direct_stripe_dependencies = sorted(
+    name
+    for scope in dependency_scopes
+    for table in ("dependencies", "dev-dependencies", "build-dependencies")
+    for name, spec in scope.get(table, {}).items()
+    if name.startswith("async-stripe")
+    or (
+        isinstance(spec, dict)
+        and spec.get("package", "").startswith("async-stripe")
+    )
+)
+if direct_stripe_dependencies:
+    raise SystemExit(
+        "dwctl must use Stripe through dwctl-stripe, not depend on "
+        f"{direct_stripe_dependencies} directly"
+    )
 redis_dependency = dwctl_dependencies.get("redis")
 if not isinstance(redis_dependency, dict):
     raise SystemExit(
@@ -302,7 +335,7 @@ fi
 
 node .github/scripts/test-onwards-floating-tags.cjs
 
-for linted_package in dwctl fusillade fusillade-core fusillade-arsenal openai-reassembler; do
+for linted_package in dwctl dwctl-stripe fusillade fusillade-core fusillade-arsenal openai-reassembler; do
   if ! grep -Fq -- "--package $linted_package" "$justfile"; then
     echo "Rust linting must retain $linted_package" >&2
     exit 1
